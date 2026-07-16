@@ -272,6 +272,8 @@ func TestExtendedControllerSnapshotCountsForkLossCallbacksOnce(t *testing.T) {
 		{PacketNumber: 1, BytesLost: 1200},
 		{PacketNumber: 2, BytesLost: 800},
 	}
+	timeoutLost := []quiccongestion.LostPacketInfo{{PacketNumber: 3, BytesLost: 600}}
+	acked := []quiccongestion.AckedPacketInfo{{PacketNumber: 4, BytesAcked: 1000}}
 
 	const iterations = 500
 	var workers sync.WaitGroup
@@ -279,11 +281,14 @@ func TestExtendedControllerSnapshotCountsForkLossCallbacksOnce(t *testing.T) {
 	go func() {
 		defer workers.Done()
 		for range iterations {
-			// Match the fork: per-packet base callbacks precede one Ex callback.
+			// ACK processing calls base once per loss, then Ex with ACK/loss batches.
 			for _, packet := range lost {
 				extended.OnCongestionEvent(packet.PacketNumber, packet.BytesLost, 4000)
 			}
-			extended.OnCongestionEventEx(4000, monotime.Now(), nil, lost)
+			extended.OnCongestionEventEx(4000, monotime.Now(), acked, lost)
+			// A loss-detection timeout follows the same base-then-Ex ownership.
+			extended.OnCongestionEvent(timeoutLost[0].PacketNumber, timeoutLost[0].BytesLost, 4000)
+			extended.OnCongestionEventEx(4000, monotime.Now(), nil, timeoutLost)
 		}
 	}()
 	go func() {
@@ -301,11 +306,15 @@ func TestExtendedControllerSnapshotCountsForkLossCallbacksOnce(t *testing.T) {
 	if !observed {
 		t.Fatal("installed controller is not observable")
 	}
-	if want := uint64(iterations * len(lost)); snapshot.PacketsLost != want {
+	if want := uint64(iterations * (len(lost) + len(timeoutLost))); snapshot.PacketsLost != want {
 		t.Fatalf("lost packets = %d, want %d", snapshot.PacketsLost, want)
 	}
-	if want := uint64(iterations * 2000); snapshot.BytesLost != want {
+	if want := uint64(iterations * 2600); snapshot.BytesLost != want {
 		t.Fatalf("lost bytes = %d, want %d", snapshot.BytesLost, want)
+	}
+	extended.OnCongestionEventEx(4000, monotime.Now(), nil, lost)
+	if after, _ := Snapshot(installed); after.PacketsLost != snapshot.PacketsLost || after.BytesLost != snapshot.BytesLost {
+		t.Fatalf("aggregate Ex callback changed wrapper loss: before=%+v after=%+v", snapshot, after)
 	}
 }
 

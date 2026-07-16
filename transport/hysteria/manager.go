@@ -53,15 +53,18 @@ type pathMTUDiscoverer func(context.Context, pmtu.Prober, pmtu.Config) (pmtu.Res
 // Options contains injectable process services and implementation limits.
 // Zero values select production defaults.
 type Options struct {
-	Metrics         *Metrics
-	Resolver        Resolver
-	ListenPacket    func(context.Context, string, string) (net.PacketConn, error)
-	Masquerade      http.Handler
-	SessionLimits   session.Limits
-	PMTUConfig      pmtu.Config
-	EventBuffer     int
-	Clock           func() time.Time
-	Rand            io.Reader
+	Metrics       *Metrics
+	Resolver      Resolver
+	ListenPacket  func(context.Context, string, string) (net.PacketConn, error)
+	Masquerade    http.Handler
+	SessionLimits session.Limits
+	PMTUConfig    pmtu.Config
+	EventBuffer   int
+	Clock         func() time.Time
+	Rand          io.Reader
+	// QUICTracer must return a trace that declares qlog.EventSchema support.
+	// Reno observation ignores incompatible traces instead of sending them
+	// QUIC recovery events from a schema they don't implement.
 	QUICTracer      func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace
 	Logger          *slog.Logger
 	ReprobeInterval time.Duration

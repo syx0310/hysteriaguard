@@ -169,7 +169,10 @@ func observingQUICTracer(tracers ...func(context.Context, bool, quic.ConnectionI
 		traces[0] = &observationTrace{observer: observer}
 		for _, tracer := range tracers {
 			if tracer != nil {
-				traces = append(traces, tracer(ctx, client, connectionID))
+				trace := tracer(ctx, client, connectionID)
+				if trace != nil && trace.SupportsSchemas(qlog.EventSchema) {
+					traces = append(traces, trace)
+				}
 			}
 		}
 		return multiplexTraces(traces...)

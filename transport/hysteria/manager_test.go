@@ -671,19 +671,45 @@ func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	}
 }
 
-func TestCustomControllerLossIncludesDefaultRenoBaseline(t *testing.T) {
-	metrics := new(PeerMetrics)
-	var tracker quicSessionMetricTracker
-	packets, bytes := customControllerLoss(3, 300, congestion.ControllerStats{PacketsLost: 2, BytesLost: 200})
-	tracker.observeLoss(packets, bytes, metrics)
-	packets, bytes = customControllerLoss(3, 300, congestion.ControllerStats{PacketsLost: 5, BytesLost: 700})
-	tracker.observeLoss(packets, bytes, metrics)
-	snapshot := metrics.snapshot(transport.PeerID{})
-	if snapshot.PacketsLost != 8 || snapshot.BytesLost != 1000 {
-		t.Fatalf("custom loss totals omitted default Reno baseline: %+v", snapshot)
+func TestCustomControllerLossCoversBothControllerSwitchSplits(t *testing.T) {
+	tests := []struct {
+		name       string
+		native     quic.ConnectionStats
+		controller congestion.ControllerStats
+	}{
+		{
+			name:   "old Reno captured before swap and calls base after first sample",
+			native: quic.ConnectionStats{PacketsLost: 1, BytesLost: 1200},
+		},
+		{
+			name:       "new custom captured after swap and calls base after first sample",
+			controller: congestion.ControllerStats{PacketsLost: 1, BytesLost: 1200},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			metrics := new(PeerMetrics)
+			var tracker quicSessionMetricTracker
+			// A sample can race ahead of the base callback on either controller.
+			packets, bytes := customControllerLoss(quic.ConnectionStats{}, congestion.ControllerStats{})
+			tracker.observeLoss(packets, bytes, metrics)
+			packets, bytes = customControllerLoss(test.native, test.controller)
+			tracker.observeLoss(packets, bytes, metrics)
+			snapshot := metrics.snapshot(transport.PeerID{})
+			if snapshot.PacketsLost != 1 || snapshot.BytesLost != 1200 {
+				t.Fatalf("switch-boundary loss = %+v", snapshot)
+			}
+		})
 	}
 
-	packets, bytes = customControllerLoss(^uint64(0)-1, ^uint64(0)-2, congestion.ControllerStats{PacketsLost: 4, BytesLost: 5})
+	native := quic.ConnectionStats{PacketsLost: 3, BytesLost: 300}
+	controller := congestion.ControllerStats{PacketsLost: 5, BytesLost: 700}
+	packets, bytes := customControllerLoss(native, controller)
+	if packets != 8 || bytes != 1000 {
+		t.Fatalf("combined loss totals = packets %d bytes %d", packets, bytes)
+	}
+	native = quic.ConnectionStats{PacketsLost: ^uint64(0) - 1, BytesLost: ^uint64(0) - 2}
+	packets, bytes = customControllerLoss(native, congestion.ControllerStats{PacketsLost: 4, BytesLost: 5})
 	if packets != ^uint64(0) || bytes != ^uint64(0) {
 		t.Fatalf("saturated loss totals = packets %d bytes %d", packets, bytes)
 	}

@@ -288,26 +288,11 @@ func saturatingAdd(value, delta uint64) uint64 {
 	return value + delta
 }
 
-// The fork invokes the base callback for every lost packet before invoking
-// OnCongestionEventEx with the same losses. Extended controllers count only
-// the aggregate callback, while still receiving both callbacks unchanged.
-func (c *synchronizedExtendedController) OnCongestionEvent(number quiccongestion.PacketNumber, lostBytes, priorInFlight quiccongestion.ByteCount) {
-	c.mu.Lock()
-	c.controller.OnCongestionEvent(number, lostBytes, priorInFlight)
-	c.mu.Unlock()
-}
-
+// The fork invokes the controller captured by detectLostPackets once per lost
+// packet, then looks up the current controller again for this aggregate hook.
+// Loss accounting therefore belongs exclusively to the embedded base method.
 func (c *synchronizedExtendedController) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
 	c.mu.Lock()
-	if len(lostPackets) != 0 {
-		var bytes uint64
-		for _, packet := range lostPackets {
-			if packet.BytesLost > 0 {
-				bytes = saturatingAdd(bytes, uint64(packet.BytesLost))
-			}
-		}
-		c.addLossLocked(uint64(len(lostPackets)), bytes)
-	}
 	c.extended.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
 	c.mu.Unlock()
 }

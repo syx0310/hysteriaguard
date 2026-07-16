@@ -47,24 +47,22 @@ type activeSession struct {
 	spec    config.ResolvedPeer
 	server  bool
 
-	ctx                context.Context
-	cancel             context.CancelFunc
-	done               chan struct{}
-	generation         uint64
-	incarnation        uint64
-	verifiedMTU        int
-	innerMTU           atomic.Int64
-	rxQueue            *transport.PacketQueue
-	policer            *congestion.Policer
-	capsules           *connectip.CapsuleState
-	allocator          *addressAllocator
-	controller         quiccongestion.CongestionControl
-	observation        *connectionObservation
-	defaultPacketsLost uint64
-	defaultBytesLost   uint64
-	reprobe            chan struct{}
-	workers            sync.WaitGroup
-	setupCtx           context.Context
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	generation  uint64
+	incarnation uint64
+	verifiedMTU int
+	innerMTU    atomic.Int64
+	rxQueue     *transport.PacketQueue
+	policer     *congestion.Policer
+	capsules    *connectip.CapsuleState
+	allocator   *addressAllocator
+	controller  quiccongestion.CongestionControl
+	observation *connectionObservation
+	reprobe     chan struct{}
+	workers     sync.WaitGroup
+	setupCtx    context.Context
 }
 
 func (m *Manager) runDialSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session) (bool, error) {
@@ -188,7 +186,6 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 			return nil, errors.New("default QUIC congestion window was not observed")
 		}
 	}
-	defaultStats := connected.QUICConn().ConnectionStats()
 	capsules, err := newPeerCapsuleState(run.limits.Capsule, spec)
 	if err != nil {
 		return nil, err
@@ -214,25 +211,23 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		return nil, err
 	}
 	return &activeSession{
-		manager:            m,
-		run:                run,
-		peer:               peer,
-		session:            connected,
-		spec:               spec,
-		server:             server,
-		incarnation:        incarnation,
-		done:               make(chan struct{}),
-		rxQueue:            rxQueue,
-		policer:            policer,
-		capsules:           capsules,
-		allocator:          newAddressAllocator(spec.AssignedToPeer()),
-		controller:         controller,
-		observation:        observation,
-		defaultPacketsLost: defaultStats.PacketsLost,
-		defaultBytesLost:   defaultStats.BytesLost,
-		verifiedMTU:        result.InnerMTU,
-		reprobe:            make(chan struct{}, 1),
-		setupCtx:           ctx,
+		manager:     m,
+		run:         run,
+		peer:        peer,
+		session:     connected,
+		spec:        spec,
+		server:      server,
+		incarnation: incarnation,
+		done:        make(chan struct{}),
+		rxQueue:     rxQueue,
+		policer:     policer,
+		capsules:    capsules,
+		allocator:   newAddressAllocator(spec.AssignedToPeer()),
+		controller:  controller,
+		observation: observation,
+		verifiedMTU: result.InnerMTU,
+		reprobe:     make(chan struct{}, 1),
+		setupCtx:    ctx,
 	}, nil
 }
 
@@ -706,9 +701,12 @@ func (m *quicSessionMetricTracker) observeLoss(packetsLost, bytesLost uint64, me
 	}
 }
 
-func customControllerLoss(defaultPackets, defaultBytes uint64, controllerStats congestion.ControllerStats) (uint64, uint64) {
-	return saturatingMetricAdd(defaultPackets, controllerStats.PacketsLost),
-		saturatingMetricAdd(defaultBytes, controllerStats.BytesLost)
+// A loss callback captured before SetCongestionControl can reach old Reno
+// after the custom controller is installed. Live native plus wrapper totals
+// cover either side of that handoff; freezing an installation baseline cannot.
+func customControllerLoss(nativeStats quic.ConnectionStats, controllerStats congestion.ControllerStats) (uint64, uint64) {
+	return saturatingMetricAdd(nativeStats.PacketsLost, controllerStats.PacketsLost),
+		saturatingMetricAdd(nativeStats.BytesLost, controllerStats.BytesLost)
 }
 
 func saturatingMetricAdd(value, delta uint64) uint64 {
@@ -748,7 +746,7 @@ func (a *activeSession) collectQUICStats() {
 		if a.controller != nil {
 			controllerStats, observed := congestion.Snapshot(a.controller)
 			if observed {
-				packetsLost, bytesLost := customControllerLoss(a.defaultPacketsLost, a.defaultBytesLost, controllerStats)
+				packetsLost, bytesLost := customControllerLoss(stats, controllerStats)
 				tracker.observeLoss(packetsLost, bytesLost, a.peer.metrics)
 				a.updateCongestionWindow(int64(controllerStats.CongestionWindow), controllerStats.CongestionWindow > 0)
 			}

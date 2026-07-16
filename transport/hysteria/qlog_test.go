@@ -18,9 +18,18 @@ import (
 
 type recordingQLogTrace struct {
 	mu        sync.Mutex
+	schemas   map[string]bool
 	events    []qlogwriter.Event
 	producers int
 	closed    int
+}
+
+func newRecordingQLogTrace(schemas ...string) *recordingQLogTrace {
+	trace := &recordingQLogTrace{schemas: make(map[string]bool, len(schemas))}
+	for _, schema := range schemas {
+		trace.schemas[schema] = true
+	}
+	return trace
 }
 
 func (t *recordingQLogTrace) AddProducer() qlogwriter.Recorder {
@@ -30,8 +39,8 @@ func (t *recordingQLogTrace) AddProducer() qlogwriter.Recorder {
 	return &recordingQLogRecorder{trace: t}
 }
 
-func (*recordingQLogTrace) SupportsSchemas(schema string) bool {
-	return schema == "test:external"
+func (t *recordingQLogTrace) SupportsSchemas(schema string) bool {
+	return t.schemas[schema]
 }
 
 type recordingQLogRecorder struct {
@@ -57,7 +66,7 @@ func TestObservingQUICTracerTracksSparseCWNDAndMultiplexes(t *testing.T) {
 	if observer == nil {
 		t.Fatal("connection context omitted its observer")
 	}
-	external := new(recordingQLogTrace)
+	external := newRecordingQLogTrace(qlog.EventSchema, "test:external")
 	var connectionID quic.ConnectionID
 	tracerCalls := 0
 	tracer := observingQUICTracer(func(gotContext context.Context, client bool, gotID quic.ConnectionID) qlogwriter.Trace {
@@ -95,6 +104,36 @@ func TestObservingQUICTracerTracksSparseCWNDAndMultiplexes(t *testing.T) {
 	}
 }
 
+func TestObservingQUICTracerSkipsIncompatibleSchema(t *testing.T) {
+	ctx := withConnectionObservation(context.Background())
+	observer := connectionObservationFromContext(ctx)
+	external := newRecordingQLogTrace("test:external")
+	tracerCalls := 0
+	tracer := observingQUICTracer(func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+		tracerCalls++
+		return external
+	})
+	var connectionID quic.ConnectionID
+	trace := tracer(ctx, true, connectionID)
+	if trace == nil || !trace.SupportsSchemas(qlog.EventSchema) || trace.SupportsSchemas("test:external") {
+		t.Fatalf("filtered trace exposed incompatible schema: %T", trace)
+	}
+	recorder := trace.AddProducer()
+	recorder.RecordEvent(qlog.MetricsUpdated{CongestionWindow: 24_000})
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	window, observed := observer.congestionWindow()
+	if !observed || window != 24_000 {
+		t.Fatalf("internal observation CWND = %d, observed=%v", window, observed)
+	}
+	external.mu.Lock()
+	defer external.mu.Unlock()
+	if tracerCalls != 1 || external.producers != 0 || external.closed != 0 || len(external.events) != 0 {
+		t.Fatalf("incompatible trace calls=%d producers=%d closed=%d events=%d", tracerCalls, external.producers, external.closed, len(external.events))
+	}
+}
+
 func TestCustomQUICTracerPreservesQLogDirectoryOverride(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
@@ -102,7 +141,7 @@ func TestCustomQUICTracerPreservesQLogDirectoryOverride(t *testing.T) {
 		raw.Transport.QLogDirectory = "qlog"
 		raw.Peers[0].FallbackCongestion = "reno"
 	})
-	external := new(recordingQLogTrace)
+	external := newRecordingQLogTrace(qlog.EventSchema)
 	tracerCalls := 0
 	manager, err := NewManager(resolved, Options{QUICTracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
 		tracerCalls++
