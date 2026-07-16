@@ -3,6 +3,7 @@ module golang.zx2c4.com/wireguard
 go 1.25.0
 
 require (
+	github.com/apernet/quic-go v0.60.1-0.20260618182935-599b15a1fa26
 	golang.org/x/crypto v0.51.0
 	golang.org/x/net v0.55.0
 	golang.org/x/sys v0.45.0
@@ -11,7 +12,6 @@ require (
 )
 
 require (
-	github.com/apernet/quic-go v0.60.1-0.20260618182935-599b15a1fa26 // indirect
 	github.com/google/btree v1.1.2 // indirect
 	golang.org/x/time v0.7.0 // indirect
 )
