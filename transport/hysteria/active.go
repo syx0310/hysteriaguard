@@ -34,6 +34,11 @@ var (
 // a maximum-size pool cannot bypass the actual memory budget.
 const maximumAggregateSessionInboundQueueBytes = config.MaxPeers * transport.MaxInnerPacketSize
 
+// Capsule state can retain address and route metadata for every active peer.
+// Divide a process-wide budget by the immutable run catalog so a maximally
+// populated listener cannot multiply the per-session protocol ceiling.
+const maximumAggregateSessionCapsuleStateBytes = 256 << 20
+
 type activeSession struct {
 	manager *Manager
 	run     *managerRun
@@ -53,6 +58,7 @@ type activeSession struct {
 	policer     *congestion.Policer
 	capsules    *connectip.CapsuleState
 	allocator   *addressAllocator
+	controller  quiccongestion.CongestionControl
 	reprobe     chan struct{}
 	workers     sync.WaitGroup
 	setupCtx    context.Context
@@ -160,13 +166,14 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	if err != nil {
 		return nil, err
 	}
-	if _, err := congestion.Install(connected.QUICConn(), congestion.ControllerConfig{
+	controller, err := congestion.Install(connected.QUICConn(), congestion.ControllerConfig{
 		Selection:               selection,
 		BBRProfile:              bbr.Profile(spec.BBRProfile()),
 		InstallState:            congestion.InstallStateFreshDefaultReno,
 		CurrentMaxDatagramSize:  quiccongestion.ByteCount(outerPacketSize),
 		DisableLossCompensation: spec.DisableLossCompensation(),
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("install congestion controller: %w", err)
 	}
 	capsules, err := newPeerCapsuleState(run.limits.Capsule, spec)
@@ -206,6 +213,7 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		policer:     policer,
 		capsules:    capsules,
 		allocator:   newAddressAllocator(spec.AssignedToPeer()),
+		controller:  controller,
 		verifiedMTU: result.InnerMTU,
 		reprobe:     make(chan struct{}, 1),
 		setupCtx:    ctx,
@@ -225,6 +233,17 @@ func sessionInboundQueueLimit(run *managerRun) (int, error) {
 		return 0, fmt.Errorf("%w: derived inbound queue cannot retain one run packet buffer", ErrInvalidManagerConfig)
 	}
 	return limit, nil
+}
+
+func sessionCapsuleStateLimit(configured, catalogPeers int) (int, error) {
+	if configured <= 0 || catalogPeers <= 0 || catalogPeers > config.MaxPeers {
+		return 0, fmt.Errorf("%w: invalid capsule state budget inputs", ErrInvalidManagerConfig)
+	}
+	share := maximumAggregateSessionCapsuleStateBytes / catalogPeers
+	if configured < share {
+		return configured, nil
+	}
+	return share, nil
 }
 
 func (m *Manager) pathMTUConfig(run *managerRun, connected *session.Session) (pmtu.Config, error) {
@@ -309,7 +328,7 @@ func (m *Manager) installActiveSession(active *activeSession) error {
 		return ErrSessionNoLongerCurrent
 	}
 	active.ctx, active.cancel = context.WithCancel(active.setupCtx)
-	generation, err := m.nextGeneration(peer.id)
+	generation, err := m.nextGeneration(peerMembership{peerID: peer.id, incarnation: active.incarnation})
 	if err != nil {
 		active.cancel()
 		return err
@@ -386,6 +405,7 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	active.peer.metrics.innerMTU.Store(0)
 	active.peer.metrics.rttNanos.Store(0)
 	active.peer.metrics.rxQueueBytes.Store(0)
+	active.peer.metrics.rxQueuePackets.Store(0)
 	m.emitLifecycle(transport.Event{
 		PeerID:        active.peer.id,
 		RunGeneration: active.run.device.RunGeneration,
@@ -620,32 +640,79 @@ func dynamicCapsuleAllowed(spec config.ResolvedPeer, capsule connectip.Capsule, 
 	}
 }
 
+type quicSessionMetricTracker struct {
+	outerTXBytes   uint64
+	outerTXPackets uint64
+	outerRXBytes   uint64
+	outerRXPackets uint64
+	packetsLost    uint64
+	bytesLost      uint64
+}
+
+func (m *quicSessionMetricTracker) observe(stats quic.ConnectionStats, metrics *PeerMetrics) {
+	if metrics == nil {
+		return
+	}
+	if stats.BytesSent > m.outerTXBytes {
+		metrics.outerTXBytes.Add(stats.BytesSent - m.outerTXBytes)
+		m.outerTXBytes = stats.BytesSent
+	}
+	if stats.PacketsSent > m.outerTXPackets {
+		metrics.outerTXPackets.Add(stats.PacketsSent - m.outerTXPackets)
+		m.outerTXPackets = stats.PacketsSent
+	}
+	if stats.BytesReceived > m.outerRXBytes {
+		metrics.outerRXBytes.Add(stats.BytesReceived - m.outerRXBytes)
+		m.outerRXBytes = stats.BytesReceived
+	}
+	if stats.PacketsReceived > m.outerRXPackets {
+		metrics.outerRXPackets.Add(stats.PacketsReceived - m.outerRXPackets)
+		m.outerRXPackets = stats.PacketsReceived
+	}
+	if stats.PacketsLost > m.packetsLost {
+		metrics.packetsLost.Add(stats.PacketsLost - m.packetsLost)
+		m.packetsLost = stats.PacketsLost
+	}
+	if stats.BytesLost > m.bytesLost {
+		metrics.bytesLost.Add(stats.BytesLost - m.bytesLost)
+		m.bytesLost = stats.BytesLost
+	}
+}
+
+func (a *activeSession) updateCongestionWindow() {
+	if a == nil || a.peer == nil || a.peer.metrics == nil || a.controller == nil {
+		if a != nil && a.peer != nil && a.peer.metrics != nil {
+			a.peer.metrics.cwndBytes.Store(0)
+		}
+		return
+	}
+	window := a.controller.GetCongestionWindow()
+	if window <= 0 {
+		a.peer.metrics.cwndBytes.Store(0)
+		return
+	}
+	a.peer.metrics.cwndBytes.Store(int64(window))
+}
+
 func (a *activeSession) collectQUICStats() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	var maximumPacketsLost, maximumBytesLost uint64
-	defer func() {
+	var tracker quicSessionMetricTracker
+	sample := func() {
 		stats := a.session.QUICConn().ConnectionStats()
-		if stats.PacketsLost > maximumPacketsLost {
-			maximumPacketsLost = stats.PacketsLost
-		}
-		if stats.BytesLost > maximumBytesLost {
-			maximumBytesLost = stats.BytesLost
-		}
-		a.peer.metrics.packetsLost.Add(maximumPacketsLost)
-		a.peer.metrics.bytesLost.Add(maximumBytesLost)
+		tracker.observe(stats, a.peer.metrics)
+		a.peer.metrics.rttNanos.Store(stats.SmoothedRTT.Nanoseconds())
+		a.updateCongestionWindow()
+	}
+	sample()
+	defer func() {
+		sample()
+		a.peer.metrics.cwndBytes.Store(0)
 	}()
 	for {
 		select {
 		case <-ticker.C:
-			stats := a.session.QUICConn().ConnectionStats()
-			a.peer.metrics.rttNanos.Store(stats.SmoothedRTT.Nanoseconds())
-			if stats.PacketsLost > maximumPacketsLost {
-				maximumPacketsLost = stats.PacketsLost
-			}
-			if stats.BytesLost > maximumBytesLost {
-				maximumBytesLost = stats.BytesLost
-			}
+			sample()
 		case <-a.ctx.Done():
 			return
 		}

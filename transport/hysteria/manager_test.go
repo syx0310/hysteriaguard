@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	quic "github.com/apernet/quic-go"
+
 	"golang.zx2c4.com/wireguard/config"
 	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
@@ -30,6 +32,25 @@ type managerTestResolver struct {
 
 func (r managerTestResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
 	return append([]netip.Addr(nil), r.addresses...), r.err
+}
+
+func managerCurrentSendIdentity(manager *Manager, id transport.PeerID) transport.SendIdentity {
+	manager.mu.Lock()
+	var identity transport.SendIdentity
+	if manager.run != nil {
+		identity.RunGeneration = manager.run.device.RunGeneration
+	}
+	if peer := manager.peers[id]; peer != nil {
+		peer.mu.Lock()
+		identity.Incarnation = peer.config.Incarnation
+		peer.mu.Unlock()
+	}
+	manager.mu.Unlock()
+	return identity
+}
+
+func managerSendCurrent(manager *Manager, id transport.PeerID, packet *transport.Packet) transport.SendResult {
+	return manager.Send(id, managerCurrentSendIdentity(manager, id), packet)
 }
 
 func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
@@ -47,7 +68,7 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	queueBytes := resolved.Peers()[0].QueueBytes()
 	unknownReleased := make(chan struct{})
 	unknown := managerTrackedPacket(t, 64, func() { close(unknownReleased) })
-	if result := manager.Send(peerID, unknown); result.Status != transport.SendDroppedUnknownPeer {
+	if result := managerSendCurrent(manager, peerID, unknown); result.Status != transport.SendDroppedUnknownPeer {
 		t.Fatalf("catalog peer was activated before AddPeer: %+v", result)
 	}
 	managerAwaitSignal(t, unknownReleased, "unknown peer packet release")
@@ -61,7 +82,7 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	}
 	queuedReleased := make(chan struct{})
 	queued := managerTrackedPacket(t, 1280, func() { close(queuedReleased) })
-	if result := manager.Send(peerID, queued); !result.Accepted() {
+	if result := managerSendCurrent(manager, peerID, queued); !result.Accepted() {
 		t.Fatalf("Send after AddPeer = %+v", result)
 	}
 	if err := manager.Stop(); err != nil {
@@ -75,7 +96,7 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	}
 	secondReleased := make(chan struct{})
 	second := managerTrackedPacket(t, 256, func() { close(secondReleased) })
-	if result := manager.Send(peerID, second); !result.Accepted() {
+	if result := managerSendCurrent(manager, peerID, second); !result.Accepted() {
 		t.Fatalf("Send after restart = %+v", result)
 	}
 	if err := manager.Stop(); err != nil {
@@ -123,6 +144,60 @@ func TestManagerRequiresExactCatalogQueueMapping(t *testing.T) {
 	if before != want || after != before {
 		t.Fatalf("failed UpdatePeer changed queue limit from %d to %d", before, after)
 	}
+}
+
+func TestManagerRejectsStaleSendIdentityAcrossMembershipAndRun(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{err: errors.New("offline")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	queueBytes := resolved.Peers()[0].QueueBytes()
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 7}); err != nil {
+		t.Fatal(err)
+	}
+	device := transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}
+	if err := manager.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	oldMembership := managerCurrentSendIdentity(manager, peerID)
+	if err := manager.RemovePeer(peerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 8}); err != nil {
+		t.Fatal(err)
+	}
+	assertStale := func(identity transport.SendIdentity) {
+		t.Helper()
+		released := make(chan struct{})
+		packet := managerTrackedPacket(t, 64, func() { close(released) })
+		result := manager.Send(peerID, identity, packet)
+		if result.Status != transport.SendDroppedStaleIdentity || !errors.Is(result.Err, transport.ErrStaleIdentity) ||
+			result.DroppedPackets != 1 || result.DroppedBytes != 64 {
+			t.Fatalf("stale identity %+v result = %+v", identity, result)
+		}
+		managerAwaitSignal(t, released, "stale identity packet release")
+	}
+	assertStale(oldMembership)
+
+	previousRun := managerCurrentSendIdentity(manager, peerID)
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	device.RunGeneration = 2
+	if err := manager.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	assertStale(previousRun)
+	currentReleased := make(chan struct{})
+	if result := managerSendCurrent(manager, peerID, managerTrackedPacket(t, 64, func() { close(currentReleased) })); !result.Accepted() {
+		t.Fatalf("current identity Send = %+v", result)
+	}
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	managerAwaitSignal(t, currentReleased, "current identity queue drain")
 }
 
 func TestManagerReloadRejectsRawDeviceConstructionChanges(t *testing.T) {
@@ -284,15 +359,49 @@ func TestPeerGenerationExhaustionIsPermanent(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = manager.Close() })
-	manager.lastGeneration[peerID] = ^uint64(0)
+	membership := peerMembership{peerID: peerID, incarnation: 7}
+	manager.lastGeneration[membership] = ^uint64(0)
 	for range 2 {
-		generation, err := manager.nextGeneration(peerID)
+		generation, err := manager.nextGeneration(membership)
 		if generation != 0 || !errors.Is(err, ErrGenerationExhausted) {
 			t.Fatalf("nextGeneration after exhaustion = %d, %v", generation, err)
 		}
 	}
-	if manager.lastGeneration[peerID] != ^uint64(0) {
+	if manager.lastGeneration[membership] != ^uint64(0) {
 		t.Fatal("exhausted generation wrapped or was recycled")
+	}
+}
+
+func TestPeerGenerationStateIsReleasedAcrossCatalogChurn(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	for index := 1; index <= config.MaxPeers+1; index++ {
+		resolved, peerID := managerTestConfig(t, func(c *config.Config) {
+			c.Peers[0].PeerID = managerIndexedID(uint64(index + 1))
+		})
+		if err := manager.ReloadConfig(resolved); err != nil {
+			t.Fatalf("reload %d: %v", index, err)
+		}
+		incarnation := uint64(index)
+		if err := manager.AddPeer(peerID, transport.PeerConfig{
+			TxQueueBytes: resolved.Peers()[0].QueueBytes(), Incarnation: incarnation,
+		}); err != nil {
+			t.Fatalf("AddPeer %d: %v", index, err)
+		}
+		membership := peerMembership{peerID: peerID, incarnation: incarnation}
+		if generation, err := manager.nextGeneration(membership); err != nil || generation != 1 {
+			t.Fatalf("generation %d = %d, %v", index, generation, err)
+		}
+		if err := manager.RemovePeer(peerID); err != nil {
+			t.Fatalf("RemovePeer %d: %v", index, err)
+		}
+		if entries := len(manager.lastGeneration); entries != 0 {
+			t.Fatalf("generation state retained %d entries after churn %d", entries, index)
+		}
 	}
 }
 
@@ -363,10 +472,86 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	manager.updateQueueGauge(metricPeer)
 	manager.updateRXQueueGauge(metricPeer, queue)
 	snapshot := managerPeerSnapshot(t, manager.metrics, transport.PeerID{9})
-	if snapshot.TxQueueBytes != int64(transport.MaxInnerPacketSize) || snapshot.RxQueueBytes != int64(transport.MaxInnerPacketSize) {
+	if snapshot.TxQueuePackets != 1 || snapshot.TxQueueBytes != int64(transport.MaxInnerPacketSize) ||
+		snapshot.RxQueuePackets != 1 || snapshot.RxQueueBytes != int64(transport.MaxInnerPacketSize) {
 		t.Fatalf("manager queue gauges did not report storage charge: %+v", snapshot)
 	}
 	queue.Close()
+}
+
+func TestSessionCapsuleStateHasCatalogAggregateBound(t *testing.T) {
+	if got, err := sessionCapsuleStateLimit(32<<10, 1); err != nil || got != 32<<10 {
+		t.Fatalf("configured capsule state limit = %d, %v", got, err)
+	}
+	wantShare := maximumAggregateSessionCapsuleStateBytes / config.MaxPeers
+	if wantShare != 64<<10 {
+		t.Fatalf("maximum catalog share = %d, want 64 KiB", wantShare)
+	}
+	if got, err := sessionCapsuleStateLimit(connectip.AbsoluteMaxCapsuleStateBytes, config.MaxPeers); err != nil || got != wantShare {
+		t.Fatalf("bounded capsule state limit = %d, %v", got, err)
+	}
+	if wantShare*config.MaxPeers > maximumAggregateSessionCapsuleStateBytes {
+		t.Fatal("derived capsule states exceed aggregate budget")
+	}
+	configured, _ := managerTestConfig(t, func(c *config.Config) {
+		c.Transport.MaxCapsuleStateBytes = 32 << 10
+	})
+	configuredManager, err := NewManager(configured, Options{SessionLimits: session.DefaultLimits()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = configuredManager.Close() })
+	configuredLimits, err := configuredManager.sessionLimits(configuredManager.spec, transport.DeviceConfig{
+		MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configuredLimits.Capsule.MaxStateBytes != 32<<10 {
+		t.Fatalf("configured session state = %d, want 32 KiB", configuredLimits.Capsule.MaxStateBytes)
+	}
+
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	manySpec := *manager.spec
+	manySpec.peers = make(map[transport.PeerID]config.ResolvedPeer, config.MaxPeers)
+	for index := range config.MaxPeers {
+		var id transport.PeerID
+		binary.BigEndian.PutUint32(id[:4], uint32(index))
+		manySpec.peers[id] = config.ResolvedPeer{}
+	}
+	limits, err := manager.sessionLimits(&manySpec, transport.DeviceConfig{
+		MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits.Capsule.MaxStateBytes != wantShare {
+		t.Fatalf("maximum catalog session state = %d, want %d", limits.Capsule.MaxStateBytes, wantShare)
+	}
+}
+
+func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
+	metrics := new(PeerMetrics)
+	var tracker quicSessionMetricTracker
+	tracker.observe(quic.ConnectionStats{
+		BytesSent: 100, PacketsSent: 10, BytesReceived: 200, PacketsReceived: 20,
+		BytesLost: 30, PacketsLost: 3,
+	}, metrics)
+	tracker.observe(quic.ConnectionStats{
+		BytesSent: 90, PacketsSent: 11, BytesReceived: 210, PacketsReceived: 19,
+		BytesLost: 25, PacketsLost: 4,
+	}, metrics)
+	snapshot := metrics.snapshot(transport.PeerID{})
+	if snapshot.OuterTXBytes != 100 || snapshot.OuterTXPackets != 11 ||
+		snapshot.OuterRXBytes != 210 || snapshot.OuterRXPackets != 20 ||
+		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 {
+		t.Fatalf("online session counters regressed: tracker=%+v snapshot=%+v", tracker, snapshot)
+	}
 }
 
 func TestPeerSetupLeaseAndOperationCancellation(t *testing.T) {
@@ -527,49 +712,102 @@ func TestLifecycleBrokerCoalescesToLatestFinalState(t *testing.T) {
 	}
 }
 
-func TestLifecycleBrokerSeparatesPeerIncarnations(t *testing.T) {
+func TestLifecycleBrokerBoundsIncarnationChurn(t *testing.T) {
 	resolved, peerID := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{EventBuffer: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = manager.Close() })
-	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
+	initial := transport.Event{
+		PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: 1,
+		Type: transport.EventSessionUp, InnerMTU: 1280,
+	}
+	if !manager.emitSessionUp(context.Background(), initial) {
+		t.Fatal("initial SessionUp was rejected")
+	}
 	if manager.emitLifecycle(transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1, Type: transport.EventSessionDown,
 	}) {
 		t.Fatal("zero-incarnation lifecycle event was accepted")
 	}
-	for incarnation := uint64(1); incarnation <= 2; incarnation++ {
+	latest := uint64(config.MaxPeers + 2)
+	for incarnation := uint64(2); incarnation <= latest; incarnation++ {
+		up := transport.Event{
+			PeerID: peerID, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
+			Type: transport.EventSessionUp, InnerMTU: 1280,
+		}
+		if !manager.emitLifecycle(up) {
+			t.Fatalf("incarnation %d Up was rejected", incarnation)
+		}
 		if !manager.emitLifecycle(transport.Event{
 			PeerID: peerID, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
 			Type: transport.EventSessionDown, InnerMTU: 1280,
 		}) {
 			t.Fatalf("incarnation %d lifecycle event was rejected", incarnation)
 		}
+		manager.lifecycleMu.Lock()
+		pending, last, sent := len(manager.lifecyclePending), len(manager.lifecycleLastUp), len(manager.lifecycleSentUp)
+		manager.lifecycleMu.Unlock()
+		if pending > 1 || last > 1 || sent > 1 {
+			t.Fatalf("incarnation %d backlog grew to pending=%d last=%d sent=%d", incarnation, pending, last, sent)
+		}
 	}
-	<-manager.Events()
-	sawUp := make(map[uint64]bool)
-	sawDown := make(map[uint64]bool)
+	if event := <-manager.Events(); !sameLifecycleSession(event, initial) {
+		t.Fatalf("initial buffered event = %+v", event)
+	}
+	sawLatestUp := false
 	deadline := time.After(2 * time.Second)
-	for len(sawDown) != 2 {
+	for {
 		select {
 		case event := <-manager.Events():
-			if event.PeerID != peerID {
+			if event.PeerID != peerID || event.Incarnation != latest {
 				continue
 			}
 			switch event.Type {
 			case transport.EventSessionUp:
-				sawUp[event.Incarnation] = true
+				sawLatestUp = true
 			case transport.EventSessionDown:
-				if !sawUp[event.Incarnation] {
-					t.Fatalf("incarnation %d Down was not preceded by its synthetic Up", event.Incarnation)
+				if !sawLatestUp {
+					t.Fatal("latest incarnation Down was not preceded by its synthetic Up")
 				}
-				sawDown[event.Incarnation] = true
+				goto recovered
 			}
 		case <-deadline:
-			t.Fatalf("broker delivered Up=%v Down=%v", sawUp, sawDown)
+			t.Fatal("latest coalesced incarnation was not delivered")
 		}
+	}
+
+recovered:
+	next := transport.Event{
+		PeerID: peerID, RunGeneration: 1, Incarnation: latest + 1, Generation: 1,
+		Type: transport.EventSessionUp, InnerMTU: 1280,
+	}
+	published := make(chan bool, 1)
+	go func() {
+		if !manager.emitSessionUp(context.Background(), next) {
+			published <- false
+			return
+		}
+		published <- manager.emitContext(context.Background(), transport.Event{
+			PeerID: peerID, RunGeneration: 1, Incarnation: next.Incarnation, Generation: 1,
+			Type: transport.EventPacket,
+		})
+	}()
+	if event := <-manager.Events(); !sameLifecycleSession(event, next) || event.Type != transport.EventSessionUp {
+		t.Fatalf("recovered first event = %+v, want SessionUp", event)
+	}
+	if event := <-manager.Events(); event.Type != transport.EventPacket || !sameLifecycleSession(event, next) {
+		t.Fatalf("recovered second event = %+v, want Packet", event)
+	}
+	if !<-published {
+		t.Fatal("recovered Up/Packet publication failed")
+	}
+	manager.lifecycleMu.Lock()
+	pending, last, sent := len(manager.lifecyclePending), len(manager.lifecycleLastUp), len(manager.lifecycleSentUp)
+	manager.lifecycleMu.Unlock()
+	if pending > 1 || last > 1 || sent > 1 {
+		t.Fatalf("recovered backlog pending=%d last=%d sent=%d", pending, last, sent)
 	}
 }
 
@@ -645,7 +883,7 @@ func TestCallbacksAfterCloseRunSynchronouslyAndMayReenter(t *testing.T) {
 			t.Errorf("reentrant SetMark error = %v", err)
 		}
 	})
-	if result := manager.Send(peerID, packet); result.Status != transport.SendDroppedClosed {
+	if result := managerSendCurrent(manager, peerID, packet); result.Status != transport.SendDroppedClosed {
 		t.Fatalf("Send after Close = %+v", result)
 	}
 	if called.Load() != 1 {
@@ -764,6 +1002,12 @@ func managerTestConfig(t *testing.T, mutate func(*config.Config)) (*config.Resol
 
 func managerEncodedID(value byte) string {
 	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32))
+}
+
+func managerIndexedID(value uint64) string {
+	var id [32]byte
+	binary.BigEndian.PutUint64(id[len(id)-8:], value)
+	return base64.RawURLEncoding.EncodeToString(id[:])
 }
 
 func managerSPKIPin(value byte) string {

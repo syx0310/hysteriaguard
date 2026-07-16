@@ -90,7 +90,7 @@ type pendingLifecycle struct {
 	count    int
 }
 
-type lifecycleKey struct {
+type peerMembership struct {
 	peerID      transport.PeerID
 	incarnation uint64
 }
@@ -235,7 +235,7 @@ type Manager struct {
 
 	spec           *runtimeConfig
 	peers          map[transport.PeerID]*managedPeer
-	lastGeneration map[transport.PeerID]uint64
+	lastGeneration map[peerMembership]uint64
 	run            *managerRun
 	nextRunID      uint64
 	running        bool
@@ -260,9 +260,9 @@ type Manager struct {
 	callbackDone  chan struct{}
 
 	lifecycleMu       sync.Mutex
-	lifecyclePending  map[lifecycleKey]pendingLifecycle
-	lifecycleLastUp   map[lifecycleKey]transport.Event
-	lifecycleSentUp   map[lifecycleKey]transport.Event
+	lifecyclePending  map[transport.PeerID]pendingLifecycle
+	lifecycleLastUp   map[transport.PeerID]transport.Event
+	lifecycleSentUp   map[transport.PeerID]transport.Event
 	lifecycleSequence uint64
 	lifecycleWake     chan struct{}
 	lifecycleDone     chan struct{}
@@ -296,15 +296,15 @@ func NewManager(resolved *config.ResolvedConfig, options Options) (*Manager, err
 		closed:           make(chan struct{}),
 		spec:             spec,
 		peers:            make(map[transport.PeerID]*managedPeer),
-		lastGeneration:   make(map[transport.PeerID]uint64),
+		lastGeneration:   make(map[peerMembership]uint64),
 		sockets:          make(map[net.PacketConn]struct{}),
 		mark:             spec.interface_.FwMark(),
 		closeDone:        make(chan struct{}),
 		callbackWake:     make(chan struct{}, 1),
 		callbackDone:     make(chan struct{}),
-		lifecyclePending: make(map[lifecycleKey]pendingLifecycle),
-		lifecycleLastUp:  make(map[lifecycleKey]transport.Event),
-		lifecycleSentUp:  make(map[lifecycleKey]transport.Event),
+		lifecyclePending: make(map[transport.PeerID]pendingLifecycle),
+		lifecycleLastUp:  make(map[transport.PeerID]transport.Event),
+		lifecycleSentUp:  make(map[transport.PeerID]transport.Event),
 		lifecycleWake:    make(chan struct{}, 1),
 		lifecycleDone:    make(chan struct{}),
 	}
@@ -430,6 +430,7 @@ func configuredCapsuleLimits(options Options, transportConfig config.ResolvedTra
 	}
 	capsule := limits.Capsule
 	capsule.MaxPayloadBytes = transportConfig.MaxCapsuleBytes()
+	capsule.MaxStateBytes = transportConfig.MaxCapsuleStateBytes()
 	if capsule.MaxUnknownPayload > capsule.MaxPayloadBytes {
 		capsule.MaxUnknownPayload = capsule.MaxPayloadBytes
 	}
@@ -672,6 +673,10 @@ func (m *Manager) sessionLimits(spec *runtimeConfig, device transport.DeviceConf
 	if err != nil {
 		return session.Limits{}, err
 	}
+	capsuleLimits.MaxStateBytes, err = sessionCapsuleStateLimit(capsuleLimits.MaxStateBytes, len(spec.peers))
+	if err != nil {
+		return session.Limits{}, err
+	}
 	limits.Capsule = capsuleLimits
 	if err := limits.Validate(); err != nil {
 		return session.Limits{}, fmt.Errorf("%w: %v", ErrInvalidManagerConfig, err)
@@ -731,6 +736,7 @@ func (m *Manager) stopLocked() transport.PacketReleaseCallbacks {
 		callbacks.Append(releases.ReleaseDeferred())
 		m.recordTXQueueDrops(peer.metrics, result)
 		peer.metrics.txQueueBytes.Store(0)
+		peer.metrics.txQueuePackets.Store(0)
 	}
 	return callbacks
 }
@@ -887,6 +893,7 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	delete(m.peers, id)
 	peer.mu.Lock()
 	peer.removed = true
+	incarnation := peer.config.Incarnation
 	active := peer.active
 	supervisorCancel := peer.supervisorCancel
 	supervisorDone := peer.supervisorDone
@@ -911,13 +918,16 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	result, releases := peer.queue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXQueueDrops(peer.metrics, result)
+	m.mu.Lock()
+	delete(m.lastGeneration, peerMembership{peerID: id, incarnation: incarnation})
+	m.mu.Unlock()
 	m.metrics.RetirePeer(id)
 	m.opMu.Unlock()
 	m.submitCallbacks(callbacks)
 	return nil
 }
 
-func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.SendResult {
+func (m *Manager) Send(id transport.PeerID, identity transport.SendIdentity, packet *transport.Packet) transport.SendResult {
 	if packet == nil {
 		return transport.SendResult{Status: transport.SendDroppedQueueFull, Err: transport.ErrNilPacket}
 	}
@@ -951,14 +961,28 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 		m.submitCallbacks(callbacks)
 		return transport.SendResult{Status: transport.SendDroppedUnknownPeer, DroppedPackets: 1, DroppedBytes: packetBytes, Err: transport.ErrUnknownPeer}
 	}
+	peer.mu.Lock()
+	incarnation := peer.config.Incarnation
+	peer.mu.Unlock()
+	if identity.RunGeneration != m.run.device.RunGeneration || identity.Incarnation != incarnation {
+		callbacks, _ := packet.ReleaseDeferred()
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.SendResult{
+			Status:         transport.SendDroppedStaleIdentity,
+			DroppedPackets: 1,
+			DroppedBytes:   packetBytes,
+			Err:            transport.ErrStaleIdentity,
+		}
+	}
 	epoch := m.run.epoch
 	epoch.inFlight.Add(1)
 	result, releases := peer.queue.EnqueueDeferred(packet)
-	m.mu.Unlock()
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXQueueDrops(peer.metrics, result)
 	m.updateQueueGauge(peer)
 	epoch.inFlight.Done()
+	m.mu.Unlock()
 	m.submitCallbacks(callbacks)
 
 	if !result.Accepted {
@@ -982,16 +1006,18 @@ func (m *Manager) updateQueueGauge(peer *managedPeer) {
 	if peer == nil || peer.metrics == nil {
 		return
 	}
-	_, bytes, _, _ := peer.queue.Stats()
+	packets, bytes, _, _ := peer.queue.Stats()
 	peer.metrics.txQueueBytes.Store(int64(bytes))
+	peer.metrics.txQueuePackets.Store(int64(packets))
 }
 
 func (m *Manager) updateRXQueueGauge(peer *managedPeer, queue *transport.PacketQueue) {
 	if peer == nil || peer.metrics == nil || queue == nil {
 		return
 	}
-	_, bytes, _, _ := queue.Stats()
+	packets, bytes, _, _ := queue.Stats()
 	peer.metrics.rxQueueBytes.Store(int64(bytes))
+	peer.metrics.rxQueuePackets.Store(int64(packets))
 }
 
 func (m *Manager) emitContext(ctx context.Context, event transport.Event) bool {
@@ -1015,12 +1041,11 @@ func (m *Manager) emitSessionUp(ctx context.Context, event transport.Event) bool
 	if event.Type != transport.EventSessionUp || event.Incarnation == 0 {
 		return false
 	}
-	key := lifecycleKey{peerID: event.PeerID, incarnation: event.Incarnation}
 	select {
 	case m.events <- event:
 		m.lifecycleMu.Lock()
-		m.lifecycleLastUp[key] = event
-		m.lifecycleSentUp[key] = event
+		m.lifecycleLastUp[event.PeerID] = event
+		m.lifecycleSentUp[event.PeerID] = event
 		m.lifecycleMu.Unlock()
 		return true
 	case <-ctx.Done():
@@ -1036,7 +1061,6 @@ func (m *Manager) emitLifecycle(event transport.Event) bool {
 	if event.Incarnation == 0 {
 		return false
 	}
-	key := lifecycleKey{peerID: event.PeerID, incarnation: event.Incarnation}
 	select {
 	case <-m.closed:
 		return false
@@ -1053,12 +1077,12 @@ func (m *Manager) emitLifecycle(event transport.Event) bool {
 	pending := pendingLifecycle{sequence: m.lifecycleSequence}
 	switch event.Type {
 	case transport.EventSessionUp:
-		m.lifecycleLastUp[key] = event
+		m.lifecycleLastUp[event.PeerID] = event
 		pending.events[0] = event
 		pending.count = 1
 	case transport.EventSessionDown:
-		up, ok := m.lifecycleLastUp[key]
-		if !ok || up.RunGeneration != event.RunGeneration || up.Generation != event.Generation {
+		up, ok := m.lifecycleLastUp[event.PeerID]
+		if !ok || !sameLifecycleSession(up, event) {
 			up = transport.Event{
 				PeerID:        event.PeerID,
 				RunGeneration: event.RunGeneration,
@@ -1067,8 +1091,9 @@ func (m *Manager) emitLifecycle(event transport.Event) bool {
 				Type:          transport.EventSessionUp,
 				InnerMTU:      event.InnerMTU,
 			}
+		} else {
+			delete(m.lifecycleLastUp, event.PeerID)
 		}
-		delete(m.lifecycleLastUp, key)
 		pending.events[0] = up
 		pending.events[1] = event
 		pending.count = 2
@@ -1076,7 +1101,7 @@ func (m *Manager) emitLifecycle(event transport.Event) bool {
 		m.lifecycleMu.Unlock()
 		return false
 	}
-	m.lifecyclePending[key] = pending
+	m.lifecyclePending[event.PeerID] = pending
 	m.lifecycleMu.Unlock()
 	m.signalLifecycleRunner()
 	return true
@@ -1089,15 +1114,22 @@ func (m *Manager) signalLifecycleRunner() {
 	}
 }
 
+func sameLifecycleSession(first, second transport.Event) bool {
+	return first.PeerID == second.PeerID &&
+		first.RunGeneration == second.RunGeneration &&
+		first.Incarnation == second.Incarnation && first.Incarnation != 0 &&
+		first.Generation == second.Generation && first.Generation != 0
+}
+
 func (m *Manager) runLifecycleEvents() {
 	defer close(m.lifecycleDone)
 	for {
 		m.lifecycleMu.Lock()
-		var key lifecycleKey
+		var id transport.PeerID
 		var pending pendingLifecycle
 		found := false
 		for candidate, candidatePending := range m.lifecyclePending {
-			key, pending, found = candidate, candidatePending, true
+			id, pending, found = candidate, candidatePending, true
 			break
 		}
 		m.lifecycleMu.Unlock()
@@ -1112,9 +1144,9 @@ func (m *Manager) runLifecycleEvents() {
 		start := 0
 		if pending.count == 2 {
 			m.lifecycleMu.Lock()
-			sent := m.lifecycleSentUp[key]
+			sent := m.lifecycleSentUp[id]
 			m.lifecycleMu.Unlock()
-			if sent.RunGeneration == pending.events[0].RunGeneration && sent.Generation == pending.events[0].Generation {
+			if sameLifecycleSession(sent, pending.events[0]) {
 				start = 1
 			}
 		}
@@ -1127,18 +1159,18 @@ func (m *Manager) runLifecycleEvents() {
 			m.lifecycleMu.Lock()
 			switch pending.events[index].Type {
 			case transport.EventSessionUp:
-				m.lifecycleSentUp[key] = pending.events[index]
+				m.lifecycleSentUp[id] = pending.events[index]
 			case transport.EventSessionDown:
-				sent := m.lifecycleSentUp[key]
-				if sent.RunGeneration == pending.events[index].RunGeneration && sent.Generation == pending.events[index].Generation {
-					delete(m.lifecycleSentUp, key)
+				sent := m.lifecycleSentUp[id]
+				if sameLifecycleSession(sent, pending.events[index]) {
+					delete(m.lifecycleSentUp, id)
 				}
 			}
 			m.lifecycleMu.Unlock()
 		}
 		m.lifecycleMu.Lock()
-		if current, ok := m.lifecyclePending[key]; ok && current.sequence == pending.sequence {
-			delete(m.lifecyclePending, key)
+		if current, ok := m.lifecyclePending[id]; ok && current.sequence == pending.sequence {
+			delete(m.lifecyclePending, id)
 		}
 		m.lifecycleMu.Unlock()
 	}
@@ -1152,14 +1184,14 @@ func (m *Manager) resetLifecycleBacklog() {
 	m.lifecycleMu.Unlock()
 }
 
-func (m *Manager) nextGeneration(id transport.PeerID) (uint64, error) {
+func (m *Manager) nextGeneration(membership peerMembership) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.lastGeneration[id] == ^uint64(0) {
+	if m.lastGeneration[membership] == ^uint64(0) {
 		return 0, ErrGenerationExhausted
 	}
-	m.lastGeneration[id]++
-	return m.lastGeneration[id], nil
+	m.lastGeneration[membership]++
+	return m.lastGeneration[membership], nil
 }
 
 func (m *Manager) Close() error {

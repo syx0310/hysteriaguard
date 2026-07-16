@@ -47,7 +47,7 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	stack := newManagerLoopbackStack(t)
 	stack.start(t)
 	earlyPacket := managerIPv4Packet([4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, bytes.Repeat([]byte{0x40}, 24))
-	if result := stack.client.Send(stack.serverPeerID, managerPacketFromBytes(t, earlyPacket, nil)); !result.Accepted() {
+	if result := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, earlyPacket, nil)); !result.Accepted() {
 		t.Fatalf("early Send = %+v", result)
 	}
 	serverUp := managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
@@ -57,6 +57,16 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	if serverUp.InnerMTU != 1280 || clientUp.InnerMTU != 1280 {
 		t.Fatalf("initial MTUs = server %d client %d", serverUp.InnerMTU, clientUp.InnerMTU)
 	}
+	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.CWNDBytes > 0
+	})
+	managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.CWNDBytes > 0
+	})
+	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.Active && snapshot.OuterTXPackets > 0 && snapshot.OuterTXBytes > 0 &&
+			snapshot.OuterRXPackets > 0 && snapshot.OuterRXBytes > 0
+	})
 	if stack.server.ListenerAddr() == nil {
 		t.Fatal("running listener did not expose its address")
 	}
@@ -70,7 +80,7 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 
 	clientToServer := managerIPv4Packet([4]byte{10, 0, 0, 1}, [4]byte{10, 1, 0, 1}, bytes.Repeat([]byte{0x41}, 44))
 	clientReleased := make(chan struct{})
-	if result := stack.client.Send(stack.serverPeerID, managerPacketFromBytes(t, clientToServer, func() { close(clientReleased) })); !result.Accepted() {
+	if result := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, clientToServer, func() { close(clientReleased) })); !result.Accepted() {
 		t.Fatalf("client Send = %+v", result)
 	}
 	managerAwaitSignal(t, clientReleased, "client packet ownership release")
@@ -84,7 +94,7 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 
 	serverToClient := managerIPv4Packet([4]byte{10, 1, 0, 1}, [4]byte{10, 0, 0, 1}, bytes.Repeat([]byte{0x42}, 28))
 	serverReleased := make(chan struct{})
-	if result := stack.server.Send(stack.clientPeerID, managerPacketFromBytes(t, serverToClient, func() { close(serverReleased) })); !result.Accepted() {
+	if result := managerSendCurrent(stack.server, stack.clientPeerID, managerPacketFromBytes(t, serverToClient, func() { close(serverReleased) })); !result.Accepted() {
 		t.Fatalf("server Send = %+v", result)
 	}
 	managerAwaitSignal(t, serverReleased, "server packet ownership release")
@@ -158,6 +168,49 @@ func TestManagerAddressRequestAllocationEndToEnd(t *testing.T) {
 		_, rejected := snapshot.RejectedRequests[3]
 		return rejected && len(snapshot.Assigned) == 2 && len(snapshot.OutstandingRequests) == 0
 	})
+}
+
+func TestManagerRunIdentityRejectsStaleSendAndPreservesUpOrderingEndToEnd(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
+	stack.start(t)
+	initialServerUp := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Type == transport.EventSessionUp
+	})
+	managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+		return event.PeerID == stack.serverPeerID && event.Type == transport.EventSessionUp
+	})
+	previousRun := managerCurrentSendIdentity(stack.client, stack.serverPeerID)
+	if err := stack.client.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	stack.clientRun++
+	device := transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 8, RunGeneration: stack.clientRun}
+	if err := stack.client.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	staleReleased := make(chan struct{})
+	stale := managerIPv4Packet([4]byte{10, 0, 0, 9}, [4]byte{10, 1, 0, 9}, []byte("stale"))
+	result := stack.client.Send(stack.serverPeerID, previousRun, managerPacketFromBytes(t, stale, func() { close(staleReleased) }))
+	if result.Status != transport.SendDroppedStaleIdentity || !errors.Is(result.Err, transport.ErrStaleIdentity) {
+		t.Fatalf("previous-run Send = %+v", result)
+	}
+	managerAwaitSignal(t, staleReleased, "previous-run packet release")
+
+	current := managerIPv4Packet([4]byte{10, 0, 0, 10}, [4]byte{10, 1, 0, 10}, []byte("current"))
+	if result := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, current, nil)); !result.Accepted() {
+		t.Fatalf("current-run Send = %+v", result)
+	}
+	reconnected := managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+	if reconnected.Generation <= initialServerUp.Generation {
+		t.Fatalf("reconnected generation = %d, initial %d", reconnected.Generation, initialServerUp.Generation)
+	}
+	received := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Type == transport.EventPacket
+	})
+	if !bytes.Equal(received.Packet.Bytes(), current) {
+		t.Fatalf("post-restart packet = %x, want %x", received.Packet.Bytes(), current)
+	}
+	received.Packet.Release()
 }
 
 func TestRemovePeerCancelsAndJoinsAcceptedSetup(t *testing.T) {
@@ -574,6 +627,21 @@ func managerPeerSnapshot(t *testing.T, metrics *Metrics, id transport.PeerID) Pe
 		}
 	}
 	t.Fatalf("metrics for peer %x are absent", id)
+	return PeerMetricsSnapshot{}
+}
+
+func managerWaitPeerMetrics(t *testing.T, metrics *Metrics, id transport.PeerID, matches func(PeerMetricsSnapshot) bool) PeerMetricsSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		snapshot := managerPeerSnapshot(t, metrics, id)
+		if matches(snapshot) {
+			return snapshot
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	snapshot := managerPeerSnapshot(t, metrics, id)
+	t.Fatalf("timed out waiting for peer metrics: %+v", snapshot)
 	return PeerMetricsSnapshot{}
 }
 
