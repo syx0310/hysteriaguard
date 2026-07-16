@@ -4,6 +4,7 @@ package hysteria
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -13,15 +14,23 @@ import (
 	"golang.zx2c4.com/wireguard/transport"
 )
 
-// Metrics owns process-lifetime counters and per-peer gauges. Removing a peer
-// from a running configuration doesn't erase its counters, which keeps status
-// deltas monotonic across reloads.
+const (
+	defaultMaxMetricPeers = 4096
+	maximumMetricPeers    = 65_536
+)
+
+var ErrInvalidMetricsLimit = errors.New("invalid peer metrics limit")
+
+// Metrics owns process-lifetime counters and a hard-bounded set of per-peer
+// gauges. Managers retire removed peers after their workers have quiesced.
 type Metrics struct {
 	authFailures atomic.Uint64
 	authLimited  atomic.Uint64
 
-	mu    sync.RWMutex
-	peers map[transport.PeerID]*PeerMetrics
+	mu       sync.RWMutex
+	maxPeers int
+	peers    map[transport.PeerID]*PeerMetrics
+	overflow PeerMetrics
 }
 
 type PeerMetrics struct {
@@ -78,7 +87,22 @@ type PeerMetricsSnapshot struct {
 }
 
 func NewMetrics() *Metrics {
-	return &Metrics{peers: make(map[transport.PeerID]*PeerMetrics)}
+	metrics, err := NewMetricsWithLimit(defaultMaxMetricPeers)
+	if err != nil {
+		panic(err)
+	}
+	return metrics
+
+}
+
+func NewMetricsWithLimit(maxPeers int) (*Metrics, error) {
+	if maxPeers <= 0 || maxPeers > maximumMetricPeers {
+		return nil, ErrInvalidMetricsLimit
+	}
+	return &Metrics{
+		maxPeers: maxPeers,
+		peers:    make(map[transport.PeerID]*PeerMetrics, maxPeers),
+	}, nil
 }
 
 func (m *Metrics) peer(id transport.PeerID) *PeerMetrics {
@@ -94,11 +118,26 @@ func (m *Metrics) peer(id transport.PeerID) *PeerMetrics {
 	m.mu.Lock()
 	peer = m.peers[id]
 	if peer == nil {
-		peer = new(PeerMetrics)
-		m.peers[id] = peer
+		if len(m.peers) == m.maxPeers {
+			peer = &m.overflow
+		} else {
+			peer = new(PeerMetrics)
+			m.peers[id] = peer
+		}
 	}
 	m.mu.Unlock()
 	return peer
+}
+
+// RetirePeer removes label state after no worker can retain or update the
+// returned PeerMetrics pointer. Global authentication counters are unaffected.
+func (m *Metrics) RetirePeer(id transport.PeerID) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.peers, id)
+	m.mu.Unlock()
 }
 
 func (m *Metrics) snapshot() MetricsSnapshot {

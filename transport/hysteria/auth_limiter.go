@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+const (
+	maximumAuthRate    = 100_000
+	maximumAuthBurst   = 100_000
+	maximumAuthSources = 65_536
+)
+
 type authLimiterConfig struct {
 	ratePerSecond float64
 	burst         int
@@ -43,7 +49,8 @@ type authLimiter struct {
 }
 
 func newAuthLimiter(config authLimiterConfig) (*authLimiter, error) {
-	if config.ratePerSecond <= 0 || math.IsNaN(config.ratePerSecond) || math.IsInf(config.ratePerSecond, 0) || config.burst <= 0 || config.maxSources <= 0 {
+	if config.ratePerSecond <= 0 || config.ratePerSecond > maximumAuthRate || math.IsNaN(config.ratePerSecond) || math.IsInf(config.ratePerSecond, 0) ||
+		config.burst <= 0 || config.burst > maximumAuthBurst || config.maxSources <= 0 || config.maxSources > maximumAuthSources {
 		return nil, fmt.Errorf("invalid authentication limiter configuration")
 	}
 	if config.clock == nil {
@@ -65,10 +72,10 @@ func (l *authLimiter) allow(address netip.Addr) bool {
 		return false
 	}
 	address = address.Unmap()
-	now := l.clock()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.clock()
 	l.refill(&l.global, now)
 	element := l.sources[address]
 	if element == nil {
@@ -97,7 +104,6 @@ func (l *authLimiter) allow(address netip.Addr) bool {
 
 func (l *authLimiter) refill(bucket *tokenBucket, now time.Time) {
 	if now.Before(bucket.last) {
-		bucket.last = now
 		return
 	}
 	if elapsed := now.Sub(bucket.last).Seconds(); elapsed > 0 {

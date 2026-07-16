@@ -84,6 +84,34 @@ func TestMetricsConcurrentUpdatesRemainBoundedToPeers(t *testing.T) {
 	}
 }
 
+func TestMetricsHardBoundAndRetirement(t *testing.T) {
+	metrics, err := NewMetricsWithLimit(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := transport.PeerID{1}
+	second := transport.PeerID{2}
+	third := transport.PeerID{3}
+	metrics.peer(first).txPackets.Add(1)
+	metrics.peer(second).txPackets.Add(2)
+	metrics.peer(third).txPackets.Add(4)
+	if snapshot := metrics.Snapshot(); len(snapshot.Peers) != 2 {
+		t.Fatalf("peer metric cardinality = %d", len(snapshot.Peers))
+	}
+	metrics.RetirePeer(first)
+	metrics.peer(third).txPackets.Add(8)
+	snapshot := metrics.Snapshot()
+	if len(snapshot.Peers) != 2 || snapshot.Peers[1].PeerID != third || snapshot.Peers[1].TxPackets != 8 {
+		t.Fatalf("retired metric slot was not reused safely: %+v", snapshot.Peers)
+	}
+	if _, err := NewMetricsWithLimit(0); !errors.Is(err, ErrInvalidMetricsLimit) {
+		t.Fatalf("zero limit error = %v", err)
+	}
+	if _, err := NewMetricsWithLimit(maximumMetricPeers + 1); !errors.Is(err, ErrInvalidMetricsLimit) {
+		t.Fatalf("oversize limit error = %v", err)
+	}
+}
+
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }

@@ -64,8 +64,11 @@ func TestAuthLimiterRejectsUnsafeAddressesAndConfiguration(t *testing.T) {
 		{},
 		{ratePerSecond: math.NaN(), burst: 1, maxSources: 1},
 		{ratePerSecond: math.Inf(1), burst: 1, maxSources: 1},
+		{ratePerSecond: maximumAuthRate + 1, burst: 1, maxSources: 1},
 		{ratePerSecond: 1, burst: 0, maxSources: 1},
+		{ratePerSecond: 1, burst: maximumAuthBurst + 1, maxSources: 1},
 		{ratePerSecond: 1, burst: 1, maxSources: 0},
+		{ratePerSecond: 1, burst: 1, maxSources: maximumAuthSources + 1},
 	} {
 		if _, err := newAuthLimiter(config); err == nil {
 			t.Fatalf("accepted invalid config: %+v", config)
@@ -88,10 +91,39 @@ func TestAuthLimiterRejectsUnsafeAddressesAndConfiguration(t *testing.T) {
 	}
 }
 
+func TestAuthLimiterClockRollbackDoesNotDoubleRefill(t *testing.T) {
+	now := time.Unix(100, 0)
+	limiter, err := newAuthLimiter(authLimiterConfig{
+		ratePerSecond: 1,
+		burst:         1,
+		maxSources:    1,
+		clock:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := netip.MustParseAddr("192.0.2.1")
+	if !limiter.allow(address) {
+		t.Fatal("initial token was unavailable")
+	}
+	now = now.Add(-time.Second)
+	if limiter.allow(address) {
+		t.Fatal("clock rollback created a token")
+	}
+	now = time.Unix(100, 0).Add(500 * time.Millisecond)
+	if limiter.allow(address) {
+		t.Fatal("rollback moved the refill epoch and created a token early")
+	}
+	now = time.Unix(101, 0)
+	if !limiter.allow(address) {
+		t.Fatal("token did not refill from the original epoch")
+	}
+}
+
 func TestAuthLimiterConcurrentSourceBound(t *testing.T) {
 	limiter, err := newAuthLimiter(authLimiterConfig{
-		ratePerSecond: 1_000_000,
-		burst:         1_000_000,
+		ratePerSecond: maximumAuthRate,
+		burst:         maximumAuthBurst,
 		maxSources:    16,
 		clock:         func() time.Time { return time.Unix(100, 0) },
 	})
