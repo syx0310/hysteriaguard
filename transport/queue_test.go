@@ -148,3 +148,62 @@ func TestPacketQueueRejectsReleasedPacketAfterPoolReuse(t *testing.T) {
 	current.Release()
 	queue.Close()
 }
+
+func TestPacketQueueDeferredReleasePaths(t *testing.T) {
+	t.Run("oversize", func(t *testing.T) {
+		queue, _ := NewPacketQueue(1)
+		var releases atomic.Int32
+		result, deferred := queue.EnqueueDeferred(countedPacket(2, &releases, 1))
+		if result.Accepted || result.Reason != QueueDropPacketTooLarge || deferred.Len() != 1 {
+			t.Fatalf("oversize result = %+v, deferred=%d", result, deferred.Len())
+		}
+		if got := releases.Load(); got != 0 {
+			t.Fatalf("release callback ran before deferred Release: %d", got)
+		}
+		deferred.Release()
+		if got := releases.Load(); got != 1 {
+			t.Fatalf("release callback count = %d, want 1", got)
+		}
+		queue.Close()
+	})
+
+	t.Run("drop-oldest", func(t *testing.T) {
+		queue, _ := NewPacketQueue(1)
+		var oldReleases, newReleases atomic.Int32
+		if result := queue.Enqueue(countedPacket(1, &oldReleases, 1)); !result.Accepted {
+			t.Fatalf("initial Enqueue result = %+v", result)
+		}
+		result, deferred := queue.EnqueueDeferred(countedPacket(1, &newReleases, 2))
+		if !result.Accepted || result.Reason != QueueDropOldest || deferred.Len() != 1 {
+			t.Fatalf("drop-oldest result = %+v, deferred=%d", result, deferred.Len())
+		}
+		if got := oldReleases.Load(); got != 0 {
+			t.Fatalf("oldest callback ran before deferred Release: %d", got)
+		}
+		deferred.Release()
+		if got := oldReleases.Load(); got != 1 {
+			t.Fatalf("oldest callback count = %d, want 1", got)
+		}
+		queue.Close()
+		if got := newReleases.Load(); got != 1 {
+			t.Fatalf("new packet callback count = %d, want 1", got)
+		}
+	})
+
+	t.Run("closed", func(t *testing.T) {
+		queue, _ := NewPacketQueue(1)
+		queue.Close()
+		var releases atomic.Int32
+		result, deferred := queue.EnqueueDeferred(countedPacket(1, &releases, 1))
+		if result.Accepted || result.Reason != QueueDropClosed || deferred.Len() != 1 {
+			t.Fatalf("closed result = %+v, deferred=%d", result, deferred.Len())
+		}
+		if got := releases.Load(); got != 0 {
+			t.Fatalf("closed callback ran before deferred Release: %d", got)
+		}
+		deferred.Release()
+		if got := releases.Load(); got != 1 {
+			t.Fatalf("closed callback count = %d, want 1", got)
+		}
+	})
+}

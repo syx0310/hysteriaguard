@@ -500,3 +500,166 @@ func TestManagerCloseUnblocksRunningAddPeer(t *testing.T) {
 		t.Fatalf("AddPeer error = %v, want ErrClosed or context.Canceled", err)
 	}
 }
+
+func TestManagerOversizeReleaseCallbackCanReenterSetMark(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{TxQueueBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+
+	callbackResult := make(chan error, 1)
+	buffer := make([]byte, transport.PacketHeadroom+2)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 2, func() {
+		callbackResult <- manager.SetMark(7)
+	})
+	sent := make(chan transport.SendResult, 1)
+	go func() { sent <- manager.Send(id, packet) }()
+	select {
+	case result := <-sent:
+		if result.Accepted() || result.Status != transport.SendDroppedQueueFull {
+			t.Fatalf("oversize Send result = %+v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("oversize release callback deadlocked while reentering SetMark")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("SetMark from release callback: %v", err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerEvictionReleaseCallbackCanReenterSetMark(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{TxQueueBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	dequeueBlocked := make(chan struct{})
+	allowDequeue := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-allowDequeue:
+		default:
+			close(allowDequeue)
+		}
+		_ = manager.Close()
+	})
+	var hookCalls atomic.Int32
+	manager.beforePeerDequeue = func() {
+		if hookCalls.Add(1) == 1 {
+			close(dequeueBlocked)
+			<-allowDequeue
+		}
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	<-dequeueBlocked
+
+	callbackResult := make(chan error, 1)
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
+		callbackResult <- manager.SetMark(9)
+	})
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("initial Send result = %+v", result)
+	}
+
+	sent := make(chan transport.SendResult, 1)
+	go func() { sent <- manager.Send(id, transport.NewPacketCopy([]byte{2})) }()
+	select {
+	case result := <-sent:
+		if !result.Accepted() || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
+			t.Fatalf("evicting Send result = %+v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("eviction release callback deadlocked while reentering SetMark")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("SetMark from eviction callback: %v", err)
+	}
+	close(allowDequeue)
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerOversizeReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{TxQueueBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+
+	callbackResult := make(chan error, 1)
+	buffer := make([]byte, transport.PacketHeadroom+2)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 2, func() {
+		callbackResult <- manager.Close()
+	})
+	sent := make(chan transport.SendResult, 1)
+	go func() { sent <- manager.Send(id, packet) }()
+	select {
+	case result := <-sent:
+		if result.Accepted() || result.Status != transport.SendDroppedQueueFull {
+			t.Fatalf("oversize Send result = %+v", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("release callback Close waited on its own in-flight Send")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("Close from release callback: %v", err)
+	}
+	select {
+	case _, ok := <-manager.Events():
+		if ok {
+			t.Fatal("Events remained open after callback Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("callback Close did not close Events")
+	}
+}
+
+func TestManagerQueuedReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{TxQueueBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	callbackResult := make(chan error, 1)
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
+		callbackResult <- manager.Close()
+	})
+	manager.mu.Lock()
+	queue := manager.peers[id].queue
+	manager.mu.Unlock()
+	if result := queue.Enqueue(packet); !result.Accepted {
+		t.Fatalf("queued packet result = %+v", result)
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued release callback recursively deadlocked Close")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("recursive Close from queued callback: %v", err)
+	}
+}

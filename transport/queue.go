@@ -31,6 +31,22 @@ type EnqueueResult struct {
 	DroppedBytes   int
 }
 
+// PacketReleases owns packets removed from a queue operation. Release must be
+// called exactly once by users of the deferred queue APIs. Packet.Release is
+// idempotent, so an accidental copied batch still cannot invoke a callback more
+// than once.
+type PacketReleases struct {
+	packets []*Packet
+}
+
+func (r PacketReleases) Release() {
+	for _, packet := range r.packets {
+		packet.Release()
+	}
+}
+
+func (r PacketReleases) Len() int { return len(r.packets) }
+
 // PacketQueue is a single-consumer, byte-bounded FIFO. Enqueue takes ownership
 // of every live packet. Already released packets are rejected without touching
 // their potentially reused backing buffer. When capacity is exhausted, old
@@ -59,35 +75,42 @@ func (q *PacketQueue) signal() {
 }
 
 func (q *PacketQueue) Enqueue(packet *Packet) EnqueueResult {
+	result, releases := q.EnqueueDeferred(packet)
+	releases.Release()
+	return result
+}
+
+// EnqueueDeferred performs the queue mutation without invoking Packet release
+// callbacks. The caller owns the returned releases and must call Release after
+// dropping any outer lifecycle locks or in-flight operation registrations.
+func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketReleases) {
 	if packet == nil {
-		return EnqueueResult{Reason: QueueDropPacketTooLarge}
+		return EnqueueResult{Reason: QueueDropPacketTooLarge}, PacketReleases{}
 	}
 	if packet.Released() {
 		return EnqueueResult{
 			Reason:         QueueDropAlreadyReleased,
 			DroppedPackets: 1,
 			DroppedBytes:   packet.Len(),
-		}
+		}, PacketReleases{}
 	}
 
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		packet.Release()
 		return EnqueueResult{
 			Reason:         QueueDropClosed,
 			DroppedPackets: 1,
 			DroppedBytes:   packet.Len(),
-		}
+		}, PacketReleases{packets: []*Packet{packet}}
 	}
 	if packet.Len() > q.maxBytes {
 		q.mu.Unlock()
-		packet.Release()
 		return EnqueueResult{
 			Reason:         QueueDropPacketTooLarge,
 			DroppedPackets: 1,
 			DroppedBytes:   packet.Len(),
-		}
+		}, PacketReleases{packets: []*Packet{packet}}
 	}
 
 	dropped := make([]*Packet, 0, 1)
@@ -108,16 +131,13 @@ func (q *PacketQueue) Enqueue(packet *Packet) EnqueueResult {
 	q.signal()
 	q.mu.Unlock()
 
-	for _, old := range dropped {
-		old.Release()
-	}
 	result := EnqueueResult{Accepted: true}
 	if len(dropped) != 0 {
 		result.Reason = QueueDropOldest
 		result.DroppedPackets = len(dropped)
 		result.DroppedBytes = droppedBytes
 	}
-	return result
+	return result, PacketReleases{packets: dropped}
 }
 
 // Dequeue blocks until a packet is available, the queue closes, or ctx ends.
@@ -169,8 +189,15 @@ func (q *PacketQueue) TryDequeue() (*Packet, bool) {
 // SetMaxBytes updates the bound and releases oldest packets immediately when
 // the queue no longer fits.
 func (q *PacketQueue) SetMaxBytes(maxBytes int) (EnqueueResult, error) {
+	result, releases, err := q.SetMaxBytesDeferred(maxBytes)
+	releases.Release()
+	return result, err
+}
+
+// SetMaxBytesDeferred updates the bound while deferring release callbacks.
+func (q *PacketQueue) SetMaxBytesDeferred(maxBytes int) (EnqueueResult, PacketReleases, error) {
 	if maxBytes <= 0 {
-		return EnqueueResult{}, ErrInvalidQueueLimit
+		return EnqueueResult{}, PacketReleases{}, ErrInvalidQueueLimit
 	}
 	q.mu.Lock()
 	q.maxBytes = maxBytes
@@ -185,9 +212,6 @@ func (q *PacketQueue) SetMaxBytes(maxBytes int) (EnqueueResult, error) {
 		dropped = append(dropped, old)
 	}
 	q.mu.Unlock()
-	for _, packet := range dropped {
-		packet.Release()
-	}
 	result := EnqueueResult{
 		Accepted:       true,
 		DroppedPackets: len(dropped),
@@ -196,11 +220,18 @@ func (q *PacketQueue) SetMaxBytes(maxBytes int) (EnqueueResult, error) {
 	if len(dropped) != 0 {
 		result.Reason = QueueDropOldest
 	}
-	return result, nil
+	return result, PacketReleases{packets: dropped}, nil
 }
 
 // Drain releases every queued packet while keeping the queue reusable.
 func (q *PacketQueue) Drain() EnqueueResult {
+	result, releases := q.DrainDeferred()
+	releases.Release()
+	return result
+}
+
+// DrainDeferred removes every packet while deferring release callbacks.
+func (q *PacketQueue) DrainDeferred() (EnqueueResult, PacketReleases) {
 	q.mu.Lock()
 	packets := make([]*Packet, 0, q.items.Len())
 	droppedBytes := q.bytes
@@ -210,22 +241,26 @@ func (q *PacketQueue) Drain() EnqueueResult {
 	q.items.Init()
 	q.bytes = 0
 	q.mu.Unlock()
-	for _, packet := range packets {
-		packet.Release()
-	}
 	return EnqueueResult{
 		Reason:         QueueDropClosed,
 		DroppedPackets: len(packets),
 		DroppedBytes:   droppedBytes,
-	}
+	}, PacketReleases{packets: packets}
 }
 
 // Close is terminal and releases every queued packet.
 func (q *PacketQueue) Close() EnqueueResult {
+	result, releases := q.CloseDeferred()
+	releases.Release()
+	return result
+}
+
+// CloseDeferred closes the queue while deferring release callbacks.
+func (q *PacketQueue) CloseDeferred() (EnqueueResult, PacketReleases) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		return EnqueueResult{Reason: QueueDropClosed}
+		return EnqueueResult{Reason: QueueDropClosed}, PacketReleases{}
 	}
 	q.closed = true
 	packets := make([]*Packet, 0, q.items.Len())
@@ -237,14 +272,11 @@ func (q *PacketQueue) Close() EnqueueResult {
 	q.bytes = 0
 	q.signal()
 	q.mu.Unlock()
-	for _, packet := range packets {
-		packet.Release()
-	}
 	return EnqueueResult{
 		Reason:         QueueDropClosed,
 		DroppedPackets: len(packets),
 		DroppedBytes:   droppedBytes,
-	}
+	}, PacketReleases{packets: packets}
 }
 
 func (q *PacketQueue) Stats() (packets, bytes, maxBytes int, closed bool) {
