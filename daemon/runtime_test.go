@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria"
+)
+
+func TestRuntimeReloadRemovesAndReaddsCompleteCatalog(t *testing.T) {
+	oldResolved := new(config.ResolvedConfig)
+	nextResolved := new(config.ResolvedConfig)
+	first := transport.PeerID{1}
+	second := transport.PeerID{2}
+	old := deployment{resolved: oldResolved, peers: PeerCatalog{first: rawPeer(1024)}}
+	next := deployment{resolved: nextResolved, peers: PeerCatalog{first: rawPeer(2048), second: rawPeer(4096)}}
+	manager := newFakeRuntimeManager(oldResolved)
+	raw := newFakeRuntimeDevice(old.peers)
+	runtime := testRuntime(manager, raw, old)
+	if err := runtime.applyDeployment(context.Background(), next, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls := []string{"down", "remove:01", "add:01", "add:02", "up"}
+	if !reflect.DeepEqual(raw.calls, wantCalls) {
+		t.Fatalf("device calls = %v, want %v", raw.calls, wantCalls)
+	}
+	if manager.current != nextResolved || runtime.current.resolved != nextResolved {
+		t.Fatal("new manager deployment was not committed")
+	}
+	if !reflect.DeepEqual(raw.peers, next.peers) || !reflect.DeepEqual(runtime.actual, next.peers) {
+		t.Fatalf("new peer catalog not installed: raw=%v actual=%v", raw.peers, runtime.actual)
+	}
+}
+
+func TestRuntimeReloadFailureRestoresOldCatalogAndRestarts(t *testing.T) {
+	oldResolved := new(config.ResolvedConfig)
+	nextResolved := new(config.ResolvedConfig)
+	oldID := transport.PeerID{1}
+	newID := transport.PeerID{2}
+	failingID := transport.PeerID{3}
+	old := deployment{resolved: oldResolved, peers: PeerCatalog{oldID: rawPeer(1024)}}
+	next := deployment{resolved: nextResolved, peers: PeerCatalog{newID: rawPeer(2048), failingID: rawPeer(4096)}}
+	manager := newFakeRuntimeManager(oldResolved)
+	raw := newFakeRuntimeDevice(old.peers)
+	raw.failAddOnce[failingID] = true
+	runtime := testRuntime(manager, raw, old)
+	err := runtime.applyDeployment(context.Background(), next, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "replace peers") {
+		t.Fatalf("reload error = %v", err)
+	}
+	if manager.current != oldResolved || runtime.current.resolved != oldResolved {
+		t.Fatal("manager configuration was not rolled back")
+	}
+	if !reflect.DeepEqual(raw.peers, old.peers) || !reflect.DeepEqual(runtime.actual, old.peers) {
+		t.Fatalf("old peer catalog not restored: raw=%v actual=%v", raw.peers, runtime.actual)
+	}
+	if raw.upCalls != 1 || raw.downCalls != 1 {
+		t.Fatalf("rollback lifecycle down=%d up=%d", raw.downCalls, raw.upCalls)
+	}
+	wantReloads := []*config.ResolvedConfig{nextResolved, oldResolved}
+	if !reflect.DeepEqual(manager.reloads, wantReloads) {
+		t.Fatalf("manager reloads = %p %p, want next then old", manager.reloads[0], manager.reloads[1])
+	}
+}
+
+func TestRuntimeReloadCancellationAfterManagerReloadRestoresOldDeployment(t *testing.T) {
+	oldResolved := new(config.ResolvedConfig)
+	nextResolved := new(config.ResolvedConfig)
+	oldID := transport.PeerID{1}
+	nextID := transport.PeerID{2}
+	old := deployment{resolved: oldResolved, peers: PeerCatalog{oldID: rawPeer(1024)}}
+	next := deployment{resolved: nextResolved, peers: PeerCatalog{nextID: rawPeer(2048)}}
+	manager := newFakeRuntimeManager(oldResolved)
+	raw := newFakeRuntimeDevice(old.peers)
+	runtime := testRuntime(manager, raw, old)
+	ctx, cancel := context.WithCancel(context.Background())
+	manager.reloadHook = func(resolved *config.ResolvedConfig) {
+		if resolved == nextResolved {
+			cancel()
+		}
+	}
+	err := runtime.applyDeployment(ctx, next, nil, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("reload error = %v", err)
+	}
+	if runtime.current.resolved != oldResolved || manager.current != oldResolved || !reflect.DeepEqual(runtime.actual, old.peers) || !reflect.DeepEqual(raw.peers, old.peers) {
+		t.Fatalf("canceled reload was not restored: current=%p manager=%p actual=%v raw=%v", runtime.current.resolved, manager.current, runtime.actual, raw.peers)
+	}
+	if raw.upCalls != 1 {
+		t.Fatalf("old deployment restart count = %d", raw.upCalls)
+	}
+}
+
+func TestRuntimeMarksRollbackFailureAsTerminal(t *testing.T) {
+	oldResolved := new(config.ResolvedConfig)
+	nextResolved := new(config.ResolvedConfig)
+	oldID := transport.PeerID{1}
+	failingID := transport.PeerID{2}
+	old := deployment{resolved: oldResolved, peers: PeerCatalog{oldID: rawPeer(1024)}}
+	next := deployment{resolved: nextResolved, peers: PeerCatalog{failingID: rawPeer(2048)}}
+	manager := newFakeRuntimeManager(oldResolved)
+	raw := newFakeRuntimeDevice(old.peers)
+	raw.failAddOnce[failingID] = true
+	raw.failUp = true
+	runtime := testRuntime(manager, raw, old)
+	if err := runtime.applyDeployment(context.Background(), next, nil, false); !errors.Is(err, ErrReloadRollbackFailed) {
+		t.Fatalf("rollback failure error = %v", err)
+	}
+}
+
+func TestRuntimeSwitchesMetricsListenerAndJoinsMonitorOnClose(t *testing.T) {
+	resolved := new(config.ResolvedConfig)
+	current := deployment{resolved: resolved, peers: PeerCatalog{}, metricsAddress: "old"}
+	manager := newFakeRuntimeManager(resolved)
+	raw := newFakeRuntimeDevice(current.peers)
+	runtime := testRuntime(manager, raw, current)
+	runtime.metrics = hysteria.NewMetrics()
+	oldServer, err := PrepareMetricsServer("127.0.0.1:0", runtime.metrics, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldServer.Start()
+	runtime.metricsHTTP = oldServer
+	runtime.monitorMetrics(oldServer)
+	nextServer, err := PrepareMetricsServer("127.0.0.1:0", runtime.metrics, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := deployment{resolved: resolved, peers: PeerCatalog{}, metricsAddress: "new"}
+	if err := runtime.applyDeployment(context.Background(), next, nextServer, true); err != nil {
+		t.Fatal(err)
+	}
+	response, err := (&http.Client{Timeout: time.Second}).Get("http://" + nextServer.Addr().String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("new metrics status = %d", response.StatusCode)
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, open := <-runtime.Errors(); open {
+		t.Fatal("runtime errors channel remained open after monitor join")
+	}
+}
+
+func TestRuntimeReportsOldMetricsShutdownFailureWithoutRollingBack(t *testing.T) {
+	oldResolved := new(config.ResolvedConfig)
+	nextResolved := new(config.ResolvedConfig)
+	current := deployment{resolved: oldResolved, peers: PeerCatalog{}, metricsAddress: "old"}
+	manager := newFakeRuntimeManager(oldResolved)
+	raw := newFakeRuntimeDevice(current.peers)
+	runtime := testRuntime(manager, raw, current)
+	injected := errors.New("injected listener close failure")
+	runtime.metricsHTTP = &MetricsServer{listener: errorListener{err: injected}}
+	next := deployment{resolved: nextResolved, peers: PeerCatalog{}, metricsAddress: "disabled"}
+	if err := runtime.applyDeployment(context.Background(), next, nil, true); err != nil {
+		t.Fatalf("effective reload failed: %v", err)
+	}
+	if runtime.current.resolved != nextResolved || manager.current != nextResolved {
+		t.Fatal("metrics cleanup error rolled back effective configuration")
+	}
+	select {
+	case err := <-runtime.Errors():
+		if !errors.Is(err, injected) {
+			t.Fatalf("runtime error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("metrics cleanup failure was not reported")
+	}
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testRuntime(manager *fakeRuntimeManager, raw *fakeRuntimeDevice, current deployment) *Runtime {
+	return &Runtime{
+		builder: Builder{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
+		manager: manager,
+		device:  raw,
+		current: current,
+		actual:  cloneCatalog(current.peers),
+		errors:  make(chan error, 1),
+		closed:  make(chan struct{}),
+	}
+}
+
+func rawPeer(queue int) device.RawPeerConfig {
+	return device.RawPeerConfig{Transport: transport.PeerConfig{TxQueueBytes: queue}}
+}
+
+type fakeRuntimeDevice struct {
+	peers       PeerCatalog
+	calls       []string
+	failAddOnce map[transport.PeerID]bool
+	downCalls   int
+	upCalls     int
+	closed      bool
+	failUp      bool
+}
+
+func newFakeRuntimeDevice(peers PeerCatalog) *fakeRuntimeDevice {
+	return &fakeRuntimeDevice{peers: cloneCatalog(peers), failAddOnce: make(map[transport.PeerID]bool)}
+}
+
+func (d *fakeRuntimeDevice) Up() error {
+	d.calls = append(d.calls, "up")
+	d.upCalls++
+	if d.failUp {
+		return errors.New("injected up failure")
+	}
+	return nil
+}
+
+func (d *fakeRuntimeDevice) Down() error {
+	d.calls = append(d.calls, "down")
+	d.downCalls++
+	return nil
+}
+
+func (d *fakeRuntimeDevice) AddPeer(id transport.PeerID, peer device.RawPeerConfig) error {
+	d.calls = append(d.calls, "add:"+peerLabel(id))
+	if d.failAddOnce[id] {
+		delete(d.failAddOnce, id)
+		return errors.New("injected add failure")
+	}
+	if _, exists := d.peers[id]; exists {
+		return device.ErrRawPeerExists
+	}
+	d.peers[id] = cloneRawPeerConfig(peer)
+	return nil
+}
+
+func (d *fakeRuntimeDevice) UpdatePeer(id transport.PeerID, peer device.RawPeerConfig) error {
+	d.calls = append(d.calls, "update:"+peerLabel(id))
+	if _, exists := d.peers[id]; !exists {
+		return device.ErrRawUnknownPeer
+	}
+	d.peers[id] = cloneRawPeerConfig(peer)
+	return nil
+}
+
+func (d *fakeRuntimeDevice) RemovePeer(id transport.PeerID) error {
+	d.calls = append(d.calls, "remove:"+peerLabel(id))
+	if _, exists := d.peers[id]; !exists {
+		return device.ErrRawUnknownPeer
+	}
+	delete(d.peers, id)
+	return nil
+}
+
+func (d *fakeRuntimeDevice) Close() error {
+	d.closed = true
+	return nil
+}
+
+func peerLabel(id transport.PeerID) string { return fmt.Sprintf("%02x", id[0]) }
+
+type fakeRuntimeManager struct {
+	events     chan transport.Event
+	metrics    *hysteria.Metrics
+	current    *config.ResolvedConfig
+	reloads    []*config.ResolvedConfig
+	reloadHook func(*config.ResolvedConfig)
+}
+
+func newFakeRuntimeManager(current *config.ResolvedConfig) *fakeRuntimeManager {
+	return &fakeRuntimeManager{events: make(chan transport.Event), metrics: hysteria.NewMetrics(), current: current}
+}
+
+func (m *fakeRuntimeManager) Start(context.Context, transport.DeviceConfig) error  { return nil }
+func (m *fakeRuntimeManager) Stop() error                                          { return nil }
+func (m *fakeRuntimeManager) AddPeer(transport.PeerID, transport.PeerConfig) error { return nil }
+func (m *fakeRuntimeManager) UpdatePeer(transport.PeerID, transport.PeerConfig) error {
+	return nil
+}
+func (m *fakeRuntimeManager) RemovePeer(transport.PeerID) error { return nil }
+func (m *fakeRuntimeManager) Send(_ transport.PeerID, _ transport.SendIdentity, packet *transport.Packet) transport.SendResult {
+	if packet != nil {
+		packet.Release()
+	}
+	return transport.SendResult{Status: transport.SendAccepted}
+}
+func (m *fakeRuntimeManager) Events() <-chan transport.Event { return m.events }
+func (m *fakeRuntimeManager) SetMark(uint32) error           { return nil }
+func (m *fakeRuntimeManager) Close() error                   { return nil }
+func (m *fakeRuntimeManager) ReloadConfig(resolved *config.ResolvedConfig) error {
+	m.current = resolved
+	m.reloads = append(m.reloads, resolved)
+	if m.reloadHook != nil {
+		m.reloadHook(resolved)
+	}
+	return nil
+}
+func (m *fakeRuntimeManager) Metrics() *hysteria.Metrics { return m.metrics }
+
+type errorListener struct{ err error }
+
+func (errorListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l errorListener) Close() error            { return l.err }
+func (errorListener) Addr() net.Addr            { return &net.TCPAddr{} }

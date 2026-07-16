@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"testing"
+
+	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria"
+	"golang.zx2c4.com/wireguard/tun"
+)
+
+func TestCLICheckHasNoTUNSideEffects(t *testing.T) {
+	resolved := mappingResolvedConfig(t)
+	createdTUN := false
+	managerClosed := false
+	dependencies := Dependencies{
+		LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
+		NewManager: func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) {
+			manager := newFakeRuntimeManager(resolved)
+			return &closeTrackingManager{fakeRuntimeManager: manager, closed: &managerClosed}, nil
+		},
+		CreateTUN: func(string, int) (tun.Device, error) {
+			createdTUN = true
+			return nil, errors.New("must not be called")
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	code := Main([]string{"-config", "ignored.toml", "-check"}, &stdout, &stderr, "test", dependencies)
+	if code != 0 || stdout.String() != "configuration OK\n" || stderr.Len() != 0 {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if createdTUN || !managerClosed {
+		t.Fatalf("check side effects: created_tun=%v manager_closed=%v", createdTUN, managerClosed)
+	}
+}
+
+func TestCLIVersionAndRequiredConfig(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Main([]string{"-version"}, &stdout, &stderr, "v1.2.3", Dependencies{}); code != 0 || stdout.String() != "hysteriaguard v1.2.3\n" {
+		t.Fatalf("version code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Main(nil, &stdout, &stderr, "test", Dependencies{}); code != 2 || !strings.Contains(stderr.String(), "-config is required") {
+		t.Fatalf("missing config code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+func TestCLISignalExitPreservesAtomicStartupOrdering(t *testing.T) {
+	resolved := mappingResolvedConfig(t)
+	manager := newFakeRuntimeManager(resolved)
+	tunDevice := newFakeTUN("hg-actual")
+	var raw *fakeRuntimeDevice
+	metricsPrepared := false
+	configured := false
+	signalsStopped := false
+	signalChannel := make(chan os.Signal, 1)
+	signalChannel <- os.Interrupt
+	dependencies := Dependencies{
+		LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
+		NewManager:   func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return manager, nil },
+		CreateTUN:    func(string, int) (tun.Device, error) { return tunDevice, nil },
+		NewDevice: func(_ tun.Device, _ transport.Manager, _ *device.Logger, _ device.RawDeviceConfig) (RuntimeDevice, error) {
+			raw = newFakeRuntimeDevice(PeerCatalog{})
+			return raw, nil
+		},
+		Listen: func(_, _ string) (net.Listener, error) {
+			metricsPrepared = true
+			return net.Listen("tcp", "127.0.0.1:0")
+		},
+		ConfigureInterface: func(_ context.Context, name string, _ []netip.Prefix, _ int) error {
+			if name != "hg-actual" || raw == nil || len(raw.peers) != 1 || !metricsPrepared || raw.upCalls != 0 {
+				return errors.New("interface configured before peers and metrics were ready")
+			}
+			configured = true
+			return nil
+		},
+		SubscribeSignals: func() (<-chan os.Signal, func()) {
+			return signalChannel, func() { signalsStopped = true }
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Main([]string{"-config", "ignored.toml"}, &stdout, &stderr, "test", dependencies); code != 0 {
+		t.Fatalf("exit code=%d stderr=%q", code, stderr.String())
+	}
+	if !configured || raw == nil || raw.upCalls != 1 || !raw.closed || !signalsStopped {
+		t.Fatalf("configured=%v up=%d closed=%v signals_stopped=%v", configured, raw.upCalls, raw.closed, signalsStopped)
+	}
+}
+
+type closeTrackingManager struct {
+	*fakeRuntimeManager
+	closed *bool
+}
+
+func (m *closeTrackingManager) Close() error {
+	*m.closed = true
+	return nil
+}
+
+type fakeTUN struct {
+	name   string
+	events chan tun.Event
+	closed bool
+}
+
+func newFakeTUN(name string) *fakeTUN { return &fakeTUN{name: name, events: make(chan tun.Event)} }
+
+func (*fakeTUN) File() *os.File { return nil }
+func (*fakeTUN) Read([][]byte, []int, int) (int, error) {
+	return 0, io.EOF
+}
+func (*fakeTUN) Write(buffers [][]byte, _ int) (int, error) { return len(buffers), nil }
+func (*fakeTUN) MTU() (int, error)                          { return 1280, nil }
+func (t *fakeTUN) Name() (string, error)                    { return t.name, nil }
+func (t *fakeTUN) Events() <-chan tun.Event                 { return t.events }
+func (t *fakeTUN) Close() error {
+	t.closed = true
+	return nil
+}
+func (*fakeTUN) BatchSize() int { return 1 }

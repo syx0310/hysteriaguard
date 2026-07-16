@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const defaultCommandTimeout = 10 * time.Second
+
+var ErrUnsupportedPlatform = errors.New("interface configuration is unsupported on this platform")
+
+// CommandRunner runs a binary directly. Arguments are never passed through a
+// shell, so interface names and addresses cannot become shell syntax.
+type CommandRunner interface {
+	Run(context.Context, string, ...string) error
+}
+
+type ExecRunner struct {
+	Timeout time.Duration
+}
+
+func (r ExecRunner) Run(parent context.Context, binary string, args ...string) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = defaultCommandTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	if err := exec.CommandContext(ctx, binary, args...).Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s timed out", binary)
+		}
+		// Do not include subprocess output: platform tools can echo command-line
+		// input, and daemon errors must remain safe to log.
+		return fmt.Errorf("%s failed: %w", binary, err)
+	}
+	return nil
+}
+
+type InterfaceCommand struct {
+	Binary string
+	Args   []string
+}
+
+type OSInterfaceConfigurator struct {
+	GOOS   string
+	Runner CommandRunner
+}
+
+func (c OSInterfaceConfigurator) Configure(ctx context.Context, name string, addresses []netip.Prefix, mtu int) error {
+	goos := c.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	commands, err := InterfaceCommands(goos, name, addresses, mtu)
+	if err != nil {
+		return err
+	}
+	runner := c.Runner
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	for index, command := range commands {
+		if err := runner.Run(ctx, command.Binary, command.Args...); err != nil {
+			return fmt.Errorf("configure interface step %d: %w", index+1, err)
+		}
+	}
+	return nil
+}
+
+func InterfaceCommands(goos, name string, addresses []netip.Prefix, mtu int) ([]InterfaceCommand, error) {
+	if name == "" || strings.HasPrefix(name, "-") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return nil, errors.New("invalid interface name")
+	}
+	if mtu <= 0 {
+		return nil, errors.New("invalid interface MTU")
+	}
+	for _, prefix := range addresses {
+		if !prefix.IsValid() || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() {
+			return nil, fmt.Errorf("invalid interface address %s", prefix)
+		}
+	}
+	switch goos {
+	case "linux":
+		return linuxInterfaceCommands(name, addresses, mtu), nil
+	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return bsdInterfaceCommands(name, addresses, mtu), nil
+	case "windows":
+		return windowsInterfaceCommands(name, addresses, mtu), nil
+	default:
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedPlatform, goos)
+	}
+}
+
+func linuxInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []InterfaceCommand {
+	commands := []InterfaceCommand{{Binary: "ip", Args: []string{"link", "set", "dev", name, "mtu", strconv.Itoa(mtu)}}}
+	for _, prefix := range addresses {
+		family := "-4"
+		if prefix.Addr().Is6() {
+			family = "-6"
+		}
+		commands = append(commands, InterfaceCommand{Binary: "ip", Args: []string{family, "address", "replace", prefix.String(), "dev", name}})
+	}
+	return append(commands, InterfaceCommand{Binary: "ip", Args: []string{"link", "set", "dev", name, "up"}})
+}
+
+func bsdInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []InterfaceCommand {
+	commands := []InterfaceCommand{{Binary: "ifconfig", Args: []string{name, "mtu", strconv.Itoa(mtu)}}}
+	for _, prefix := range addresses {
+		if prefix.Addr().Is4() {
+			mask := net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
+			commands = append(commands, InterfaceCommand{Binary: "ifconfig", Args: []string{name, "inet", prefix.Addr().String(), "netmask", mask, "alias"}})
+			continue
+		}
+		commands = append(commands, InterfaceCommand{Binary: "ifconfig", Args: []string{name, "inet6", prefix.String(), "alias"}})
+	}
+	return append(commands, InterfaceCommand{Binary: "ifconfig", Args: []string{name, "up"}})
+}
+
+func windowsInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []InterfaceCommand {
+	mtuText := "mtu=" + strconv.Itoa(mtu)
+	commands := []InterfaceCommand{
+		{Binary: "netsh", Args: []string{"interface", "ipv4", "set", "subinterface", name, mtuText, "store=active"}},
+		{Binary: "netsh", Args: []string{"interface", "ipv6", "set", "subinterface", name, mtuText, "store=active"}},
+	}
+	for _, prefix := range addresses {
+		if prefix.Addr().Is4() {
+			mask := net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
+			commands = append(commands, InterfaceCommand{Binary: "netsh", Args: []string{"interface", "ipv4", "add", "address", "name=" + name, "address=" + prefix.Addr().String(), "mask=" + mask, "store=active"}})
+			continue
+		}
+		commands = append(commands, InterfaceCommand{Binary: "netsh", Args: []string{"interface", "ipv6", "add", "address", "interface=" + name, "address=" + prefix.String(), "store=active"}})
+	}
+	return append(commands, InterfaceCommand{Binary: "netsh", Args: []string{"interface", "set", "interface", "name=" + name, "admin=enabled"}})
+}

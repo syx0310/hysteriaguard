@@ -1,0 +1,40 @@
+Version = 1
+
+[Interface]
+Name = "hg0"
+Address = ["10.70.0.2/32"]
+MTU = 1280
+PeerID = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+
+[Transport]
+HandshakeTimeout = "10s"
+IdleTimeout = "30s"
+KeepAlive = "10s"
+QueueBytes = 4194304
+InboundQueueBytes = 4194304
+MaxCapsuleBytes = 65536
+MaxCapsuleStateBytes = 262144
+MetricsListenAddress = "127.0.0.1:9090"
+
+[[Peer]]
+PeerID = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+Role = "dial"
+AuthProfile = "masquerade-token"
+Endpoint = "192.0.2.10:443"
+ServerName = "vpn.example.test"
+SPKIPin = "sha256:AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM"
+Token = "env:HG_PEER_TOKEN"
+AllowedIPs = ["10.80.0.0/16"]
+SourceIPs = ["10.70.0.1/32"]
+AssignedToPeer = ["10.70.0.1/32"]
+AssignedByPeer = ["10.70.0.2/32"]
+RoutesToPeer = ["10.70.0.2/32"]
+RoutesByPeer = ["10.80.0.0/16"]
+MaxTx = "100 Mbps"
+MaxRx = "100 Mbps"
+FallbackCongestion = "bbr"
+BBRProfile = "standard"
+QueueBytes = 4194304
+ReconnectMin = "1s"
+ReconnectMax = "30s"
+DuplicateSessionPolicy = "replace-old"

@@ -1,77 +1,91 @@
-# Go Implementation of [WireGuard](https://www.wireguard.com/)
+# HysteriaGuard
 
-This is an implementation of WireGuard in Go.
+HysteriaGuard carries raw IP packets as RFC 9484 CONNECT-IP HTTP Datagrams over
+QUIC. QUIC/TLS authentication, Hysteria bandwidth negotiation, Brutal or BBR
+congestion control, and QUIC DATAGRAM replace the WireGuard transport protocol.
 
-## Usage
+This is not WireGuard-over-QUIC. It does not emit WireGuard handshake or
+transport messages, does not interoperate with WireGuard peers, and does not
+support the `wg` CLI or WireGuard UAPI.
 
-Most Linux kernel WireGuard users are used to adding an interface with `ip link add wg0 type wireguard`. With wireguard-go, instead simply run:
+## Build
 
+Go 1.25 or newer is required.
+
+```sh
+make
+sudo make install
 ```
-$ wireguard-go wg0
+
+The binary is `hysteriaguard`.
+
+## Configuration
+
+Configuration uses WireGuard-shaped TOML with one `[Interface]`, one
+`[Transport]`, and repeated `[[Peer]]` tables. Start from
+[`hysteriaguard.toml.example`](hysteriaguard.toml.example).
+
+```sh
+export HG_PEER_TOKEN='<43-character unpadded base64url token>'
+hysteriaguard -config /etc/hysteriaguard.toml -check
+sudo -E hysteriaguard -config /etc/hysteriaguard.toml
 ```
 
-This will create an interface and fork into the background. To remove the interface, use the usual `ip link del wg0`, or if your system does not support removing interfaces directly, you may instead remove the control socket via `rm -f /var/run/wireguard/wg0.sock`, which will result in wireguard-go shutting down.
+Secrets are references such as `env:HG_PEER_TOKEN` or an absolute `file:` path;
+plaintext tokens are not accepted in TOML. `-verbose` enables debug logging and
+`-version` prints the build version.
 
-To run wireguard-go without forking to the background, pass `-f` or `--foreground`:
+The policy fields have separate directions:
 
+- `AllowedIPs` selects outbound TUN packets for a peer.
+- `SourceIPs` authorizes packet source addresses received from that peer.
+- `AssignedToPeer`, when present, narrows `SourceIPs` to assigned addresses.
+- `RoutesToPeer` authorizes inbound destinations and is advertised to the peer.
+- `AssignedByPeer` and `RoutesByPeer` are ceilings for state received from the peer; they do not widen static raw-device policy.
+- `QueueBytes` bounds the peer's transport queue backing storage.
+
+HysteriaGuard configures the TUN name, addresses, MTU, and administrative-up
+state. It deliberately does **not** install kernel routes for `AllowedIPs`.
+Administrators or a network manager must install routes explicitly and must
+keep each QUIC endpoint reachable outside the tunnel. This avoids recursive
+default-route capture.
+
+Example Linux route setup:
+
+```sh
+ip route add 10.80.0.0/16 dev hg0
 ```
-$ wireguard-go -f wg0
-```
 
-When an interface is running, you may use [`wg(8)`](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8) to configure it, as well as the usual `ip(8)` and `ifconfig(8)` commands.
+## Lifecycle
 
-To run with more logging you may set the environment variable `LOG_LEVEL=debug`.
+`SIGINT` and `SIGTERM` stop the daemon. On Unix, `SIGHUP` loads and resolves a
+complete new snapshot, validates it, stops packet processing, reloads the QUIC
+manager, and removes/re-adds every peer. A failed step restores the old catalog
+and restarts it.
+
+TUN name, address, MTU, and inbound queue size are immutable across `SIGHUP`;
+changing them requires a process restart. Changing the metrics listen address
+is supported when the new address can be bound while the old listener remains
+active.
+
+If `Transport.MetricsListenAddress` is non-empty, the daemon exposes bounded
+Prometheus text metrics only at `GET /metrics`. The HTTP server limits active
+connections and concurrent requests and applies read, write, header, and idle
+timeouts. `Transport.QLogDirectory` should only be enabled for diagnostics.
 
 ## Platforms
 
-### Linux
+The daemon creates TUN devices using the retained wireguard-go platform code.
+It configures interfaces by executing argument arrays directly, never through a
+shell:
 
-This will run on Linux; however you should instead use the kernel module, which is faster and better integrated into the OS. See the [installation page](https://www.wireguard.com/install/) for instructions.
+- Linux: `ip`
+- macOS and BSD: `ifconfig`
+- Windows: `netsh`
 
-### macOS
-
-This runs on macOS using the utun driver. It does not yet support sticky sockets, and won't support fwmarks because of Darwin limitations. Since the utun driver cannot have arbitrary interface names, you must either use `utun[0-9]+` for an explicit interface name or `utun` to have the kernel select one for you. If you choose `utun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
-
-### Windows
-
-This runs on Windows, but you should instead use it from the more [fully featured Windows app](https://git.zx2c4.com/wireguard-windows/about/), which uses this as a module.
-
-### FreeBSD
-
-This will run on FreeBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_USER_COOKIE`.
-
-### OpenBSD
-
-This will run on OpenBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_RTABLE`. Since the tun driver cannot have arbitrary interface names, you must either use `tun[0-9]+` for an explicit interface name or `tun` to have the program select one for you. If you choose `tun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
-
-## Building
-
-This requires an installation of the latest version of [Go](https://go.dev/).
-
-```
-$ git clone https://git.zx2c4.com/wireguard-go
-$ cd wireguard-go
-$ make
-```
+The relevant command must be installed and the process must have permission to
+create and configure a TUN device.
 
 ## License
 
-    Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
-    
-    Permission is hereby granted, free of charge, to any person obtaining a copy of
-    this software and associated documentation files (the "Software"), to deal in
-    the Software without restriction, including without limitation the rights to
-    use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-    of the Software, and to permit persons to whom the Software is furnished to do
-    so, subject to the following conditions:
-    
-    The above copyright notice and this permission notice shall be included in all
-    copies or substantial portions of the Software.
-    
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-    SOFTWARE.
+MIT. Retained and adapted components preserve their upstream license notices.

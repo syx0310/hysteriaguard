@@ -2,30 +2,22 @@ PREFIX ?= /usr
 DESTDIR ?=
 BINDIR ?= $(PREFIX)/bin
 export GO111MODULE := on
+VERSION ?= $(shell git describe --always --dirty --match 'hysteriaguard-v*' 2>/dev/null || printf 0.1.0-dev)
 
-all: generate-version-and-build
+all: hysteriaguard
 
 MAKEFLAGS += --no-print-directory
 
-generate-version-and-build:
-	@export GIT_CEILING_DIRECTORIES="$(realpath $(CURDIR)/..)" && \
-	tag="$$(git describe --dirty 2>/dev/null)" && \
-	ver="$$(printf 'package main\n\nconst Version = "%s"\n' "$$tag")" && \
-	[ "$$(cat version.go 2>/dev/null)" != "$$ver" ] && \
-	echo "$$ver" > version.go && \
-	git update-index --assume-unchanged version.go || true
-	@$(MAKE) wireguard-go
+hysteriaguard: $(wildcard *.go) $(shell find config daemon device transport tun -name '*.go' -type f)
+	go build -trimpath -ldflags "-X main.Version=$(VERSION)" -o "$@" .
 
-wireguard-go: $(wildcard *.go) $(wildcard */*.go)
-	go build -v -o "$@"
-
-install: wireguard-go
-	@install -v -d "$(DESTDIR)$(BINDIR)" && install -v -m 0755 "$<" "$(DESTDIR)$(BINDIR)/wireguard-go"
+install: hysteriaguard
+	@install -v -d "$(DESTDIR)$(BINDIR)" && install -v -m 0755 "$<" "$(DESTDIR)$(BINDIR)/hysteriaguard"
 
 test:
 	go test ./...
 
 clean:
-	rm -f wireguard-go
+	rm -f hysteriaguard
 
-.PHONY: all clean test install generate-version-and-build
+.PHONY: all clean test install
