@@ -357,7 +357,7 @@ func TestConnectionAttemptReservationPrecedesAuthentication(t *testing.T) {
 	}()
 	waitDone(t, entered)
 	_, err = client.OpenSession(testContext(t), request)
-	assertResponseStatus(t, err, http.StatusConflict)
+	assertResponseStatus(t, err, http.StatusNotFound)
 	if calls.Load() != 1 {
 		t.Fatalf("duplicate attempt invoked authenticator %d times", calls.Load())
 	}
@@ -377,13 +377,13 @@ func TestConnectionAttemptReservationPrecedesAuthentication(t *testing.T) {
 func TestGlobalAuthenticationConcurrencyBound(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxConcurrentAuthentications = 1
-	entered := make(chan int32, 2)
+	entered := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	var calls atomic.Int32
 	authenticate := func(ctx context.Context, connection AuthenticationContext, request connectip.AuthRequest) (Authentication, error) {
 		call := calls.Add(1)
-		entered <- call
 		if call == 1 {
+			close(entered)
 			select {
 			case <-releaseFirst:
 			case <-ctx.Done():
@@ -392,58 +392,118 @@ func TestGlobalAuthenticationConcurrencyBound(t *testing.T) {
 		}
 		return testAuthenticator(ctx, connection, request)
 	}
-	stack := newTestStack(t, limits, authenticate, nil)
-	clients := []*Client{stack.dialClient(t), stack.dialClient(t)}
+	type masqueradeObservation struct {
+		header             http.Header
+		bodyIsEmpty        bool
+		getBodyIsNil       bool
+		contentLength      int64
+		transferEncodings  int
+		hasTrailer         bool
+		hasParsedBodyState bool
+	}
+	const (
+		churnConnections = 3
+		streamsPerConn   = 4
+		churnRequests    = churnConnections * streamsPerConn
+	)
+	observations := make(chan masqueradeObservation, churnRequests)
+	masquerade := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		observations <- masqueradeObservation{
+			header:             request.Header.Clone(),
+			bodyIsEmpty:        request.Body == http.NoBody,
+			getBodyIsNil:       request.GetBody == nil,
+			contentLength:      request.ContentLength,
+			transferEncodings:  len(request.TransferEncoding),
+			hasTrailer:         request.Trailer != nil,
+			hasParsedBodyState: request.Form != nil || request.PostForm != nil || request.MultipartForm != nil,
+		}
+		w.WriteHeader(connectip.SuccessStatus)
+	})
+	stack := newTestStack(t, limits, authenticate, masquerade)
+	firstClient := stack.dialClient(t)
+	churnClients := make([]*Client, 0, churnConnections)
+	for range churnConnections {
+		churnClients = append(churnClients, stack.dialClient(t))
+	}
 	type openResult struct {
 		session *Session
 		err     error
 	}
-	results := make(chan openResult, 2)
-	open := func(index int, seed byte) {
-		markers, err := connectip.NewSessionMarkerSet(4)
-		if err != nil {
-			results <- openResult{err: err}
-			return
+	firstMarkers, err := connectip.NewSessionMarkerSet(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstResult := make(chan openResult, 1)
+	go func() {
+		session, err := firstClient.OpenSession(testContext(t), testRequest(testPeerID(13), "good", firstMarkers))
+		firstResult <- openResult{session: session, err: err}
+	}()
+	waitDone(t, entered)
+
+	churnMarkers, err := connectip.NewSessionMarkerSet(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	churnResults := make(chan error, churnRequests)
+	for connectionIndex, client := range churnClients {
+		request := testRequest(testPeerID(byte(20+connectionIndex)), "good", churnMarkers)
+		for range streamsPerConn {
+			go func() {
+				_, err := client.OpenSession(testContext(t), request)
+				churnResults <- err
+			}()
 		}
-		session, err := clients[index].OpenSession(testContext(t), testRequest(testPeerID(seed), "good", markers))
-		results <- openResult{session: session, err: err}
 	}
-	go open(0, 13)
-	if call := <-entered; call != 1 {
-		t.Fatalf("first auth call = %d", call)
+	for range churnRequests {
+		select {
+		case err := <-churnResults:
+			assertResponseStatus(t, err, http.StatusNotFound)
+		case <-time.After(time.Second):
+			t.Fatal("full authentication slot left a request waiting")
+		}
 	}
-	go open(1, 14)
-	select {
-	case call := <-entered:
-		t.Fatalf("auth call %d entered while global slot was occupied", call)
-	case <-time.After(100 * time.Millisecond):
+	if calls.Load() != 1 {
+		t.Fatalf("full authentication slot invoked authenticator %d times", calls.Load())
 	}
+	for range churnRequests {
+		observation := <-observations
+		for name := range observation.header {
+			if isSensitiveMasqueradeHeader(name) {
+				t.Fatalf("full-slot masquerade received sensitive header %q", name)
+			}
+		}
+		if !observation.bodyIsEmpty || !observation.getBodyIsNil || observation.contentLength != 0 ||
+			observation.transferEncodings != 0 || observation.hasTrailer || observation.hasParsedBodyState {
+			t.Fatalf("full-slot masquerade retained tunnel body state: %#v", observation)
+		}
+	}
+
 	close(releaseFirst)
-	if call := <-entered; call != 2 {
-		t.Fatalf("second auth call = %d", call)
+	first := <-firstResult
+	if first.err != nil {
+		t.Fatal(first.err)
 	}
-	opened := make([]*Session, 0, 2)
-	for range 2 {
-		result := <-results
-		if result.err != nil {
-			t.Fatal(result.err)
-		}
-		opened = append(opened, result.session)
+	serverFirst, err := stack.server.Accept(testContext(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	accepted := make([]*Session, 0, 2)
-	for range 2 {
-		session, err := stack.server.Accept(testContext(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		accepted = append(accepted, session)
+
+	retryRequest := testRequest(testPeerID(20), "good", churnMarkers)
+	retry, err := churnClients[0].OpenSession(testContext(t), retryRequest)
+	if err != nil {
+		t.Fatalf("authentication resources did not recover after churn: %v", err)
 	}
-	for _, session := range opened {
-		_ = session.Close()
+	serverRetry, err := stack.server.Accept(testContext(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, session := range accepted {
-		waitDone(t, session.Done())
+	if calls.Load() != 2 {
+		t.Fatalf("authenticator calls after recovery = %d, want 2", calls.Load())
 	}
+	_ = first.session.Close()
+	_ = retry.Close()
+	waitDone(t, serverFirst.Done())
+	waitDone(t, serverRetry.Done())
 }
 
 func TestServerBoundsPendingSessionQueue(t *testing.T) {

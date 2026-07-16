@@ -57,17 +57,17 @@ type serverConnState struct {
 	active   *Session
 }
 
-func (s *serverConnState) beginAttempt(claimedPeerID connectip.PeerID) error {
+func (s *serverConnState) beginAttempt(claimedPeerID connectip.PeerID) (trusted bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.bound && s.peerID != claimedPeerID {
-		return ErrPeerIdentityChanged
+		return true, ErrPeerIdentityChanged
 	}
 	if s.attempt || s.reserved || s.active != nil {
-		return ErrDuplicateSession
+		return s.bound, ErrDuplicateSession
 	}
 	s.attempt = true
-	return nil
+	return false, nil
 }
 
 func (s *serverConnState) endAttempt() {
@@ -339,16 +339,24 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		s.serveMasquerade(w, request)
 		return
 	}
-	if err := state.beginAttempt(authRequest.PeerID); err != nil {
-		s.writeReservationError(w, err)
+	trustedConflict, err := state.beginAttempt(authRequest.PeerID)
+	if err != nil {
+		if trustedConflict {
+			s.writeReservationError(w, err)
+		} else {
+			authRequest = connectip.AuthRequest{}
+			s.serveMasquerade(w, request)
+		}
 		return
 	}
 	attemptHeld := true
-	defer func() {
+	releaseAttempt := func() {
 		if attemptHeld {
 			state.endAttempt()
+			attemptHeld = false
 		}
-	}()
+	}
+	defer releaseAttempt()
 	select {
 	case s.authSlots <- struct{}{}:
 	case <-request.Context().Done():
@@ -356,12 +364,22 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 	case <-s.stop:
 		http.Error(w, "server closing", http.StatusServiceUnavailable)
 		return
+	default:
+		// Authentication candidates never queue behind a slow callback. Keeping
+		// the request alive here would bypass the global resource bound.
+		releaseAttempt()
+		authRequest = connectip.AuthRequest{}
+		s.serveMasquerade(w, request)
+		return
 	}
 	authentication, err := func() (Authentication, error) {
 		defer func() { <-s.authSlots }()
 		return s.config.Authenticate(request.Context(), state.authCtx, authRequest)
 	}()
 	if err != nil || authentication.PeerID != authRequest.PeerID {
+		releaseAttempt()
+		authRequest = connectip.AuthRequest{}
+		authentication = Authentication{}
 		s.serveMasquerade(w, request)
 		return
 	}
@@ -477,6 +495,18 @@ func (s *Server) serveMasquerade(w http.ResponseWriter, request *http.Request) {
 	}
 	stripSensitiveMasqueradeHeaders(masqueradeRequest.Header)
 	stripSensitiveMasqueradeHeaders(masqueradeRequest.Trailer)
+	if request.Method == http.MethodConnect && request.Proto == connectip.Protocol {
+		// A rejected tunnel stream must not become request content for a
+		// masquerade or reverse-proxy handler.
+		masqueradeRequest.Body = http.NoBody
+		masqueradeRequest.GetBody = nil
+		masqueradeRequest.ContentLength = 0
+		masqueradeRequest.TransferEncoding = nil
+		masqueradeRequest.Trailer = nil
+		masqueradeRequest.Form = nil
+		masqueradeRequest.PostForm = nil
+		masqueradeRequest.MultipartForm = nil
+	}
 	s.config.Masquerade.ServeHTTP(&noSuccessResponseWriter{ResponseWriter: w}, masqueradeRequest)
 }
 
