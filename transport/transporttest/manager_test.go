@@ -59,6 +59,23 @@ func closeCallbackPacket(t *testing.T, manager *Manager, callbackResult chan<- e
 	return packet
 }
 
+func blockingCallbackPacket(t *testing.T) (*transport.Packet, <-chan struct{}, func()) {
+	t.Helper()
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	var resumeOnce sync.Once
+	packet, err := transport.NewPacket(make([]byte, transport.PacketHeadroom+1), transport.PacketHeadroom, 1, func() {
+		close(started)
+		<-resume
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(release)
+	return packet, started, release
+}
+
 func waitForManagerCondition(t *testing.T, description string, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -305,8 +322,15 @@ func TestManagerParentContextCancellationStopsAndDrains(t *testing.T) {
 	if _, active := source.Generation(sourcePeer); active {
 		t.Fatal("peer remained active after parent context cancellation")
 	}
+	if !packet.Released() {
+		t.Fatal("SessionDown was published before packet ownership was released")
+	}
+	deadline := time.Now().Add(time.Second)
+	for releases.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if got := releases.Load(); got != 1 {
-		t.Fatalf("queued packet released %d times, want 1", got)
+		t.Fatalf("release callback ran %d times, want 1", got)
 	}
 	packet = transport.NewPacketCopy([]byte{2})
 	if result := source.Send(sourcePeer, packet); result.Status != transport.SendDroppedNotRunning {
@@ -614,6 +638,196 @@ func TestManagerStopWorkerReleaseCallbackCanClose(t *testing.T) {
 	}
 }
 
+func TestManagerStopWorkerReleaseCallbackCanStart(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resume := holdNextPeerPacket(t, manager)
+	callbackResult := make(chan error, 1)
+	packet, err := transport.NewPacket(make([]byte, transport.PacketHeadroom+1), transport.PacketHeadroom, 1, func() {
+		callbackResult <- manager.Start(context.Background(), transport.DeviceConfig{})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	waitForManagerCondition(t, "Stop structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return !manager.running
+	})
+	resume()
+	select {
+	case err := <-callbackResult:
+		if err != nil {
+			t.Fatalf("Start from worker release callback: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker release callback Start deadlocked on stop transition")
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if event := nextEvent(t, manager); event.Type != transport.EventSessionDown || event.Generation != 1 {
+		t.Fatalf("first transition event = %+v", event)
+	}
+	if event := nextEvent(t, manager); event.Type != transport.EventSessionUp || event.Generation != 2 {
+		t.Fatalf("second transition event = %+v", event)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerStopAfterSuccessorWaitsForOwnershipNotCallback(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-callbackStarted
+	if !packet.Released() {
+		t.Fatal("worker installed successor before releasing packet ownership")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop waited for an already-released predecessor callback")
+	}
+	if event := nextEvent(t, manager); event.Type != transport.EventSessionDown {
+		t.Fatalf("event = %+v, want SessionDown", event)
+	}
+	allowCallback()
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerConcurrentStopsJoinOwnershipCompletion(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
+	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+	first := make(chan error, 1)
+	go func() { first <- manager.Stop() }()
+	waitForManagerCondition(t, "first Stop structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return !manager.running
+	})
+	second := make(chan error, 1)
+	go func() { second <- manager.Stop() }()
+	resumeWorker()
+	<-callbackStarted
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second Stop did not join ownership completion")
+	}
+	if !packet.Released() {
+		t.Fatal("second Stop returned before worker packet ownership was released")
+	}
+	select {
+	case err := <-first:
+		t.Fatalf("owning Stop returned before callback completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	allowCallback()
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerCloseJoinsStructuralStopOwnership(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
+	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	waitForManagerCondition(t, "Stop structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return !manager.running
+	})
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	resumeWorker()
+	<-callbackStarted
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close failed to join structural Stop ownership")
+	}
+	if !packet.Released() {
+		t.Fatal("Close returned before Stop released worker packet ownership")
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before its callback completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	allowCallback()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestManagerStartWaitsForPriorReleaseAndSessionDown(t *testing.T) {
 	manager := NewManager(Options{})
 	id := testPeerID(1)
@@ -651,17 +865,11 @@ func TestManagerStartWaitsForPriorReleaseAndSessionDown(t *testing.T) {
 	})
 	resumeWorker()
 	<-callbackStarted
+	if !packet.Released() {
+		t.Fatal("worker callback began before packet ownership was released")
+	}
 	started := make(chan error, 1)
 	go func() { started <- manager.Start(context.Background(), transport.DeviceConfig{}) }()
-	select {
-	case event := <-manager.Events():
-		t.Fatalf("event %v overtook prior-generation release", event.Type)
-	case <-time.After(20 * time.Millisecond):
-	}
-	allowOnce.Do(func() { close(allowCallback) })
-	if err := <-stopped; err != nil {
-		t.Fatal(err)
-	}
 	if event := nextEvent(t, manager); event.Type != transport.EventSessionDown || event.Generation != 1 {
 		t.Fatalf("first transition event = %+v, want prior SessionDown", event)
 	}
@@ -670,6 +878,15 @@ func TestManagerStartWaitsForPriorReleaseAndSessionDown(t *testing.T) {
 	}
 	if event := nextEvent(t, manager); event.Type != transport.EventSessionUp || event.Generation != 2 {
 		t.Fatalf("second transition event = %+v, want next SessionUp", event)
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before its worker callback completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	allowOnce.Do(func() { close(allowCallback) })
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
 	}
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
@@ -806,6 +1023,106 @@ func TestManagerCloseWorkerReleaseCallbackCanClose(t *testing.T) {
 	}
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestManagerConcurrentCloseWaitsForWorkerOwnership(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
+	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() { first <- manager.Close() }()
+	waitForManagerCondition(t, "Close structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return manager.closing
+	})
+	go func() { second <- manager.Close() }()
+	select {
+	case err := <-second:
+		t.Fatalf("concurrent Close returned before worker ownership: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	resumeWorker()
+	<-callbackStarted
+	for name, result := range map[string]<-chan error{"owner": first, "concurrent": second} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("%s Close: %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s Close waited for released packet callback", name)
+		}
+	}
+	if !packet.Released() {
+		t.Fatal("Close returned before worker packet ownership was released")
+	}
+	allowCallback()
+}
+
+func TestManagerParentCancellationWorkerReleaseCallbackCanOwnClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := manager.Start(ctx, transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
+	supervisorReached := make(chan struct{})
+	allowSupervisor := make(chan struct{})
+	var supervisorOnce sync.Once
+	var allowOnce sync.Once
+	manager.mu.Lock()
+	manager.beforeSuperviseStop = func() {
+		supervisorOnce.Do(func() { close(supervisorReached) })
+		<-allowSupervisor
+	}
+	manager.mu.Unlock()
+	t.Cleanup(func() { allowOnce.Do(func() { close(allowSupervisor) }) })
+	callbackResult := make(chan error, 1)
+	var releases atomic.Int32
+	packet := closeCallbackPacket(t, manager, callbackResult, &releases)
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+	cancel()
+	<-supervisorReached
+	resumeWorker()
+	waitForManagerCondition(t, "callback-owned Close", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return manager.closing
+	})
+	allowOnce.Do(func() { close(allowSupervisor) })
+	select {
+	case err := <-callbackResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("parent-canceled worker callback deadlocked while owning Close")
+	}
+	if !packet.Released() || releases.Load() != 1 {
+		t.Fatalf("release state: released=%v callbacks=%d", packet.Released(), releases.Load())
 	}
 }
 

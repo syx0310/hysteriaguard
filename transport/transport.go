@@ -106,6 +106,9 @@ type Event struct {
 
 // Manager owns raw packet transport sessions. Start and Stop are reusable;
 // Close is terminal and must close Events after all producers have exited.
+// Lifecycle completion guarantees that Manager-owned packets report Released.
+// A release callback may still be unwinding when a concurrent or reentrant
+// lifecycle call returns; callbacks must therefore tolerate that overlap.
 type Manager interface {
 	Start(context.Context, DeviceConfig) error
 	Stop() error

@@ -18,12 +18,34 @@ var ErrInvalidPacketBuffer = errors.New("invalid packet buffer")
 // are borrowed views valid only until ownership is transferred or Release is
 // called. Release is idempotent and invokes the release callback at most once.
 type Packet struct {
-	buffer   []byte
-	offset   int
-	size     int
-	release  func()
-	released atomic.Bool
+	buffer      []byte
+	offset      int
+	size        int
+	release     func()
+	released    atomic.Bool
+	releaseOnce sync.Once
 }
+
+// PacketReleaseCallbacks contains callbacks whose packet ownership has already
+// been released. Run is idempotent, including across copied values.
+type PacketReleaseCallbacks struct {
+	callbacks []func()
+}
+
+// Append adds another callback batch to c.
+func (c *PacketReleaseCallbacks) Append(other PacketReleaseCallbacks) {
+	c.callbacks = append(c.callbacks, other.callbacks...)
+}
+
+// Run invokes every deferred callback at most once.
+func (c PacketReleaseCallbacks) Run() {
+	for _, callback := range c.callbacks {
+		callback()
+	}
+}
+
+// Len reports the number of non-empty callbacks in the batch.
+func (c PacketReleaseCallbacks) Len() int { return len(c.callbacks) }
 
 func NewPacket(buffer []byte, offset, size int, release func()) (*Packet, error) {
 	if offset < 0 || size < 0 || offset > len(buffer) || size > len(buffer)-offset {
@@ -83,13 +105,26 @@ func (p *Packet) Truncate(size int) error {
 
 // Release returns true only for the caller that performed the actual release.
 func (p *Packet) Release() bool {
+	callbacks, released := p.ReleaseDeferred()
+	callbacks.Run()
+	return released
+}
+
+// ReleaseDeferred atomically releases packet ownership without invoking the
+// user callback. The callback must later be invoked with Run. This split lets
+// lifecycle code publish completion before running callbacks that may reenter
+// the lifecycle API.
+func (p *Packet) ReleaseDeferred() (PacketReleaseCallbacks, bool) {
 	if p == nil || !p.released.CompareAndSwap(false, true) {
-		return false
+		return PacketReleaseCallbacks{}, false
 	}
-	if p.release != nil {
-		p.release()
+	if p.release == nil {
+		return PacketReleaseCallbacks{}, true
 	}
-	return true
+	callback := func() {
+		p.releaseOnce.Do(p.release)
+	}
+	return PacketReleaseCallbacks{callbacks: []func(){callback}}, true
 }
 
 func (p *Packet) Released() bool {

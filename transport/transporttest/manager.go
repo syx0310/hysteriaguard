@@ -39,46 +39,42 @@ type peer struct {
 	done       chan struct{}
 }
 
-// lifecycleCompletion owns work that must run after opMu is released. A peer
-// closes quiesced before invoking a packet callback, then closes done after the
-// callback returns. This lets lifecycle operations preserve synchronous packet
-// ownership without holding opMu across reentrant callbacks.
+// lifecycleCompletion separates ownership completion from user callbacks. A
+// peer closes quiesced only after its held packet is marked released, while
+// queue releases are marked by prepare before opMu is dropped. Lifecycle
+// events are then published before any deferred callbacks run.
 type lifecycleCompletion struct {
-	releases   []transport.PacketReleases
-	workers    []<-chan struct{}
-	events     []transport.Event
-	transition chan struct{}
+	releases  []transport.PacketReleases
+	callbacks transport.PacketReleaseCallbacks
+	workers   []<-chan struct{}
+	events    []transport.Event
 }
 
 func (c *lifecycleCompletion) append(other lifecycleCompletion) {
 	c.releases = append(c.releases, other.releases...)
+	c.callbacks.Append(other.callbacks)
 	c.workers = append(c.workers, other.workers...)
 	c.events = append(c.events, other.events...)
-	if other.transition != nil {
-		if c.transition != nil {
-			panic("multiple transport lifecycle transitions")
-		}
-		c.transition = other.transition
-	}
 }
 
-func (c lifecycleCompletion) finish(manager *Manager) {
-	releasePackets(c.releases)
+func (c *lifecycleCompletion) prepare(manager *Manager) {
+	for _, packets := range c.releases {
+		c.callbacks.Append(packets.ReleaseDeferred())
+	}
+	c.releases = nil
+	for _, event := range c.events {
+		_, callbacks := manager.emitBestEffort(event, true)
+		c.callbacks.Append(callbacks)
+	}
+	c.events = nil
+}
+
+func (c lifecycleCompletion) finish() {
+	c.callbacks.Run()
 	for _, done := range c.workers {
 		if done != nil {
 			<-done
 		}
-	}
-	for _, event := range c.events {
-		manager.emitBestEffort(event)
-	}
-	if c.transition != nil {
-		manager.mu.Lock()
-		if manager.stopTransition == c.transition {
-			manager.stopTransition = nil
-		}
-		close(c.transition)
-		manager.mu.Unlock()
 	}
 }
 
@@ -109,19 +105,19 @@ type Manager struct {
 	runGeneration     uint64
 	nextRunGeneration uint64
 	sendEpoch         *sendEpoch
-	stopTransition    chan struct{}
 	mark              uint32
 
-	producers   sync.WaitGroup
-	supervisors sync.WaitGroup
-	closeOnce   sync.Once
-	closeDone   chan struct{}
-	closeErr    error
-	closeWork   lifecycleCompletion
+	producers      sync.WaitGroup
+	supervisors    sync.WaitGroup
+	closeOnce      sync.Once
+	closeDone      chan struct{}
+	closeErr       error
+	closeCallbacks transport.PacketReleaseCallbacks
 
-	beforeSendEnqueue func()
-	beforePeerDequeue func()
-	afterPeerDequeue  func()
+	beforeSendEnqueue   func()
+	beforePeerDequeue   func()
+	afterPeerDequeue    func()
+	beforeSuperviseStop func()
 }
 
 var _ transport.Manager = (*Manager)(nil)
@@ -142,12 +138,6 @@ func NewManager(options Options) *Manager {
 
 func (m *Manager) Events() <-chan transport.Event { return m.events }
 
-func releasePackets(releases []transport.PacketReleases) {
-	for _, packets := range releases {
-		packets.Release()
-	}
-}
-
 func (m *Manager) acquireProducer() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -160,18 +150,26 @@ func (m *Manager) acquireProducer() bool {
 
 func (m *Manager) emitAcquired(event transport.Event) bool {
 	m.eventMu.Lock()
-	defer m.eventMu.Unlock()
-	return m.emitAcquiredLocked(context.Background(), event)
+	emitted := m.emitAcquiredLocked(context.Background(), event)
+	var callbacks transport.PacketReleaseCallbacks
+	if !emitted && event.Packet != nil {
+		callbacks, _ = event.Packet.ReleaseDeferred()
+	}
+	m.producers.Done()
+	m.eventMu.Unlock()
+	callbacks.Run()
+	return emitted
 }
 
 func (m *Manager) emitAcquiredContext(ctx context.Context, event transport.Event) bool {
 	m.eventMu.Lock()
-	defer m.eventMu.Unlock()
-	return m.emitAcquiredLocked(ctx, event)
+	emitted := m.emitAcquiredLocked(ctx, event)
+	m.producers.Done()
+	m.eventMu.Unlock()
+	return emitted
 }
 
 func (m *Manager) emitAcquiredLocked(ctx context.Context, event transport.Event) bool {
-	defer m.producers.Done()
 	select {
 	case m.events <- event:
 		return true
@@ -189,11 +187,7 @@ func (m *Manager) emit(event transport.Event) bool {
 		}
 		return false
 	}
-	emitted := m.emitAcquired(event)
-	if !emitted && event.Packet != nil {
-		event.Packet.Release()
-	}
-	return emitted
+	return m.emitAcquired(event)
 }
 
 func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) error {
@@ -203,13 +197,12 @@ func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) e
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	if err := m.lockStart(parent); err != nil {
-		return err
-	}
+	m.opMu.Lock()
 	var completion lifecycleCompletion
 	defer func() {
+		completion.prepare(m)
 		m.opMu.Unlock()
-		completion.finish(m)
+		completion.finish()
 	}()
 	if err := parent.Err(); err != nil {
 		return err
@@ -268,7 +261,9 @@ func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) e
 			completion.append(m.stopLocked(false))
 			return transport.ErrClosed
 		}
-		if !m.emitAcquiredLocked(runCtx, event) {
+		emitted := m.emitAcquiredLocked(runCtx, event)
+		m.producers.Done()
+		if !emitted {
 			m.eventMu.Unlock()
 			completion.append(m.stopLocked(false))
 			if err := runCtx.Err(); err != nil {
@@ -283,28 +278,6 @@ func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) e
 	return nil
 }
 
-// lockStart serializes a new generation behind the previous generation's
-// deferred releases and SessionDown events without keeping opMu held while
-// callbacks run. It returns with opMu locked.
-func (m *Manager) lockStart(ctx context.Context) error {
-	for {
-		m.opMu.Lock()
-		m.mu.Lock()
-		transition := m.stopTransition
-		closed := m.closing || m.terminal
-		m.mu.Unlock()
-		if transition == nil || closed {
-			return nil
-		}
-		m.opMu.Unlock()
-		select {
-		case <-transition:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
 func (m *Manager) superviseRun(ctx context.Context, runID uint64) {
 	<-ctx.Done()
 
@@ -315,6 +288,12 @@ func (m *Manager) superviseRun(ctx context.Context, runID uint64) {
 		m.supervisors.Done()
 		return
 	}
+	m.mu.Lock()
+	beforeStop := m.beforeSuperviseStop
+	m.mu.Unlock()
+	if beforeStop != nil {
+		beforeStop()
+	}
 
 	m.opMu.Lock()
 	m.mu.Lock()
@@ -324,11 +303,12 @@ func (m *Manager) superviseRun(ctx context.Context, runID uint64) {
 	if shouldStop {
 		completion = m.stopLocked(true)
 	}
+	completion.prepare(m)
 	m.opMu.Unlock()
 	// A deferred packet callback may synchronously Close the Manager. Retire the
 	// supervisor before invoking it so Close cannot wait on this goroutine.
 	m.supervisors.Done()
-	completion.finish(m)
+	completion.finish()
 }
 
 func (m *Manager) startPeerLocked(id transport.PeerID, peer *peer, runCtx context.Context) {
@@ -389,7 +369,7 @@ func (m *Manager) runPeer(ctx context.Context, id transport.PeerID, generation u
 		delay := peer.delay
 		m.mu.Unlock()
 		if !active || link.remote == nil {
-			m.releasePeerPacket(ctx, id, generation, peer, done, quiesced, quiesce, packet)
+			m.releasePeerPacket(id, generation, peer, done, quiesced, quiesce, packet)
 			return
 		}
 		if delay > 0 {
@@ -399,31 +379,34 @@ func (m *Manager) runPeer(ctx context.Context, id transport.PeerID, generation u
 				if !timer.Stop() {
 					<-timer.C
 				}
-				m.releasePeerPacket(ctx, id, generation, peer, done, quiesced, quiesce, packet)
+				m.releasePeerPacket(id, generation, peer, done, quiesced, quiesce, packet)
 				return
 			case <-timer.C:
 			}
 		}
 		if !link.remote.deliver(ctx, link.remotePeerID, packet) {
-			m.releasePeerPacket(ctx, id, generation, peer, done, quiesced, quiesce, packet)
+			m.releasePeerPacket(id, generation, peer, done, quiesced, quiesce, packet)
 			return
 		}
 	}
 }
 
-func (m *Manager) releasePeerPacket(ctx context.Context, id transport.PeerID, generation uint64, peer *peer, done, quiesced chan struct{}, quiesce func(), packet *transport.Packet) {
+func (m *Manager) releasePeerPacket(id transport.PeerID, generation uint64, peer *peer, done, quiesced chan struct{}, quiesce func(), packet *transport.Packet) {
+	callbacks, _ := packet.ReleaseDeferred()
 	m.mu.Lock()
-	if ctx.Err() == nil && m.running && !m.closing && !m.terminal && peer.active && peer.generation == generation && peer.quiesced == quiesced {
+	if m.running && !m.closing && !m.terminal && peer.active && peer.generation == generation && peer.quiesced == quiesced {
 		// The successor waits for this callback to finish during normal operation,
-		// but cancellation can retire it immediately during reentrant lifecycle work.
+		// while an already-canceled run retires it immediately. The latter keeps a
+		// callback-owned lifecycle call from waiting on its own done channel.
 		m.startPeerAfterLocked(id, peer, m.runCtx, done)
 	}
 	m.mu.Unlock()
 
-	// No Manager or queue state is touched after this barrier. Lifecycle callers
-	// may now drop opMu before this potentially reentrant callback runs.
+	// No Manager or queue state is touched after this barrier. The packet is
+	// already released, so lifecycle callers can publish completion before this
+	// potentially reentrant callback returns.
 	quiesce()
-	packet.Release()
+	callbacks.Run()
 }
 
 // deliver transfers packet ownership to the event consumer only on true.
@@ -450,8 +433,9 @@ func (m *Manager) deliver(ctx context.Context, id transport.PeerID, packet *tran
 func (m *Manager) Stop() error {
 	m.opMu.Lock()
 	completion := m.stopLocked(true)
+	completion.prepare(m)
 	m.opMu.Unlock()
-	completion.finish(m)
+	completion.finish()
 	return nil
 }
 
@@ -462,8 +446,6 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 		return lifecycleCompletion{}
 	}
 	m.running = false
-	transition := make(chan struct{})
-	m.stopTransition = transition
 	epoch := m.sendEpoch
 	m.sendEpoch = nil
 	if m.runStop != nil {
@@ -491,9 +473,8 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 	}
 
 	completion := lifecycleCompletion{
-		releases:   make([]transport.PacketReleases, 0, len(stopped)),
-		workers:    make([]<-chan struct{}, 0, len(stopped)),
-		transition: transition,
+		releases: make([]transport.PacketReleases, 0, len(stopped)),
+		workers:  make([]<-chan struct{}, 0, len(stopped)),
 	}
 	for _, peer := range stopped {
 		if peer.quiesced != nil {
@@ -518,40 +499,48 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 
 // emitBestEffort publishes lifecycle notifications without allowing an
 // unconsumed/full Events channel to hold lifecycle locks or block Close.
-func (m *Manager) emitBestEffort(event transport.Event) bool {
+func (m *Manager) emitBestEffort(event transport.Event, allowDuringClose bool) (bool, transport.PacketReleaseCallbacks) {
 	m.mu.Lock()
-	if m.closing || m.terminal {
-		m.mu.Unlock()
+	if m.terminal || m.closing && !allowDuringClose {
+		var callbacks transport.PacketReleaseCallbacks
 		if event.Packet != nil {
-			event.Packet.Release()
+			callbacks, _ = event.Packet.ReleaseDeferred()
 		}
-		return false
+		m.mu.Unlock()
+		return false, callbacks
 	}
 	m.producers.Add(1)
 	m.mu.Unlock()
-	defer m.producers.Done()
-	select {
-	case m.events <- event:
-		return true
-	case <-m.closed:
-		if event.Packet != nil {
-			event.Packet.Release()
+	emitted := false
+	if allowDuringClose {
+		select {
+		case m.events <- event:
+			emitted = true
+		default:
 		}
-		return false
-	default:
-		if event.Packet != nil {
-			event.Packet.Release()
+	} else {
+		select {
+		case m.events <- event:
+			emitted = true
+		case <-m.closed:
+		default:
 		}
-		return false
 	}
+	var callbacks transport.PacketReleaseCallbacks
+	if !emitted && event.Packet != nil {
+		callbacks, _ = event.Packet.ReleaseDeferred()
+	}
+	m.producers.Done()
+	return emitted, callbacks
 }
 
 func (m *Manager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
 	m.opMu.Lock()
 	var completion lifecycleCompletion
 	defer func() {
+		completion.prepare(m)
 		m.opMu.Unlock()
-		completion.finish(m)
+		completion.finish()
 	}()
 	queue, err := transport.NewPacketQueue(config.QueueBytes())
 	if err != nil {
@@ -591,7 +580,9 @@ func (m *Manager) AddPeer(id transport.PeerID, config transport.PeerConfig) erro
 			completion.append(m.rollbackPeerAdd(id, peer))
 			return transport.ErrClosed
 		}
-		if !m.emitAcquiredLocked(m.runCtx, transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: peer.generation, Type: transport.EventSessionUp}) {
+		emitted := m.emitAcquiredLocked(m.runCtx, transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: peer.generation, Type: transport.EventSessionUp})
+		m.producers.Done()
+		if !emitted {
 			m.eventMu.Unlock()
 			completion.append(m.rollbackPeerAdd(id, peer))
 			if err := m.runCtx.Err(); err != nil {
@@ -640,8 +631,9 @@ func (m *Manager) UpdatePeer(id transport.PeerID, config transport.PeerConfig) e
 	peer.config = config
 	m.mu.Unlock()
 	_, releases, err := peer.queue.SetMaxBytesDeferred(config.QueueBytes())
+	callbacks := releases.ReleaseDeferred()
 	m.opMu.Unlock()
-	releases.Release()
+	callbacks.Run()
 	return err
 }
 
@@ -673,11 +665,13 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 		<-quiesced
 	}
 	_, releases := peer.queue.CloseDeferred()
+	callbacks := releases.ReleaseDeferred()
 	if wasActive {
-		m.emitBestEffort(transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: generation, Type: transport.EventSessionDown})
+		_, eventCallbacks := m.emitBestEffort(transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: generation, Type: transport.EventSessionDown}, true)
+		callbacks.Append(eventCallbacks)
 	}
 	m.opMu.Unlock()
-	releases.Release()
+	callbacks.Run()
 	if done != nil {
 		<-done
 	}
@@ -698,19 +692,22 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 	}
 	m.mu.Lock()
 	if m.closing || m.terminal {
+		callbacks, _ := packet.ReleaseDeferred()
 		m.mu.Unlock()
-		packet.Release()
+		callbacks.Run()
 		return transport.SendResult{Status: transport.SendDroppedClosed, DroppedPackets: 1, DroppedBytes: packet.Len(), Err: transport.ErrClosed}
 	}
 	if !m.running {
+		callbacks, _ := packet.ReleaseDeferred()
 		m.mu.Unlock()
-		packet.Release()
+		callbacks.Run()
 		return transport.SendResult{Status: transport.SendDroppedNotRunning, DroppedPackets: 1, DroppedBytes: packet.Len(), Err: transport.ErrNotRunning}
 	}
 	peer, ok := m.peers[id]
 	if !ok || !peer.active {
+		callbacks, _ := packet.ReleaseDeferred()
 		m.mu.Unlock()
-		packet.Release()
+		callbacks.Run()
 		return transport.SendResult{Status: transport.SendDroppedUnknownPeer, DroppedPackets: 1, DroppedBytes: packet.Len(), Err: transport.ErrUnknownPeer}
 	}
 	queue := peer.queue
@@ -722,11 +719,12 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 		beforeEnqueue()
 	}
 	result, releases := queue.EnqueueDeferred(packet)
+	callbacks := releases.ReleaseDeferred()
 	// Stop is allowed to drain only after this queue mutation is visible. Drop
-	// callbacks run later so a callback can synchronously call Stop or Close
-	// without waiting for the Send that invoked it.
+	// ownership is released before the in-flight registration ends; callbacks
+	// run later so they can synchronously call Stop or Close.
 	epoch.inFlight.Done()
-	releases.Release()
+	callbacks.Run()
 	if !result.Accepted {
 		if result.Reason == transport.QueueDropAlreadyReleased {
 			return transport.SendResult{
@@ -767,32 +765,32 @@ func (m *Manager) Close() error {
 		m.closing = true
 		close(m.closed)
 		m.mu.Unlock()
-		m.closeErr, m.closeWork = m.close()
+		m.closeErr, m.closeCallbacks = m.close()
 		close(m.closeDone)
 	})
 	<-m.closeDone
 	if owner {
-		// closeOnce has completed before callbacks run, so a callback may safely
-		// call Close again. The owning call completes every release before it
-		// returns; recursive and concurrent calls may return after the structural
-		// close without waiting for the owner's callback stack to unwind.
-		completion := m.closeWork
-		m.closeWork = lifecycleCompletion{}
-		completion.finish(m)
+		// closeDone means all Manager-owned packets are already marked released.
+		// The owner then runs callbacks; recursive Close calls can return from the
+		// completed structural close without waiting on their own callback frame.
+		callbacks := m.closeCallbacks
+		m.closeCallbacks = transport.PacketReleaseCallbacks{}
+		callbacks.Run()
 	}
 	return m.closeErr
 }
 
-func (m *Manager) close() (error, lifecycleCompletion) {
+func (m *Manager) close() (error, transport.PacketReleaseCallbacks) {
 	m.opMu.Lock()
 	m.mu.Lock()
 	if m.terminal {
 		m.mu.Unlock()
 		m.opMu.Unlock()
-		return nil, lifecycleCompletion{}
+		return nil, transport.PacketReleaseCallbacks{}
 	}
 	m.mu.Unlock()
 	completion := m.stopLocked(false)
+	completion.prepare(m)
 	m.mu.Lock()
 	m.terminal = true
 	peers := make([]*peer, 0, len(m.peers))
@@ -800,16 +798,16 @@ func (m *Manager) close() (error, lifecycleCompletion) {
 		peers = append(peers, peer)
 	}
 	m.mu.Unlock()
+	for _, peer := range peers {
+		_, packets := peer.queue.CloseDeferred()
+		completion.callbacks.Append(packets.ReleaseDeferred())
+	}
 	m.opMu.Unlock()
 
 	m.supervisors.Wait()
-	for _, peer := range peers {
-		_, packets := peer.queue.CloseDeferred()
-		completion.releases = append(completion.releases, packets)
-	}
 	m.producers.Wait()
 	close(m.events)
-	return nil, completion
+	return nil, completion.callbacks
 }
 
 // LinkPeer connects one local peer queue to a peer identity configured on the

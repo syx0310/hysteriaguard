@@ -31,18 +31,26 @@ type EnqueueResult struct {
 	DroppedBytes   int
 }
 
-// PacketReleases owns packets removed from a queue operation. Release must be
-// called exactly once by users of the deferred queue APIs. Packet.Release is
-// idempotent, so an accidental copied batch still cannot invoke a callback more
-// than once.
+// PacketReleases owns packets removed from a queue operation. Users of deferred
+// queue APIs must call Release, or ReleaseDeferred followed by Run. Both paths
+// are idempotent, so copied batches cannot invoke a callback more than once.
 type PacketReleases struct {
 	packets []*Packet
 }
 
 func (r PacketReleases) Release() {
+	r.ReleaseDeferred().Run()
+}
+
+// ReleaseDeferred releases ownership of every packet while deferring their
+// callbacks. The returned callbacks are safe to copy and Run more than once.
+func (r PacketReleases) ReleaseDeferred() PacketReleaseCallbacks {
+	var callbacks PacketReleaseCallbacks
 	for _, packet := range r.packets {
-		packet.Release()
+		deferred, _ := packet.ReleaseDeferred()
+		callbacks.Append(deferred)
 	}
+	return callbacks
 }
 
 func (r PacketReleases) Len() int { return len(r.packets) }

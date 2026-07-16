@@ -4,6 +4,7 @@ package transport
 
 import (
 	"bytes"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -27,6 +28,39 @@ func TestPacketReleaseIsIdempotent(t *testing.T) {
 	}
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestPacketReleaseDeferredSeparatesOwnershipAndCallback(t *testing.T) {
+	var releases atomic.Int32
+	packet, err := NewPacket(make([]byte, PacketHeadroom+1), PacketHeadroom, 1, func() { releases.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	callbacks, released := packet.ReleaseDeferred()
+	if !released || !packet.Released() || callbacks.Len() != 1 {
+		t.Fatalf("deferred release: released=%v packet=%v callbacks=%d", released, packet.Released(), callbacks.Len())
+	}
+	if got := releases.Load(); got != 0 {
+		t.Fatalf("callback ran during ownership release: %d", got)
+	}
+	copyOfCallbacks := callbacks
+	var wait sync.WaitGroup
+	wait.Add(2)
+	go func() {
+		defer wait.Done()
+		callbacks.Run()
+	}()
+	go func() {
+		defer wait.Done()
+		copyOfCallbacks.Run()
+	}()
+	wait.Wait()
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("copied callbacks ran %d times, want 1", got)
+	}
+	if packet.Release() {
+		t.Fatal("Release succeeded after deferred ownership release")
 	}
 }
 
