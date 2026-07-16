@@ -92,17 +92,43 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	first := transport.PeerID{1}
 	second := transport.PeerID{2}
 	third := transport.PeerID{3}
-	metrics.peer(first).txPackets.Add(1)
+	firstMetrics := metrics.peer(first)
+	firstMetrics.txPackets.Add(1)
+	firstMetrics.txQueueBytes.Store(100)
+	firstMetrics.innerMTU.Store(1280)
+	firstMetrics.active.Store(true)
 	metrics.peer(second).txPackets.Add(2)
-	metrics.peer(third).txPackets.Add(4)
-	if snapshot := metrics.Snapshot(); len(snapshot.Peers) != 2 {
-		t.Fatalf("peer metric cardinality = %d", len(snapshot.Peers))
+	overflow := metrics.peer(third)
+	overflow.txPackets.Add(4)
+	overflow.txQueueBytes.Store(200)
+	if snapshot := metrics.Snapshot(); len(snapshot.Peers) != 2 || snapshot.Overflow == nil || snapshot.Overflow.TxPackets != 4 {
+		t.Fatalf("bounded snapshot did not expose overflow: %+v", snapshot)
 	}
 	metrics.RetirePeer(first)
+	if metrics.peer(third) != overflow {
+		t.Fatal("overflow assignment changed after retiring a dedicated peer")
+	}
 	metrics.peer(third).txPackets.Add(8)
+	if metrics.peer(first) != firstMetrics {
+		t.Fatal("dedicated metric assignment changed after retirement")
+	}
+	metrics.peer(first).txPackets.Add(8)
 	snapshot := metrics.Snapshot()
-	if len(snapshot.Peers) != 2 || snapshot.Peers[1].PeerID != third || snapshot.Peers[1].TxPackets != 8 {
-		t.Fatalf("retired metric slot was not reused safely: %+v", snapshot.Peers)
+	if len(snapshot.Peers) != 2 || snapshot.Peers[0].PeerID != first || snapshot.Peers[0].TxPackets != 9 {
+		t.Fatalf("retired peer counters were not monotonic: %+v", snapshot.Peers)
+	}
+	if snapshot.Peers[0].TxQueueBytes != 0 || snapshot.Peers[0].InnerMTU != 0 || snapshot.Peers[0].Active {
+		t.Fatalf("retired peer gauges remained live: %+v", snapshot.Peers[0])
+	}
+	if snapshot.Overflow == nil || snapshot.Overflow.TxPackets != 12 || snapshot.Overflow.TxQueueBytes != 0 {
+		t.Fatalf("overflow aggregate = %+v", snapshot.Overflow)
+	}
+	var output bytes.Buffer
+	if err := metrics.WritePrometheus(&output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "hysteriaguard_peer_tx_packets_total{peer_id=\"overflow\"} 12\n") {
+		t.Fatalf("Prometheus output omitted overflow aggregate:\n%s", output.String())
 	}
 	if _, err := NewMetricsWithLimit(0); !errors.Is(err, ErrInvalidMetricsLimit) {
 		t.Fatalf("zero limit error = %v", err)
