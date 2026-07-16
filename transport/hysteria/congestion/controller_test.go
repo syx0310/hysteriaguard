@@ -1,0 +1,266 @@
+package congestion
+
+import (
+	"errors"
+	"testing"
+
+	quiccongestion "github.com/apernet/quic-go/congestion"
+
+	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/bbr"
+	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/brutal"
+)
+
+func TestSelectServer(t *testing.T) {
+	tests := []struct {
+		name       string
+		clientRX   uint64
+		serverTX   uint64
+		serverRX   uint64
+		ignore     bool
+		fallback   Algorithm
+		want       Selection
+		wantAdvert ReceiveAdvertisement
+	}{
+		{
+			name:       "unknown client bandwidth uses BBR",
+			serverTX:   2_000_000,
+			serverRX:   3_000_000,
+			fallback:   AlgorithmBBR,
+			want:       Selection{Direction: DirectionServerToClient, Algorithm: AlgorithmBBR},
+			wantAdvert: ReceiveAdvertisement{Limit: 3_000_000},
+		},
+		{
+			name:       "server caps client receive limit",
+			clientRX:   2_000_000,
+			serverTX:   1_000_000,
+			serverRX:   3_000_000,
+			fallback:   AlgorithmBBR,
+			want:       Selection{Direction: DirectionServerToClient, Algorithm: AlgorithmBrutal, BytesPerSecond: 1_000_000},
+			wantAdvert: ReceiveAdvertisement{Limit: 3_000_000},
+		},
+		{
+			name:       "unlimited server uses client receive limit",
+			clientRX:   700_000,
+			serverRX:   900_000,
+			fallback:   AlgorithmBBR,
+			want:       Selection{Direction: DirectionServerToClient, Algorithm: AlgorithmBrutal, BytesPerSecond: 700_000},
+			wantAdvert: ReceiveAdvertisement{Limit: 900_000},
+		},
+		{
+			name:       "ignore forces Reno and auto",
+			clientRX:   2_000_000,
+			serverTX:   1_000_000,
+			serverRX:   3_000_000,
+			ignore:     true,
+			fallback:   AlgorithmReno,
+			want:       Selection{Direction: DirectionServerToClient, Algorithm: AlgorithmReno},
+			wantAdvert: ReceiveAdvertisement{Auto: true},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := SelectServer(test.clientRX, test.serverTX, test.serverRX, test.ignore, test.fallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.TX != test.want || got.Response != test.wantAdvert {
+				t.Fatalf("SelectServer() = %+v, want TX=%+v response=%+v", got, test.want, test.wantAdvert)
+			}
+		})
+	}
+}
+
+func TestSelectClient(t *testing.T) {
+	tests := []struct {
+		name     string
+		clientTX uint64
+		server   ReceiveAdvertisement
+		fallback Algorithm
+		want     Selection
+	}{
+		{
+			name:     "unlimited server uses local maximum",
+			clientTX: 1_000_000,
+			fallback: AlgorithmBBR,
+			want:     Selection{Direction: DirectionClientToServer, Algorithm: AlgorithmBrutal, BytesPerSecond: 1_000_000},
+		},
+		{
+			name:     "server receive limit wins",
+			clientTX: 1_000_000,
+			server:   ReceiveAdvertisement{Limit: 600_000},
+			fallback: AlgorithmBBR,
+			want:     Selection{Direction: DirectionClientToServer, Algorithm: AlgorithmBrutal, BytesPerSecond: 600_000},
+		},
+		{
+			name:     "client transmit limit wins",
+			clientTX: 600_000,
+			server:   ReceiveAdvertisement{Limit: 1_000_000},
+			fallback: AlgorithmBBR,
+			want:     Selection{Direction: DirectionClientToServer, Algorithm: AlgorithmBrutal, BytesPerSecond: 600_000},
+		},
+		{
+			name:     "unknown local maximum uses fallback",
+			server:   ReceiveAdvertisement{Limit: 1_000_000},
+			fallback: AlgorithmReno,
+			want:     Selection{Direction: DirectionClientToServer, Algorithm: AlgorithmReno},
+		},
+		{
+			name:     "auto overrides local maximum",
+			clientTX: 1_000_000,
+			server:   ReceiveAdvertisement{Auto: true, Limit: 500_000},
+			fallback: AlgorithmBBR,
+			want:     Selection{Direction: DirectionClientToServer, Algorithm: AlgorithmBBR},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := SelectClient(test.clientTX, test.server, test.fallback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != test.want {
+				t.Fatalf("SelectClient() = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestSelectionsAreDirectionLocal(t *testing.T) {
+	server, err := SelectServer(900_000, 800_000, 300_000, false, AlgorithmBBR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := SelectClient(700_000, server.Response, AlgorithmBBR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if server.TX.Direction != DirectionServerToClient || server.TX.BytesPerSecond != 800_000 {
+		t.Fatalf("unexpected server direction: %+v", server.TX)
+	}
+	if client.Direction != DirectionClientToServer || client.BytesPerSecond != 300_000 {
+		t.Fatalf("unexpected client direction: %+v", client)
+	}
+}
+
+func TestParseFallback(t *testing.T) {
+	for input, want := range map[string]Algorithm{
+		"":     AlgorithmBBR,
+		"BBR":  AlgorithmBBR,
+		"reno": AlgorithmReno,
+	} {
+		got, err := ParseFallback(input)
+		if err != nil || got != want {
+			t.Fatalf("ParseFallback(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	if _, err := ParseFallback("brutal"); err == nil {
+		t.Fatal("Brutal must not be accepted as an unknown-bandwidth fallback")
+	}
+}
+
+type recordingSetter struct {
+	controller quiccongestion.CongestionControl
+	calls      int
+}
+
+func (s *recordingSetter) SetCongestionControl(controller quiccongestion.CongestionControl) {
+	s.controller = controller
+	s.calls++
+}
+
+func TestNewControllerAndInstall(t *testing.T) {
+	t.Run("Brutal", func(t *testing.T) {
+		setter := new(recordingSetter)
+		installed, err := Install(setter, ControllerConfig{
+			Selection:               Selection{Algorithm: AlgorithmBrutal, BytesPerSecond: 1_000_000},
+			InstallState:            InstallStateFreshDefaultReno,
+			CurrentMaxDatagramSize:  1400,
+			DisableLossCompensation: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !installed || setter.calls != 1 {
+			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
+		}
+		brutalController, ok := setter.controller.(*brutal.BrutalSender)
+		if !ok {
+			t.Fatalf("installed %T, want BrutalSender", setter.controller)
+		}
+		if got := brutalController.Snapshot().MaxDatagramSize; got != 1400 {
+			t.Fatalf("max datagram size = %d, want 1400", got)
+		}
+	})
+
+	t.Run("BBR", func(t *testing.T) {
+		controller, keepDefault, err := NewController(ControllerConfig{
+			Selection:              Selection{Algorithm: AlgorithmBBR},
+			BBRProfile:             bbr.ProfileConservative,
+			InstallState:           InstallStateFreshDefaultReno,
+			CurrentMaxDatagramSize: 1400,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if controller == nil || keepDefault {
+			t.Fatalf("controller=%T keepDefault=%v", controller, keepDefault)
+		}
+		if got, want := controller.GetCongestionWindow(), quiccongestion.ByteCount(32*1400); got != want {
+			t.Fatalf("initial BBR window = %d, want current-PMTU-derived %d", got, want)
+		}
+	})
+
+	t.Run("Reno retains connection default", func(t *testing.T) {
+		setter := new(recordingSetter)
+		installed, err := Install(setter, ControllerConfig{
+			Selection:              Selection{Algorithm: AlgorithmReno},
+			InstallState:           InstallStateFreshDefaultReno,
+			CurrentMaxDatagramSize: 1280,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if installed || setter.calls != 0 {
+			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
+		}
+	})
+
+	t.Run("Reno rejects an existing custom controller", func(t *testing.T) {
+		setter := new(recordingSetter)
+		installed, err := Install(setter, ControllerConfig{
+			Selection:              Selection{Algorithm: AlgorithmReno},
+			InstallState:           InstallStateCustom,
+			CurrentMaxDatagramSize: 1280,
+		})
+		if !errors.Is(err, ErrRenoRequiresFreshConnection) {
+			t.Fatalf("Install error = %v, want ErrRenoRequiresFreshConnection", err)
+		}
+		if installed || setter.calls != 0 {
+			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
+		}
+	})
+}
+
+func TestNewControllerRejectsInvalidConfiguration(t *testing.T) {
+	tests := []ControllerConfig{
+		{Selection: Selection{Algorithm: AlgorithmBrutal}, InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 1280},
+		{Selection: Selection{Algorithm: AlgorithmBBR, BytesPerSecond: 1}, InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 1280},
+		{Selection: Selection{Algorithm: AlgorithmReno, BytesPerSecond: 1}, InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 1280},
+		{Selection: Selection{Algorithm: AlgorithmBBR}, BBRProfile: "turbo", InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 1280},
+		{Selection: Selection{Algorithm: AlgorithmBBR}, InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 1000},
+		{Selection: Selection{Algorithm: AlgorithmBrutal, BytesPerSecond: 1}, InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 2000},
+		{Selection: Selection{Algorithm: "cubic"}, InstallState: InstallStateFreshDefaultReno, CurrentMaxDatagramSize: 1280},
+		{Selection: Selection{Algorithm: AlgorithmBBR}, CurrentMaxDatagramSize: 1280},
+		{Selection: Selection{Algorithm: AlgorithmBBR}, InstallState: InstallStateFreshDefaultReno},
+	}
+	for _, test := range tests {
+		if _, _, err := NewController(test); err == nil {
+			t.Errorf("NewController(%+v) succeeded", test)
+		}
+	}
+	if _, err := Install(nil, ControllerConfig{Selection: Selection{Algorithm: AlgorithmReno}}); err == nil {
+		t.Fatal("Install accepted a nil setter")
+	}
+}
