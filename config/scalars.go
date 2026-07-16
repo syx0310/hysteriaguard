@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+
+package config
+
+import (
+	"encoding"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Duration time.Duration
+
+var (
+	_ encoding.TextUnmarshaler = (*Duration)(nil)
+	_ encoding.TextMarshaler   = Duration(0)
+)
+
+func (d *Duration) UnmarshalText(text []byte) error {
+	value, err := time.ParseDuration(string(text))
+	if err != nil {
+		return err
+	}
+	*d = Duration(value)
+	return nil
+}
+
+func (d Duration) MarshalText() ([]byte, error) { return []byte(time.Duration(d).String()), nil }
+func (d Duration) Duration() time.Duration      { return time.Duration(d) }
+
+type Bandwidth uint64
+
+var (
+	_ encoding.TextUnmarshaler = (*Bandwidth)(nil)
+	_ encoding.TextMarshaler   = Bandwidth(0)
+)
+
+func (b *Bandwidth) UnmarshalText(text []byte) error {
+	value, err := ParseBandwidth(string(text))
+	if err != nil {
+		return err
+	}
+	*b = Bandwidth(value)
+	return nil
+}
+
+func (b Bandwidth) MarshalText() ([]byte, error) {
+	return []byte(strconv.FormatUint(uint64(b), 10) + " Bps"), nil
+}
+
+func ParseBandwidth(value string) (uint64, error) {
+	normalized := strings.TrimSpace(value)
+	if normalized == "" || strings.EqualFold(normalized, "auto") {
+		return 0, nil
+	}
+	fields := strings.Fields(normalized)
+	if len(fields) > 2 {
+		return 0, fmt.Errorf("invalid bandwidth %q", value)
+	}
+	number, unit := fields[0], "Bps"
+	if len(fields) == 2 {
+		unit = fields[1]
+	} else {
+		index := 0
+		for index < len(number) && ((number[index] >= '0' && number[index] <= '9') || number[index] == '.') {
+			index++
+		}
+		if index != len(number) {
+			unit = number[index:]
+			number = number[:index]
+		}
+	}
+	amount, ok := new(big.Rat).SetString(number)
+	if !ok || amount.Sign() < 0 {
+		return 0, fmt.Errorf("invalid bandwidth %q", value)
+	}
+	multiplier, divisor, ok := bandwidthUnit(unit)
+	if !ok {
+		return 0, fmt.Errorf("unknown bandwidth unit %q", unit)
+	}
+	amount.Mul(amount, new(big.Rat).SetInt64(multiplier))
+	amount.Quo(amount, new(big.Rat).SetInt64(divisor))
+	if !amount.IsInt() || !amount.Num().IsUint64() {
+		return 0, fmt.Errorf("bandwidth %q is not an exact whole number of bytes per second", value)
+	}
+	return amount.Num().Uint64(), nil
+}
+
+func bandwidthUnit(unit string) (multiplier, divisor int64, ok bool) {
+	switch unit {
+	case "Bps", "B/s":
+		return 1, 1, true
+	case "KBps", "KB/s":
+		return 1_000, 1, true
+	case "MBps", "MB/s":
+		return 1_000_000, 1, true
+	case "GBps", "GB/s":
+		return 1_000_000_000, 1, true
+	case "bps", "bit/s":
+		return 1, 8, true
+	case "Kbps", "kbit/s":
+		return 1_000, 8, true
+	case "Mbps", "Mbit/s":
+		return 1_000_000, 8, true
+	case "Gbps", "Gbit/s":
+		return 1_000_000_000, 8, true
+	default:
+		return 0, 0, false
+	}
+}
+
+type SecretRef struct {
+	kind  string
+	value string
+}
+
+var (
+	_ encoding.TextUnmarshaler = (*SecretRef)(nil)
+	_ encoding.TextMarshaler   = SecretRef{}
+)
+
+func (r *SecretRef) UnmarshalText(text []byte) error {
+	parts := strings.SplitN(string(text), ":", 2)
+	if len(parts) != 2 || (parts[0] != "env" && parts[0] != "file") || parts[1] == "" {
+		return errors.New("secret reference must use env: or file:")
+	}
+	if parts[0] == "file" && !strings.HasPrefix(parts[1], "/") {
+		return errors.New("secret file path must be absolute")
+	}
+	r.kind, r.value = parts[0], parts[1]
+	return nil
+}
+
+func (r SecretRef) MarshalText() ([]byte, error) {
+	if r.IsZero() {
+		return nil, nil
+	}
+	return []byte(r.kind + ":" + r.value), nil
+}
+
+func (r SecretRef) IsZero() bool { return r.kind == "" }
+
+func (r SecretRef) String() string {
+	if r.IsZero() {
+		return "<unset>"
+	}
+	return r.kind + ":<redacted>"
+}
+
+func (r SecretRef) Resolve() ([]byte, error) {
+	switch r.kind {
+	case "env":
+		value, ok := os.LookupEnv(r.value)
+		if !ok || value == "" {
+			return nil, fmt.Errorf("secret environment variable %q is unset or empty", r.value)
+		}
+		return []byte(value), nil
+	case "file":
+		value, err := os.ReadFile(r.value)
+		if err != nil {
+			return nil, err
+		}
+		value = []byte(strings.TrimRight(string(value), "\r\n"))
+		if len(value) == 0 {
+			return nil, errors.New("secret file is empty")
+		}
+		return value, nil
+	default:
+		return nil, errors.New("secret reference is unset")
+	}
+}
