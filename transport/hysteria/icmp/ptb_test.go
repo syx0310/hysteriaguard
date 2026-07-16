@@ -15,7 +15,7 @@ import (
 func TestIPv4FragmentationNeeded(t *testing.T) {
 	original := ipv4Packet(t, 17, make([]byte, 1480))
 	before := append([]byte(nil), original...)
-	response, err := PacketTooBig(original, 1280)
+	response, err := PacketTooBig(original, 1280, netip.MustParseAddr("203.0.113.9"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func TestIPv4FragmentationNeeded(t *testing.T) {
 	if response[0] != 0x45 || response[8] != defaultHopLimit || response[9] != connectip.IPProtocolICMP {
 		t.Fatalf("unexpected IPv4 response header: %x", response[:20])
 	}
-	if got := netip.AddrFrom4([4]byte(response[12:16])); got.String() != "198.51.100.2" {
+	if got := netip.AddrFrom4([4]byte(response[12:16])); got.String() != "203.0.113.9" {
 		t.Fatalf("response source = %s", got)
 	}
 	if got := netip.AddrFrom4([4]byte(response[16:20])); got.String() != "192.0.2.1" {
@@ -54,7 +54,7 @@ func TestIPv4FragmentationNeeded(t *testing.T) {
 
 func TestIPv6PacketTooBig(t *testing.T) {
 	original := ipv6Packet(t, 17, make([]byte, 1360))
-	response, err := PacketTooBig(original, 1280)
+	response, err := PacketTooBig(original, 1280, netip.MustParseAddr("2001:db8:ffff::1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestIPv6PacketTooBig(t *testing.T) {
 	if response[0] != 0x60 || response[6] != connectip.IPProtocolICMPv6 || response[7] != defaultHopLimit {
 		t.Fatalf("unexpected IPv6 response header: %x", response[:40])
 	}
-	if got := netip.AddrFrom16([16]byte(response[8:24])); got.String() != "2001:db8:2::2" {
+	if got := netip.AddrFrom16([16]byte(response[8:24])); got.String() != "2001:db8:ffff::1" {
 		t.Fatalf("response source = %s", got)
 	}
 	if got := netip.AddrFrom16([16]byte(response[24:40])); got.String() != "2001:db8:1::1" {
@@ -111,7 +111,11 @@ func TestPacketTooBigSuppression(t *testing.T) {
 	}
 	for name, packet := range tests {
 		t.Run(name, func(t *testing.T) {
-			if _, err := PacketTooBig(packet, 1280); !errors.Is(err, ErrSuppressed) {
+			localSource := netip.MustParseAddr("203.0.113.9")
+			if packet[0]>>4 == 6 {
+				localSource = netip.MustParseAddr("2001:db8:ffff::1")
+			}
+			if _, err := PacketTooBig(packet, 1280, localSource); !errors.Is(err, ErrSuppressed) {
 				t.Fatalf("error = %v, want ErrSuppressed", err)
 			}
 		})
@@ -119,10 +123,10 @@ func TestPacketTooBigSuppression(t *testing.T) {
 }
 
 func TestPacketTooBigAllowsICMPEcho(t *testing.T) {
-	if _, err := PacketTooBig(ipv4Packet(t, connectip.IPProtocolICMP, []byte{8, 0, 0, 0, 0, 0, 0, 0}), 1280); err != nil {
+	if _, err := PacketTooBig(ipv4Packet(t, connectip.IPProtocolICMP, []byte{8, 0, 0, 0, 0, 0, 0, 0}), 1280, netip.MustParseAddr("203.0.113.9")); err != nil {
 		t.Fatalf("IPv4 echo request suppressed: %v", err)
 	}
-	if _, err := PacketTooBig(ipv6Packet(t, connectip.IPProtocolICMPv6, []byte{128, 0, 0, 0, 0, 0, 0, 0}), 1280); err != nil {
+	if _, err := PacketTooBig(ipv6Packet(t, connectip.IPProtocolICMPv6, []byte{128, 0, 0, 0, 0, 0, 0, 0}), 1280, netip.MustParseAddr("2001:db8:ffff::1")); err != nil {
 		t.Fatalf("IPv6 echo request suppressed: %v", err)
 	}
 }
@@ -130,19 +134,50 @@ func TestPacketTooBigAllowsICMPEcho(t *testing.T) {
 func TestPacketTooBigFindsICMPv6AfterExtensionHeader(t *testing.T) {
 	payload := append([]byte{connectip.IPProtocolICMPv6, 0, 0, 0, 0, 0, 0, 0}, []byte{1, 0, 0, 0, 0, 0, 0, 0}...)
 	packet := ipv6Packet(t, 0, payload)
-	if _, err := PacketTooBig(packet, 1280); !errors.Is(err, ErrSuppressed) {
+	if _, err := PacketTooBig(packet, 1280, netip.MustParseAddr("2001:db8:ffff::1")); !errors.Is(err, ErrSuppressed) {
 		t.Fatalf("error = %v, want ErrSuppressed", err)
 	}
 }
 
+func TestIPv6MulticastPacketTooBigUsesLocalSource(t *testing.T) {
+	packet := ipv6Packet(t, 17, make([]byte, 1300))
+	copy(packet[24:40], netip.MustParseAddr("ff05::1234").AsSlice())
+	localSource := netip.MustParseAddr("2001:db8:ffff::1")
+	response, err := PacketTooBig(packet, 1280, localSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := netip.AddrFrom16([16]byte(response[8:24])); got != localSource {
+		t.Fatalf("response source = %s, want %s", got, localSource)
+	}
+	if got := netip.AddrFrom16([16]byte(response[24:40])); got.String() != "2001:db8:1::1" {
+		t.Fatalf("response destination = %s", got)
+	}
+}
+
+func TestPacketTooBigRequiresMatchingLocalSource(t *testing.T) {
+	packet := ipv4Packet(t, 17, make([]byte, 8))
+	for _, source := range []netip.Addr{
+		{},
+		netip.IPv4Unspecified(),
+		netip.MustParseAddr("224.0.0.1"),
+		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("::ffff:203.0.113.9"),
+	} {
+		if _, err := PacketTooBig(packet, 1280, source); !errors.Is(err, ErrInvalidLocalSource) {
+			t.Fatalf("source %s error = %v", source, err)
+		}
+	}
+}
+
 func TestPacketTooBigRejectsInvalidMTUAndMalformedPacket(t *testing.T) {
-	if _, err := PacketTooBig(ipv4Packet(t, 17, make([]byte, 8)), 67); !errors.Is(err, ErrInvalidMTU) {
+	if _, err := PacketTooBig(ipv4Packet(t, 17, make([]byte, 8)), 67, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, ErrInvalidMTU) {
 		t.Fatalf("IPv4 MTU error = %v", err)
 	}
-	if _, err := PacketTooBig(ipv6Packet(t, 17, make([]byte, 8)), 1279); !errors.Is(err, ErrInvalidMTU) {
+	if _, err := PacketTooBig(ipv6Packet(t, 17, make([]byte, 8)), 1279, netip.MustParseAddr("2001:db8:ffff::1")); !errors.Is(err, ErrInvalidMTU) {
 		t.Fatalf("IPv6 MTU error = %v", err)
 	}
-	if _, err := PacketTooBig([]byte{0x45}, 1280); !errors.Is(err, connectip.ErrMalformed) {
+	if _, err := PacketTooBig([]byte{0x45}, 1280, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, connectip.ErrMalformed) {
 		t.Fatalf("malformed packet error = %v", err)
 	}
 }
@@ -151,7 +186,11 @@ func FuzzPacketTooBig(f *testing.F) {
 	f.Add(ipv4Packet(f, 17, make([]byte, 64)), 1280)
 	f.Add(ipv6Packet(f, 17, make([]byte, 64)), 1280)
 	f.Fuzz(func(t *testing.T, packet []byte, mtu int) {
-		response, err := PacketTooBig(packet, mtu)
+		localSource := netip.MustParseAddr("203.0.113.9")
+		if len(packet) > 0 && packet[0]>>4 == 6 {
+			localSource = netip.MustParseAddr("2001:db8:ffff::1")
+		}
+		response, err := PacketTooBig(packet, mtu, localSource)
 		if err == nil && len(response) > maximumICMPv6Packet && response[0]>>4 == 6 {
 			t.Fatalf("oversized ICMPv6 response: %d", len(response))
 		}

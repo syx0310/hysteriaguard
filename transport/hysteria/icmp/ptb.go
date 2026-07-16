@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
@@ -20,21 +21,25 @@ const (
 )
 
 var (
-	ErrInvalidMTU = errors.New("invalid advertised inner MTU")
-	ErrSuppressed = errors.New("ICMP error response suppressed")
+	ErrInvalidMTU         = errors.New("invalid advertised inner MTU")
+	ErrInvalidLocalSource = errors.New("invalid local ICMP source address")
+	ErrSuppressed         = errors.New("ICMP error response suppressed")
 )
 
 // PacketTooBig returns an IPv4 Destination Unreachable / Fragmentation Needed
 // or an ICMPv6 Packet Too Big packet addressed back to the original source.
 // The returned packet is newly allocated. ErrSuppressed means that replying
 // would violate ICMP error suppression rules or create an unsafe reflection.
-func PacketTooBig(packet []byte, innerMTU int) ([]byte, error) {
+func PacketTooBig(packet []byte, innerMTU int, localSource netip.Addr) ([]byte, error) {
 	limits := connectip.IPParseLimits{
 		MaxPacketBytes:      maximumInnerPacket,
 		MaxExtensionHeaders: maximumExtensionCount,
 	}
 	info, err := connectip.ParseIPPacket(packet, limits)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateLocalSource(info.Version, localSource); err != nil {
 		return nil, err
 	}
 	if err := suppressUnsafeResponse(packet, info); err != nil {
@@ -46,23 +51,36 @@ func PacketTooBig(packet []byte, innerMTU int) ([]byte, error) {
 		if innerMTU < minimumIPv4MTU || innerMTU > maximumInnerPacket {
 			return nil, fmt.Errorf("%w: IPv4 MTU %d is outside [%d, %d]", ErrInvalidMTU, innerMTU, minimumIPv4MTU, maximumInnerPacket)
 		}
-		return buildIPv4FragmentationNeeded(packet, info, uint16(innerMTU)), nil
+		return buildIPv4FragmentationNeeded(packet, info, localSource, uint16(innerMTU)), nil
 	case 6:
 		if innerMTU < minimumIPv6MTU || innerMTU > maximumInnerPacket {
 			return nil, fmt.Errorf("%w: IPv6 MTU %d is outside [%d, %d]", ErrInvalidMTU, innerMTU, minimumIPv6MTU, maximumInnerPacket)
 		}
-		return buildIPv6PacketTooBig(packet, info, uint32(innerMTU)), nil
+		return buildIPv6PacketTooBig(packet, info, localSource, uint32(innerMTU)), nil
 	default:
 		panic("connectip parser returned an unsupported IP version")
 	}
+}
+
+func validateLocalSource(version uint8, source netip.Addr) error {
+	if !connectip.IsValidUnicastSource(source) || source.Is4In6() {
+		return fmt.Errorf("%w: %s", ErrInvalidLocalSource, source)
+	}
+	if version == 4 && !source.Is4() || version == 6 && !source.Is6() {
+		return fmt.Errorf("%w: address family does not match IPv%d", ErrInvalidLocalSource, version)
+	}
+	return nil
 }
 
 func suppressUnsafeResponse(packet []byte, info connectip.PacketInfo) error {
 	if !connectip.IsValidUnicastSource(info.Source) {
 		return fmt.Errorf("%w: invalid original source %s", ErrSuppressed, info.Source)
 	}
-	if !connectip.IsValidUnicastSource(info.Destination) {
-		return fmt.Errorf("%w: unsafe original destination %s", ErrSuppressed, info.Destination)
+	if info.Version == 4 && !connectip.IsValidUnicastSource(info.Destination) {
+		return fmt.Errorf("%w: unsafe original IPv4 destination %s", ErrSuppressed, info.Destination)
+	}
+	if info.Version == 6 && (info.Destination.IsUnspecified() || info.Destination.IsLoopback() || info.Destination.Is4In6()) {
+		return fmt.Errorf("%w: unsafe original IPv6 destination %s", ErrSuppressed, info.Destination)
 	}
 
 	switch info.Version {
@@ -109,7 +127,7 @@ func isICMPv4Error(messageType byte) bool {
 	}
 }
 
-func buildIPv4FragmentationNeeded(packet []byte, info connectip.PacketInfo, mtu uint16) []byte {
+func buildIPv4FragmentationNeeded(packet []byte, info connectip.PacketInfo, localSource netip.Addr, mtu uint16) []byte {
 	quoteLength := info.HeaderLength + 8
 	if quoteLength > len(packet) {
 		quoteLength = len(packet)
@@ -119,7 +137,7 @@ func buildIPv4FragmentationNeeded(packet []byte, info connectip.PacketInfo, mtu 
 	binary.BigEndian.PutUint16(response[2:4], uint16(len(response)))
 	response[8] = defaultHopLimit
 	response[9] = connectip.IPProtocolICMP
-	copy(response[12:16], info.Destination.AsSlice())
+	copy(response[12:16], localSource.AsSlice())
 	copy(response[16:20], info.Source.AsSlice())
 	binary.BigEndian.PutUint16(response[10:12], internetChecksum(response[:20]))
 
@@ -132,7 +150,7 @@ func buildIPv4FragmentationNeeded(packet []byte, info connectip.PacketInfo, mtu 
 	return response
 }
 
-func buildIPv6PacketTooBig(packet []byte, info connectip.PacketInfo, mtu uint32) []byte {
+func buildIPv6PacketTooBig(packet []byte, info connectip.PacketInfo, localSource netip.Addr, mtu uint32) []byte {
 	quoteLength := len(packet)
 	if maximum := maximumICMPv6Packet - 40 - 8; quoteLength > maximum {
 		quoteLength = maximum
@@ -142,7 +160,7 @@ func buildIPv6PacketTooBig(packet []byte, info connectip.PacketInfo, mtu uint32)
 	binary.BigEndian.PutUint16(response[4:6], uint16(len(response)-40))
 	response[6] = connectip.IPProtocolICMPv6
 	response[7] = defaultHopLimit
-	copy(response[8:24], info.Destination.AsSlice())
+	copy(response[8:24], localSource.AsSlice())
 	copy(response[24:40], info.Source.AsSlice())
 
 	icmpMessage := response[40:]

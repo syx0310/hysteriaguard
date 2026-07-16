@@ -19,6 +19,7 @@ var ErrInvalidLimiterConfig = errors.New("invalid ICMP limiter configuration")
 type LimiterConfig struct {
 	RatePerSecond float64
 	Burst         int
+	MaxPeers      int
 	MaxEntries    int
 	Clock         func() time.Time
 }
@@ -34,29 +35,43 @@ type limiterEntry struct {
 	last   time.Time
 }
 
+type limiterBucket struct {
+	tokens float64
+	last   time.Time
+}
+
 // Limiter is a concurrency-safe, bounded token bucket collection.
 type Limiter struct {
 	mu            sync.Mutex
 	ratePerSecond float64
 	burst         float64
 	maxEntries    int
+	maxPeers      int
 	clock         func() time.Time
+	global        limiterBucket
+	peers         map[[32]byte]*limiterBucket
 	entries       map[limiterKey]*list.Element
 	leastRecently list.List
 }
 
 func NewLimiter(config LimiterConfig) (*Limiter, error) {
-	if config.RatePerSecond <= 0 || math.IsNaN(config.RatePerSecond) || math.IsInf(config.RatePerSecond, 0) || config.Burst <= 0 || config.MaxEntries <= 0 {
+	if config.RatePerSecond <= 0 || config.RatePerSecond > 1_000_000 || math.IsNaN(config.RatePerSecond) || math.IsInf(config.RatePerSecond, 0) ||
+		config.Burst <= 0 || config.Burst > 1_000_000 || config.MaxPeers <= 0 || config.MaxPeers > 65_536 ||
+		config.MaxEntries <= 0 || config.MaxEntries > 1_048_576 || config.MaxEntries < config.MaxPeers {
 		return nil, ErrInvalidLimiterConfig
 	}
 	if config.Clock == nil {
 		config.Clock = time.Now
 	}
+	now := config.Clock()
 	return &Limiter{
 		ratePerSecond: config.RatePerSecond,
 		burst:         float64(config.Burst),
+		maxPeers:      config.MaxPeers,
 		maxEntries:    config.MaxEntries,
 		clock:         config.Clock,
+		global:        limiterBucket{tokens: float64(config.Burst), last: now},
+		peers:         make(map[[32]byte]*limiterBucket, config.MaxPeers),
 		entries:       make(map[limiterKey]*list.Element, config.MaxEntries),
 	}, nil
 }
@@ -67,11 +82,21 @@ func (l *Limiter) Allow(peer [32]byte, source netip.Addr) bool {
 	if l == nil || !source.IsValid() || source.Zone() != "" {
 		return false
 	}
-	now := l.clock()
 	key := limiterKey{peer: peer, source: source.Unmap()}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	now := l.clock()
+	l.refill(&l.global, now)
+	peerBucket := l.peers[peer]
+	if peerBucket == nil {
+		if len(l.peers) == l.maxPeers {
+			return false
+		}
+		peerBucket = &limiterBucket{tokens: l.burst, last: now}
+		l.peers[peer] = peerBucket
+	}
+	l.refill(peerBucket, now)
 	element := l.entries[key]
 	if element == nil {
 		if len(l.entries) == l.maxEntries {
@@ -87,20 +112,29 @@ func (l *Limiter) Allow(peer [32]byte, source netip.Addr) bool {
 	}
 
 	entry := element.Value.(*limiterEntry)
-	if now.Before(entry.last) {
-		entry.last = now
-	} else if elapsed := now.Sub(entry.last).Seconds(); elapsed > 0 {
-		entry.tokens += elapsed * l.ratePerSecond
-		if entry.tokens > l.burst {
-			entry.tokens = l.burst
-		}
-		entry.last = now
-	}
-	if entry.tokens < 1 {
+	pairBucket := limiterBucket{tokens: entry.tokens, last: entry.last}
+	l.refill(&pairBucket, now)
+	entry.tokens, entry.last = pairBucket.tokens, pairBucket.last
+	if l.global.tokens < 1 || peerBucket.tokens < 1 || entry.tokens < 1 {
 		return false
 	}
+	l.global.tokens--
+	peerBucket.tokens--
 	entry.tokens--
 	return true
+}
+
+func (l *Limiter) refill(bucket *limiterBucket, now time.Time) {
+	if now.Before(bucket.last) {
+		return
+	}
+	if elapsed := now.Sub(bucket.last).Seconds(); elapsed > 0 {
+		bucket.tokens += elapsed * l.ratePerSecond
+		if bucket.tokens > l.burst {
+			bucket.tokens = l.burst
+		}
+		bucket.last = now
+	}
 }
 
 func (l *Limiter) Entries() int {
@@ -123,6 +157,7 @@ func (l *Limiter) ResetPeer(peer [32]byte) {
 			l.leastRecently.Remove(element)
 		}
 	}
+	delete(l.peers, peer)
 	l.mu.Unlock()
 }
 
@@ -132,6 +167,9 @@ func (l *Limiter) Reset() {
 	}
 	l.mu.Lock()
 	clear(l.entries)
+	clear(l.peers)
 	l.leastRecently.Init()
+	now := l.clock()
+	l.global = limiterBucket{tokens: l.burst, last: now}
 	l.mu.Unlock()
 }

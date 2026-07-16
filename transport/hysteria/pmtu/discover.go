@@ -14,10 +14,15 @@ import (
 const (
 	MinimumIPv6InnerMTU = 1280
 	MaximumInnerMTU     = 65534
-	contextIDBytes      = 1
 
 	defaultRetryInterval = 50 * time.Millisecond
 	defaultProbeTimeout  = 10 * time.Second
+	defaultMaxAttempts   = 256
+	minimumRetryInterval = time.Millisecond
+	maximumRetryInterval = time.Minute
+	minimumProbeTimeout  = 10 * time.Millisecond
+	maximumProbeTimeout  = 5 * time.Minute
+	maximumProbeAttempts = 4096
 )
 
 var (
@@ -25,13 +30,13 @@ var (
 	ErrMinimumMTUUnavailable = errors.New("path cannot carry the IPv6 minimum inner MTU")
 )
 
-// Prober sends one HTTP Datagram with an unregistered non-zero Context ID.
-// totalPayloadBytes includes that Context ID and excludes the HTTP/3 Quarter
-// Stream ID. A successful return only means the datagram entered QUIC's
-// bounded send queue; it is never interpreted as application-level delivery
-// confirmation.
+// Prober sends an unregistered-context HTTP Datagram whose wire size is
+// equivalent to carrying innerPacketBytes on Context ID 0. The implementation
+// owns Context ID and Quarter Stream ID accounting, so Discover never guesses
+// a varint width. A successful return only means the datagram entered QUIC's
+// bounded send queue; it is not application-level delivery confirmation.
 type Prober interface {
-	ProbeDatagram(context.Context, int) error
+	ProbeInnerPacketSize(context.Context, int) error
 }
 
 type Config struct {
@@ -39,6 +44,7 @@ type Config struct {
 	MaximumInnerMTU int
 	RetryInterval   time.Duration
 	ProbeTimeout    time.Duration
+	MaxAttempts     int
 }
 
 func DefaultConfig() Config {
@@ -47,6 +53,7 @@ func DefaultConfig() Config {
 		MaximumInnerMTU: MinimumIPv6InnerMTU,
 		RetryInterval:   defaultRetryInterval,
 		ProbeTimeout:    defaultProbeTimeout,
+		MaxAttempts:     defaultMaxAttempts,
 	}
 }
 
@@ -57,8 +64,10 @@ func (c Config) Validate() error {
 	if c.MaximumInnerMTU < c.MinimumInnerMTU || c.MaximumInnerMTU > MaximumInnerMTU {
 		return fmt.Errorf("%w: maximum inner MTU %d is outside [%d, %d]", ErrInvalidConfig, c.MaximumInnerMTU, c.MinimumInnerMTU, MaximumInnerMTU)
 	}
-	if c.RetryInterval <= 0 || c.ProbeTimeout <= 0 {
-		return fmt.Errorf("%w: retry interval and probe timeout must be positive", ErrInvalidConfig)
+	if c.RetryInterval < minimumRetryInterval || c.RetryInterval > maximumRetryInterval ||
+		c.ProbeTimeout < minimumProbeTimeout || c.ProbeTimeout > maximumProbeTimeout ||
+		c.MaxAttempts <= 0 || c.MaxAttempts > maximumProbeAttempts {
+		return fmt.Errorf("%w: retry interval, timeout, or attempt bound is outside its safe range", ErrInvalidConfig)
 	}
 	return nil
 }
@@ -88,16 +97,19 @@ func Discover(ctx context.Context, prober Prober, config Config) (Result, error)
 	result := Result{}
 	for {
 		if err := probeCtx.Err(); err != nil {
-			return Result{}, minimumProbeContextError(config.MinimumInnerMTU, err)
+			return Result{}, minimumProbeContextError(ctx, config.MinimumInnerMTU, err)
+		}
+		if result.Probes >= config.MaxAttempts {
+			return Result{}, fmt.Errorf("%w: %d bytes after %d attempts", ErrMinimumMTUUnavailable, config.MinimumInnerMTU, result.Probes)
 		}
 		result.Probes++
-		err := prober.ProbeDatagram(probeCtx, config.MinimumInnerMTU+contextIDBytes)
+		err := prober.ProbeInnerPacketSize(probeCtx, config.MinimumInnerMTU)
 		if err == nil {
 			result.InnerMTU = config.MinimumInnerMTU
 			break
 		}
 		if contextErr := probeCtx.Err(); contextErr != nil {
-			return Result{}, minimumProbeContextError(config.MinimumInnerMTU, contextErr)
+			return Result{}, minimumProbeContextError(ctx, config.MinimumInnerMTU, contextErr)
 		}
 		if !isTooLarge(err) {
 			return Result{}, fmt.Errorf("probe minimum inner MTU: %w", err)
@@ -107,7 +119,7 @@ func Discover(ctx context.Context, prober Prober, config Config) (Result, error)
 		case <-timer.C:
 		case <-probeCtx.Done():
 			timer.Stop()
-			return Result{}, minimumProbeContextError(config.MinimumInnerMTU, probeCtx.Err())
+			return Result{}, minimumProbeContextError(ctx, config.MinimumInnerMTU, probeCtx.Err())
 		}
 	}
 
@@ -118,7 +130,7 @@ func Discover(ctx context.Context, prober Prober, config Config) (Result, error)
 		}
 		middle := low + (high-low+1)/2
 		result.Probes++
-		err := prober.ProbeDatagram(probeCtx, middle+contextIDBytes)
+		err := prober.ProbeInnerPacketSize(probeCtx, middle)
 		switch {
 		case err == nil:
 			low = middle
@@ -132,7 +144,10 @@ func Discover(ctx context.Context, prober Prober, config Config) (Result, error)
 	return result, nil
 }
 
-func minimumProbeContextError(minimum int, err error) error {
+func minimumProbeContextError(parent context.Context, minimum int, err error) error {
+	if parentErr := parent.Err(); parentErr != nil {
+		return parentErr
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w: %d bytes: %w", ErrMinimumMTUUnavailable, minimum, err)
 	}

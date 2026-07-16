@@ -21,19 +21,18 @@ type fakeProber struct {
 	calls        []int
 }
 
-func (p *fakeProber) ProbeDatagram(_ context.Context, size int) error {
+func (p *fakeProber) ProbeInnerPacketSize(_ context.Context, size int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls = append(p.calls, size)
-	innerSize := size - contextIDBytes
 	if p.terminal != nil {
 		return p.terminal
 	}
-	if innerSize == MinimumIPv6InnerMTU && p.minimumFails > 0 {
+	if size == MinimumIPv6InnerMTU && p.minimumFails > 0 {
 		p.minimumFails--
 		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(p.ceiling)}
 	}
-	if innerSize > p.ceiling {
+	if size > p.ceiling {
 		return fmt.Errorf("wrapped: %w", &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(p.ceiling)})
 	}
 	return nil
@@ -46,6 +45,7 @@ func TestDiscoverMinimumAndCeiling(t *testing.T) {
 		MaximumInnerMTU: 2000,
 		RetryInterval:   time.Millisecond,
 		ProbeTimeout:    time.Second,
+		MaxAttempts:     100,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +58,7 @@ func TestDiscoverMinimumAndCeiling(t *testing.T) {
 	}
 	prober.mu.Lock()
 	defer prober.mu.Unlock()
-	if len(prober.calls) < 3 || prober.calls[0] != 1281 || prober.calls[1] != 1281 || prober.calls[2] != 1281 {
+	if len(prober.calls) < 3 || prober.calls[0] != 1280 || prober.calls[1] != 1280 || prober.calls[2] != 1280 {
 		t.Fatalf("minimum was not established first: %v", prober.calls)
 	}
 }
@@ -70,6 +70,7 @@ func TestDiscoverExactMinimum(t *testing.T) {
 		MaximumInnerMTU: 1280,
 		RetryInterval:   time.Millisecond,
 		ProbeTimeout:    time.Second,
+		MaxAttempts:     1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +86,8 @@ func TestDiscoverRejectsUnavailableMinimum(t *testing.T) {
 		MinimumInnerMTU: 1280,
 		MaximumInnerMTU: 1280,
 		RetryInterval:   time.Millisecond,
-		ProbeTimeout:    5 * time.Millisecond,
+		ProbeTimeout:    10 * time.Millisecond,
+		MaxAttempts:     100,
 	})
 	if !errors.Is(err, ErrMinimumMTUUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v", err)
@@ -109,13 +111,42 @@ func TestDiscoverCancellation(t *testing.T) {
 	}
 }
 
+func TestDiscoverParentDeadlineIsNotAPathFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+	defer cancel()
+	_, err := Discover(ctx, &fakeProber{ceiling: 1200}, Config{
+		MinimumInnerMTU: 1280,
+		MaximumInnerMTU: 1280,
+		RetryInterval:   10 * time.Millisecond,
+		ProbeTimeout:    time.Second,
+		MaxAttempts:     100,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrMinimumMTUUnavailable) {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestDiscoverAttemptBound(t *testing.T) {
+	_, err := Discover(context.Background(), &fakeProber{ceiling: 1200}, Config{
+		MinimumInnerMTU: 1280,
+		MaximumInnerMTU: 1280,
+		RetryInterval:   time.Millisecond,
+		ProbeTimeout:    time.Second,
+		MaxAttempts:     2,
+	})
+	if !errors.Is(err, ErrMinimumMTUUnavailable) {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	for _, config := range []Config{
 		{},
-		{MinimumInnerMTU: 1279, MaximumInnerMTU: 1280, RetryInterval: time.Second, ProbeTimeout: time.Second},
-		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1279, RetryInterval: time.Second, ProbeTimeout: time.Second},
-		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1280, RetryInterval: 0, ProbeTimeout: time.Second},
-		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1280, RetryInterval: time.Second, ProbeTimeout: 0},
+		{MinimumInnerMTU: 1279, MaximumInnerMTU: 1280, RetryInterval: time.Second, ProbeTimeout: time.Second, MaxAttempts: 1},
+		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1279, RetryInterval: time.Second, ProbeTimeout: time.Second, MaxAttempts: 1},
+		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1280, RetryInterval: 0, ProbeTimeout: time.Second, MaxAttempts: 1},
+		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1280, RetryInterval: time.Second, ProbeTimeout: 0, MaxAttempts: 1},
+		{MinimumInnerMTU: 1280, MaximumInnerMTU: 1280, RetryInterval: time.Second, ProbeTimeout: time.Second, MaxAttempts: 0},
 	} {
 		if err := config.Validate(); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("config %+v error = %v", config, err)
