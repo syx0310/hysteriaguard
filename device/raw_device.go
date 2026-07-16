@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -34,9 +35,12 @@ type RawDeviceConfig struct {
 }
 
 type RawPeerConfig struct {
-	Transport      transport.PeerConfig
-	OutboundRoutes []netip.Prefix
-	InboundSources []netip.Prefix
+	Transport                   transport.PeerConfig
+	OutboundRoutes              []netip.Prefix
+	InboundSources              []netip.Prefix
+	InboundRoutes               []RawInboundRoute
+	AllowLinkLocal              bool
+	AllowUninspectableFragments bool
 }
 
 type rawDeviceState uint32
@@ -215,7 +219,7 @@ func (d *RawDevice) AddPeer(id transport.PeerID, config RawPeerConfig) error {
 	if _, exists := d.peers[id]; exists {
 		return ErrRawPeerExists
 	}
-	prepared, err := prepareRawPolicy(config.OutboundRoutes, config.InboundSources)
+	prepared, err := prepareRawPolicy(config)
 	if err != nil {
 		return err
 	}
@@ -237,7 +241,7 @@ func (d *RawDevice) UpdatePeer(id transport.PeerID, config RawPeerConfig) error 
 	if !exists {
 		return ErrRawUnknownPeer
 	}
-	prepared, err := prepareRawPolicy(config.OutboundRoutes, config.InboundSources)
+	prepared, err := prepareRawPolicy(config)
 	if err != nil {
 		return err
 	}
@@ -281,10 +285,12 @@ func (d *RawDevice) SetPeerRoutes(id transport.PeerID, prefixes []netip.Prefix) 
 	if d.isClosing() {
 		return ErrRawDeviceClosed
 	}
-	if err := d.policies.setOutbound(id, prefixes); err != nil {
+	config.OutboundRoutes = append([]netip.Prefix(nil), prefixes...)
+	prepared, err := prepareRawPolicy(config)
+	if err != nil {
 		return err
 	}
-	config.OutboundRoutes = append([]netip.Prefix(nil), prefixes...)
+	d.policies.installPreparedPeer(id, prepared)
 	d.peers[id] = config
 	return nil
 }
@@ -299,10 +305,12 @@ func (d *RawDevice) SetInboundSourcePolicy(id transport.PeerID, prefixes []netip
 	if d.isClosing() {
 		return ErrRawDeviceClosed
 	}
-	if err := d.policies.setInbound(id, prefixes); err != nil {
+	config.InboundSources = append([]netip.Prefix(nil), prefixes...)
+	prepared, err := prepareRawPolicy(config)
+	if err != nil {
 		return err
 	}
-	config.InboundSources = append([]netip.Prefix(nil), prefixes...)
+	d.policies.installPreparedPeer(id, prepared)
 	d.peers[id] = config
 	return nil
 }
@@ -310,6 +318,7 @@ func (d *RawDevice) SetInboundSourcePolicy(id transport.PeerID, prefixes []netip
 func cloneRawPeerConfig(config RawPeerConfig) RawPeerConfig {
 	config.OutboundRoutes = append([]netip.Prefix(nil), config.OutboundRoutes...)
 	config.InboundSources = append([]netip.Prefix(nil), config.InboundSources...)
+	config.InboundRoutes = append([]RawInboundRoute(nil), config.InboundRoutes...)
 	return config
 }
 
@@ -443,16 +452,15 @@ func (d *RawDevice) acceptTransportPacket(event transport.Event) {
 		packet.Release()
 		return
 	}
-	source, _, length, err := parseRawIPPacket(packet.Bytes())
-	if err != nil || !d.policies.permitsSource(event.PeerID, source) {
+	info, err := connectip.ParseIPPacket(packet.Bytes(), connectip.IPParseLimits{
+		MaxPacketBytes:      d.config.MaxInnerPacketSize,
+		MaxExtensionHeaders: 16,
+	})
+	if err != nil || !d.policies.permitsPacket(event.PeerID, info) {
 		packet.Release()
 		return
 	}
-	if length > d.config.MaxInnerPacketSize {
-		packet.Release()
-		return
-	}
-	if err := packet.Truncate(length); err != nil {
+	if err := packet.Truncate(info.TotalLength); err != nil {
 		packet.Release()
 		return
 	}

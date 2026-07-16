@@ -68,7 +68,7 @@ func RouteAllowsPacket(info PacketInfo, routes []Route) bool {
 }
 
 func IsValidUnicastSource(address netip.Addr) bool {
-	if !address.IsValid() || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() || address.IsLoopback() {
+	if !address.IsValid() || address.Zone() != "" || address.Is4In6() || address.IsUnspecified() || address.IsMulticast() || address.IsLoopback() {
 		return false
 	}
 	return address != netip.AddrFrom4([4]byte{255, 255, 255, 255})

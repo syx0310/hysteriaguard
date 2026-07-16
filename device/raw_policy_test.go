@@ -3,10 +3,12 @@
 package device
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
 
 func rawPeerID(value byte) (id transport.PeerID) {
@@ -19,10 +21,10 @@ func mustPrefix(value string) netip.Prefix { return netip.MustParsePrefix(value)
 func TestRawPoliciesSeparateRoutesFromSources(t *testing.T) {
 	var policies rawPolicies
 	first, second := rawPeerID(1), rawPeerID(2)
-	if err := policies.setPeer(first, []netip.Prefix{mustPrefix("10.0.0.0/8")}, []netip.Prefix{mustPrefix("192.0.2.1/32")}); err != nil {
+	if err := policies.setPeer(first, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("10.0.0.0/8")}, InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := policies.setPeer(second, []netip.Prefix{mustPrefix("10.1.0.0/16")}, []netip.Prefix{mustPrefix("192.0.2.1/32")}); err != nil {
+	if err := policies.setPeer(second, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("10.1.0.0/16")}, InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")}}); err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := policies.route(netip.MustParseAddr("10.1.2.3")); !ok || got != second {
@@ -34,7 +36,10 @@ func TestRawPoliciesSeparateRoutesFromSources(t *testing.T) {
 	if policies.permitsSource(first, netip.MustParseAddr("10.1.2.3")) {
 		t.Fatal("outbound route incorrectly expanded inbound source policy")
 	}
-	if err := policies.setOutbound(first, []netip.Prefix{mustPrefix("203.0.113.0/24")}); err != nil {
+	if err := policies.setPeer(first, RawPeerConfig{
+		OutboundRoutes: []netip.Prefix{mustPrefix("203.0.113.0/24")},
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if !policies.permitsSource(first, netip.MustParseAddr("192.0.2.1")) {
@@ -42,10 +47,10 @@ func TestRawPoliciesSeparateRoutesFromSources(t *testing.T) {
 	}
 }
 
-func TestRawPoliciesPreserveMappedIPv6Family(t *testing.T) {
+func TestRawPoliciesRejectMappedIPv6Family(t *testing.T) {
 	var policies rawPolicies
 	ipv4Peer, mappedIPv6Peer := rawPeerID(1), rawPeerID(2)
-	if err := policies.setPeer(ipv4Peer, []netip.Prefix{mustPrefix("192.0.2.0/24")}, []netip.Prefix{mustPrefix("192.0.2.0/24")}); err != nil {
+	if err := policies.setPeer(ipv4Peer, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("192.0.2.0/24")}, InboundSources: []netip.Prefix{mustPrefix("192.0.2.0/24")}}); err != nil {
 		t.Fatal(err)
 	}
 	mapped := netip.MustParseAddr("::ffff:192.0.2.4")
@@ -55,16 +60,84 @@ func TestRawPoliciesPreserveMappedIPv6Family(t *testing.T) {
 	if policies.permitsSource(ipv4Peer, mapped) {
 		t.Fatal("IPv4 inbound policy authorized an IPv4-mapped IPv6 source")
 	}
-	if err := policies.setPeer(mappedIPv6Peer, []netip.Prefix{mustPrefix("::ffff:192.0.2.0/120")}, []netip.Prefix{mustPrefix("::ffff:192.0.2.0/120")}); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := policies.route(mapped); !ok || got != mappedIPv6Peer {
-		t.Fatalf("mapped IPv6 route = %x, %v; want mapped IPv6 peer", got[0], ok)
-	}
-	if !policies.permitsSource(mappedIPv6Peer, mapped) {
-		t.Fatal("mapped IPv6 source did not match mapped IPv6 policy")
+	if err := policies.setPeer(mappedIPv6Peer, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("::ffff:192.0.2.0/120")}, InboundSources: []netip.Prefix{mustPrefix("::ffff:192.0.2.0/120")}}); !errors.Is(err, ErrInvalidPrefix) {
+		t.Fatalf("mapped prefix error = %v", err)
 	}
 	if got, ok := policies.route(netip.MustParseAddr("192.0.2.4")); !ok || got != ipv4Peer {
 		t.Fatalf("IPv4 route changed after mapped IPv6 insert: peer=%x ok=%v", got[0], ok)
+	}
+}
+
+func TestRawInboundPolicyChecksDestinationProtocolAndLinkLocal(t *testing.T) {
+	var policies rawPolicies
+	id := rawPeerID(1)
+	config := RawPeerConfig{
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.0/24")},
+		InboundRoutes: []RawInboundRoute{{
+			Prefix:   mustPrefix("198.51.100.2/32"),
+			Protocol: 17,
+		}},
+	}
+	if err := policies.setPeer(id, config); err != nil {
+		t.Fatal(err)
+	}
+	base := connectip.PacketInfo{
+		Version:                   4,
+		Source:                    netip.MustParseAddr("192.0.2.1"),
+		Destination:               netip.MustParseAddr("198.51.100.2"),
+		Protocol:                  17,
+		ProtocolHeaderInspectable: true,
+	}
+	if !policies.permitsPacket(id, base) {
+		t.Fatal("valid inbound packet was denied")
+	}
+	wrongDestination := base
+	wrongDestination.Destination = netip.MustParseAddr("198.51.100.3")
+	if policies.permitsPacket(id, wrongDestination) {
+		t.Fatal("unauthorized destination was accepted")
+	}
+	wrongProtocol := base
+	wrongProtocol.Protocol = 6
+	if policies.permitsPacket(id, wrongProtocol) {
+		t.Fatal("unauthorized upper-layer protocol was accepted")
+	}
+	linkLocal := base
+	linkLocal.Source = netip.MustParseAddr("169.254.1.1")
+	config.InboundSources = []netip.Prefix{mustPrefix("169.254.0.0/16")}
+	if err := policies.setPeer(id, config); err != nil {
+		t.Fatal(err)
+	}
+	if policies.permitsPacket(id, linkLocal) {
+		t.Fatal("link-local source was accepted by default")
+	}
+	config.AllowLinkLocal = true
+	if err := policies.setPeer(id, config); err != nil {
+		t.Fatal(err)
+	}
+	if !policies.permitsPacket(id, linkLocal) {
+		t.Fatal("explicitly allowed link-local source was denied")
+	}
+}
+
+func TestPrefixRange(t *testing.T) {
+	for _, value := range []string{"0.0.0.0/0", "192.0.2.0/24", "192.0.2.1/32", "::/0", "2001:db8::/64", "2001:db8::1/128"} {
+		prefix := mustPrefix(value)
+		start, end := prefixRange(prefix)
+		if !prefix.Contains(start) || !prefix.Contains(end) {
+			t.Fatalf("range %s-%s escapes %s", start, end, prefix)
+		}
+		if prefix.Bits() == prefix.Addr().BitLen() && start != end {
+			t.Fatalf("host prefix %s produced range %s-%s", prefix, start, end)
+		}
+	}
+}
+
+func TestRawPolicyHasHardEntryLimit(t *testing.T) {
+	prefixes := make([]netip.Prefix, maxRawPolicyEntries+1)
+	for index := range prefixes {
+		prefixes[index] = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(index >> 8), byte(index), 1}), 32)
+	}
+	if _, err := prepareRawPolicy(RawPeerConfig{InboundSources: prefixes}); !errors.Is(err, ErrPolicyLimit) {
+		t.Fatalf("oversized policy error = %v", err)
 	}
 }

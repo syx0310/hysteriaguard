@@ -205,7 +205,7 @@ func TestPacketPolicy(t *testing.T) {
 }
 
 func TestValidUnicastSource(t *testing.T) {
-	for _, address := range []string{"0.0.0.0", "255.255.255.255", "127.0.0.1", "::", "::1", "ff02::1"} {
+	for _, address := range []string{"0.0.0.0", "255.255.255.255", "127.0.0.1", "::", "::1", "ff02::1", "::ffff:192.0.2.1"} {
 		if IsValidUnicastSource(netip.MustParseAddr(address)) {
 			t.Fatalf("accepted invalid source %s", address)
 		}

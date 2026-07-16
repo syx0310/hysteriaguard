@@ -118,7 +118,7 @@ func ipv6Packet(source, destination netip.Addr, payload []byte) []byte {
 	packet := make([]byte, 40+len(payload))
 	packet[0] = 6 << 4
 	binary.BigEndian.PutUint16(packet[4:6], uint16(len(payload)))
-	packet[6] = 59
+	packet[6] = 17
 	packet[7] = 64
 	sourceBytes := source.As16()
 	destinationBytes := destination.As16()
@@ -190,6 +190,10 @@ func newRawDevicePair(t *testing.T) ([2]*RawDevice, [2]*rawTestTUN, [2]*transpor
 				netip.PrefixFrom(ipv4[remote], 32),
 				netip.PrefixFrom(ipv6[remote], 128),
 			},
+			InboundRoutes: []RawInboundRoute{
+				{Prefix: netip.PrefixFrom(ipv4[i], 32)},
+				{Prefix: netip.PrefixFrom(ipv6[i], 128)},
+			},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -255,6 +259,58 @@ func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
 	if got := staleReleases.Load(); got != 1 {
 		t.Fatalf("stale packet released %d times, want 1", got)
 	}
+}
+
+func TestRawDeviceEnforcesInboundDestinationAndProtocol(t *testing.T) {
+	devices, tuns, managers, ids := newRawDevicePair(t)
+	device := devices[1]
+	peerID := ids[0]
+	peerConfig := device.peers[peerID]
+	peerConfig.InboundRoutes = []RawInboundRoute{
+		{Prefix: mustPrefix("192.0.2.2/32"), Protocol: 17},
+		{Prefix: mustPrefix("2001:db8::2/128"), Protocol: 17},
+	}
+	if err := device.UpdatePeer(peerID, peerConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	inject := func(data []byte) *transport.Packet {
+		t.Helper()
+		packet := transport.NewPacketCopy(data)
+		managers[1].InjectEvent(transport.Event{
+			PeerID: peerID, RunGeneration: 1, Generation: 1,
+			Type: transport.EventPacket, Packet: packet,
+		})
+		return packet
+	}
+
+	wrongDestination := tuntest.Ping(netip.MustParseAddr("192.0.2.99"), netip.MustParseAddr("192.0.2.1"))
+	inject(wrongDestination)
+	expectNoRawPacket(t, tuns[1])
+
+	wrongProtocol := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	wrongProtocol[9] = 6
+	inject(wrongProtocol)
+	expectNoRawPacket(t, tuns[1])
+
+	validUDP := append([]byte(nil), wrongProtocol...)
+	validUDP[9] = 17
+	inject(validUDP)
+	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, validUDP) {
+		t.Fatalf("valid UDP packet changed: got %x want %x", got, validUDP)
+	}
+
+	extensionPayload := append([]byte{17, 0, 0, 0, 0, 0, 0, 0}, []byte("udp payload")...)
+	extended := ipv6Packet(netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"), extensionPayload)
+	extended[6] = 0
+	inject(extended)
+	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, extended) {
+		t.Fatalf("IPv6 extension packet changed: got %x want %x", got, extended)
+	}
+
+	mapped := ipv6Packet(netip.MustParseAddr("::ffff:192.0.2.1"), netip.MustParseAddr("2001:db8::2"), []byte("mapped"))
+	inject(mapped)
+	expectNoRawPacket(t, tuns[1])
 }
 
 func TestRawDeviceCopiesExactSliceToHeadroomAndReleasesOnce(t *testing.T) {
@@ -418,7 +474,10 @@ func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := rawPeerID(1)
-	if err := device.AddPeer(id, RawPeerConfig{InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")}}); err != nil {
+	if err := device.AddPeer(id, RawPeerConfig{
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+		InboundRoutes:  []RawInboundRoute{{Prefix: mustPrefix("192.0.2.2/32")}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := device.Up(); err != nil {
@@ -485,7 +544,10 @@ func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := rawPeerID(1)
-	if err := device.AddPeer(id, RawPeerConfig{InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")}}); err != nil {
+	if err := device.AddPeer(id, RawPeerConfig{
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+		InboundRoutes:  []RawInboundRoute{{Prefix: mustPrefix("192.0.2.2/32")}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := device.Up(); err != nil {

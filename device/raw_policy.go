@@ -11,9 +11,21 @@ import (
 	"sync"
 
 	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
 
-var ErrInvalidPrefix = errors.New("invalid IP prefix")
+const maxRawPolicyEntries = 4096
+
+var (
+	ErrInvalidPrefix = errors.New("invalid IP prefix")
+	ErrInvalidRoute  = errors.New("invalid inbound IP route")
+	ErrPolicyLimit   = errors.New("raw peer policy exceeds implementation limit")
+)
+
+type RawInboundRoute struct {
+	Prefix   netip.Prefix
+	Protocol uint8 // zero permits all upper-layer protocols
+}
 
 type prefixNode[T comparable] struct {
 	child [2]*prefixNode[T]
@@ -37,7 +49,7 @@ func normalizePrefix(prefix netip.Prefix) (netip.Prefix, error) {
 	}
 	addr := prefix.Addr()
 	bits := prefix.Bits()
-	if !addr.Is4() && !addr.Is6() {
+	if addr.Is4In6() || !addr.Is4() && !addr.Is6() {
 		return netip.Prefix{}, ErrInvalidPrefix
 	}
 	return netip.PrefixFrom(addr, bits).Masked(), nil
@@ -213,50 +225,110 @@ func (t *prefixTable[T]) RemoveValue(value T) {
 	t.mu.Unlock()
 }
 
-type sourcePolicy struct {
-	prefixes prefixTable[struct{}]
+type inboundPacketPolicy struct {
+	sources                    []netip.Prefix
+	destinations               []connectip.Route
+	allowLinkLocal             bool
+	allowUninspectableFragment bool
 }
 
-func newSourcePolicy(prefixes []netip.Prefix) (*sourcePolicy, error) {
-	policy := new(sourcePolicy)
-	for _, prefix := range prefixes {
-		if err := policy.prefixes.Insert(prefix, struct{}{}); err != nil {
-			return nil, err
-		}
+func newInboundPacketPolicy(config RawPeerConfig) (*inboundPacketPolicy, error) {
+	if len(config.InboundSources) > maxRawPolicyEntries || len(config.InboundRoutes) > maxRawPolicyEntries ||
+		len(config.InboundSources)+len(config.InboundRoutes) > maxRawPolicyEntries {
+		return nil, ErrPolicyLimit
 	}
-	return policy, nil
+	sources, err := normalizePrefixes(config.InboundSources)
+	if err != nil {
+		return nil, err
+	}
+	destinations, err := normalizeInboundRoutes(config.InboundRoutes)
+	if err != nil {
+		return nil, err
+	}
+	return &inboundPacketPolicy{
+		sources:                    sources,
+		destinations:               destinations,
+		allowLinkLocal:             config.AllowLinkLocal,
+		allowUninspectableFragment: config.AllowUninspectableFragments,
+	}, nil
 }
 
-func (p *sourcePolicy) permits(addr netip.Addr) bool {
+func (p *inboundPacketPolicy) permits(info connectip.PacketInfo) bool {
 	if p == nil {
 		return false
 	}
-	_, ok := p.prefixes.lookup(addr)
-	return ok
+	return connectip.CheckPacketPolicy(info, connectip.PacketPolicy{
+		EnforceSource:              true,
+		AllowedSources:             p.sources,
+		EnforceDestination:         true,
+		AllowedDestinations:        p.destinations,
+		RejectInvalidSource:        true,
+		RejectLinkLocal:            !p.allowLinkLocal,
+		AllowUninspectableFragment: p.allowUninspectableFragment,
+	}) == nil
+}
+
+func normalizeInboundRoutes(routes []RawInboundRoute) ([]connectip.Route, error) {
+	destinations := make([]connectip.Route, 0, len(routes))
+	seen := make(map[RawInboundRoute]struct{}, len(routes))
+	for _, route := range routes {
+		prefix, err := normalizePrefix(route.Prefix)
+		if err != nil {
+			return nil, ErrInvalidRoute
+		}
+		route.Prefix = prefix
+		if _, ok := seen[route]; ok {
+			continue
+		}
+		seen[route] = struct{}{}
+		start, end := prefixRange(prefix)
+		destinations = append(destinations, connectip.Route{Start: start, End: end, Protocol: route.Protocol})
+	}
+	return destinations, nil
+}
+
+func prefixRange(prefix netip.Prefix) (netip.Addr, netip.Addr) {
+	prefix = prefix.Masked()
+	start := prefix.Addr()
+	if start.Is4() {
+		end := start.As4()
+		for bit := prefix.Bits(); bit < 32; bit++ {
+			end[bit/8] |= 1 << (7 - uint(bit%8))
+		}
+		return start, netip.AddrFrom4(end)
+	}
+	end := start.As16()
+	for bit := prefix.Bits(); bit < 128; bit++ {
+		end[bit/8] |= 1 << (7 - uint(bit%8))
+	}
+	return start, netip.AddrFrom16(end)
 }
 
 type rawPolicies struct {
 	snapshotMu     sync.RWMutex
 	outboundRoutes prefixTable[transport.PeerID]
 	inboundMu      sync.RWMutex
-	inbound        map[transport.PeerID]*sourcePolicy
+	inbound        map[transport.PeerID]*inboundPacketPolicy
 }
 
 type preparedRawPolicy struct {
 	outbound []netip.Prefix
-	inbound  *sourcePolicy
+	inbound  *inboundPacketPolicy
 }
 
-func prepareRawPolicy(outbound, inbound []netip.Prefix) (*preparedRawPolicy, error) {
-	routes, err := normalizePrefixes(outbound)
+func prepareRawPolicy(config RawPeerConfig) (*preparedRawPolicy, error) {
+	if len(config.OutboundRoutes)+len(config.InboundSources)+len(config.InboundRoutes) > maxRawPolicyEntries {
+		return nil, ErrPolicyLimit
+	}
+	routes, err := normalizePrefixes(config.OutboundRoutes)
 	if err != nil {
 		return nil, err
 	}
-	sources, err := newSourcePolicy(inbound)
+	inbound, err := newInboundPacketPolicy(config)
 	if err != nil {
 		return nil, err
 	}
-	return &preparedRawPolicy{outbound: routes, inbound: sources}, nil
+	return &preparedRawPolicy{outbound: routes, inbound: inbound}, nil
 }
 
 func (p *rawPolicies) installPreparedPeer(id transport.PeerID, prepared *preparedRawPolicy) {
@@ -265,45 +337,18 @@ func (p *rawPolicies) installPreparedPeer(id transport.PeerID, prepared *prepare
 	p.outboundRoutes.replaceNormalizedValue(id, prepared.outbound)
 	p.inboundMu.Lock()
 	if p.inbound == nil {
-		p.inbound = make(map[transport.PeerID]*sourcePolicy)
+		p.inbound = make(map[transport.PeerID]*inboundPacketPolicy)
 	}
 	p.inbound[id] = prepared.inbound
 	p.inboundMu.Unlock()
 }
 
-func (p *rawPolicies) setPeer(id transport.PeerID, outbound, inbound []netip.Prefix) error {
-	prepared, err := prepareRawPolicy(outbound, inbound)
+func (p *rawPolicies) setPeer(id transport.PeerID, config RawPeerConfig) error {
+	prepared, err := prepareRawPolicy(config)
 	if err != nil {
 		return err
 	}
 	p.installPreparedPeer(id, prepared)
-	return nil
-}
-
-func (p *rawPolicies) setOutbound(id transport.PeerID, prefixes []netip.Prefix) error {
-	normalized, err := normalizePrefixes(prefixes)
-	if err != nil {
-		return err
-	}
-	p.snapshotMu.Lock()
-	p.outboundRoutes.replaceNormalizedValue(id, normalized)
-	p.snapshotMu.Unlock()
-	return nil
-}
-
-func (p *rawPolicies) setInbound(id transport.PeerID, prefixes []netip.Prefix) error {
-	sources, err := newSourcePolicy(prefixes)
-	if err != nil {
-		return err
-	}
-	p.snapshotMu.Lock()
-	p.inboundMu.Lock()
-	if p.inbound == nil {
-		p.inbound = make(map[transport.PeerID]*sourcePolicy)
-	}
-	p.inbound[id] = sources
-	p.inboundMu.Unlock()
-	p.snapshotMu.Unlock()
 	return nil
 }
 
@@ -323,12 +368,22 @@ func (p *rawPolicies) route(destination netip.Addr) (transport.PeerID, bool) {
 	return id, ok
 }
 
+func (p *rawPolicies) permitsPacket(id transport.PeerID, info connectip.PacketInfo) bool {
+	p.snapshotMu.RLock()
+	p.inboundMu.RLock()
+	policy := p.inbound[id]
+	p.inboundMu.RUnlock()
+	permitted := policy.permits(info)
+	p.snapshotMu.RUnlock()
+	return permitted
+}
+
 func (p *rawPolicies) permitsSource(id transport.PeerID, source netip.Addr) bool {
 	p.snapshotMu.RLock()
 	p.inboundMu.RLock()
 	policy := p.inbound[id]
 	p.inboundMu.RUnlock()
-	permitted := policy.permits(source)
+	permitted := policy != nil && connectip.AddressInPrefixes(source, policy.sources)
 	p.snapshotMu.RUnlock()
 	return permitted
 }
