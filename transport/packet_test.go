@@ -87,14 +87,47 @@ func TestPacketReleaseDeferredReclaimsPoolStorageBeforeUserCallback(t *testing.T
 	}
 }
 
-func TestPacketAccountsHiddenBackingCapacity(t *testing.T) {
-	buffer := make([]byte, PacketHeadroom+1, PacketHeadroom+128)
-	packet, err := NewPacket(buffer, PacketHeadroom, 1, nil)
+func TestPacketCopiesCapacityRestrictedExternalBacking(t *testing.T) {
+	backing := make([]byte, 1<<20)
+	backing[PacketHeadroom] = 7
+	visible := backing[: PacketHeadroom+1 : PacketHeadroom+1]
+	packet, err := NewPacket(visible, PacketHeadroom, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if packet.AccountedSize() != 128 {
-		t.Fatalf("accounted size = %d, want backing payload capacity 128", packet.AccountedSize())
+	if packet.AccountedSize() != 1 {
+		t.Fatalf("accounted size = %d, want owned payload size 1", packet.AccountedSize())
+	}
+	if &packet.buffer[0] == &visible[0] {
+		t.Fatal("packet retained caller-controlled backing")
+	}
+	backing[PacketHeadroom] = 9
+	if packet.Bytes()[0] != 7 {
+		t.Fatalf("packet changed with source backing: %d", packet.Bytes()[0])
+	}
+	packet.Release()
+}
+
+func TestPacketRejectsUnboundedExternalHeadroom(t *testing.T) {
+	if _, err := NewPacket(make([]byte, PacketHeadroom+2), PacketHeadroom+1, 1, nil); err == nil {
+		t.Fatal("external packet accepted more than PacketHeadroom bytes")
+	}
+}
+
+func TestPacketStorageChargeIsImmutableAcrossTruncate(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := packet.Truncate(1); err != nil {
+		t.Fatal(err)
+	}
+	if packet.AccountedSize() != 1280 {
+		t.Fatalf("accounted size after truncate = %d, want 1280", packet.AccountedSize())
 	}
 	packet.Release()
 }

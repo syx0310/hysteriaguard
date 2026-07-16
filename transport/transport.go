@@ -23,6 +23,10 @@ const (
 	MaxInnerPacketSize = 65535
 
 	DefaultPeerQueueBytes = 4 << 20
+
+	// MaxQueuedPackets independently bounds per-packet headroom, Packet objects,
+	// and queue nodes that are not represented by AccountedSize.
+	MaxQueuedPackets = 4096
 )
 
 var (

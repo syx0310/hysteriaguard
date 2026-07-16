@@ -50,11 +50,15 @@ func (c PacketReleaseCallbacks) Run() {
 func (c PacketReleaseCallbacks) Len() int { return len(c.callbacks) }
 
 func NewPacket(buffer []byte, offset, size int, release func()) (*Packet, error) {
-	accountedSize := 0
-	if offset >= 0 && offset <= cap(buffer) {
-		accountedSize = cap(buffer) - offset
+	if offset < 0 || offset > PacketHeadroom || size < 0 || offset > len(buffer) || size > len(buffer)-offset {
+		return nil, ErrInvalidPacketBuffer
 	}
-	return newPacket(buffer, offset, size, max(accountedSize, 1), nil, release)
+	// A caller can use a full-slice expression to hide an arbitrarily large
+	// allocation behind a small cap. Copying is the only way this public
+	// constructor can give ownership queues a provable storage charge.
+	owned := make([]byte, offset+size)
+	copy(owned[offset:], buffer[offset:offset+size])
+	return newPacket(owned, offset, size, max(size, 1), nil, release)
 }
 
 func newPacket(buffer []byte, offset, size, accountedSize int, reclaim, release func()) (*Packet, error) {
@@ -80,7 +84,7 @@ func newPacket(buffer []byte, offset, size, accountedSize int, reclaim, release 
 func NewPacketCopy(data []byte) *Packet {
 	buffer := make([]byte, PacketHeadroom+len(data))
 	copy(buffer[PacketHeadroom:], data)
-	packet, _ := NewPacket(buffer, PacketHeadroom, len(data), nil)
+	packet, _ := newPacket(buffer, PacketHeadroom, len(data), max(len(data), 1), nil, nil)
 	return packet
 }
 
@@ -106,9 +110,11 @@ func (p *Packet) Len() int {
 	return p.size
 }
 
-// AccountedSize is the immutable storage charge used by ownership queues.
-// Pool packets are charged at their full reusable payload capacity, preventing
-// tiny packets from hiding a maximum-MTU backing buffer behind a byte limit.
+// AccountedSize is the immutable payload-storage charge used by ownership
+// queues. Pool packets are charged at their full reusable payload capacity,
+// preventing tiny packets from hiding a maximum-MTU backing buffer behind a
+// byte limit. PacketHeadroom and queue-node overhead are bounded separately by
+// MaxQueuedPackets.
 func (p *Packet) AccountedSize() int {
 	if p == nil {
 		return 0

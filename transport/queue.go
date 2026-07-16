@@ -55,12 +55,13 @@ func (r PacketReleases) ReleaseDeferred() PacketReleaseCallbacks {
 
 func (r PacketReleases) Len() int { return len(r.packets) }
 
-// PacketQueue is a single-consumer, storage-bounded FIFO. Enqueue takes
-// ownership of every live packet. Pool packets are charged at their full
-// reusable capacity rather than their visible payload length. Already released
-// packets are rejected without touching their potentially reused backing
-// buffer. When capacity is exhausted, old packets are released first so recent
-// interactive traffic is retained.
+// PacketQueue is a single-consumer FIFO bounded by payload backing storage and
+// packet count. Pool packets are charged at their full reusable payload
+// capacity rather than their visible payload length. MaxQueuedPackets provides
+// an independent bound for headroom, Packet objects, and list nodes. Enqueue
+// takes ownership of every live packet. Already released packets are rejected
+// without touching their potentially reused backing buffer. When capacity is
+// exhausted, old packets are released first so recent traffic is retained.
 type PacketQueue struct {
 	mu       sync.Mutex
 	items    list.List
@@ -126,7 +127,7 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 
 	dropped := make([]*Packet, 0, 1)
 	droppedBytes := 0
-	for q.bytes > q.maxBytes-packetCost {
+	for q.bytes > q.maxBytes-packetCost || q.items.Len() >= MaxQueuedPackets {
 		front := q.items.Front()
 		if front == nil {
 			break

@@ -101,6 +101,71 @@ func TestPacketQueueChargesFullPoolBackingCapacity(t *testing.T) {
 	tooSmall.Close()
 }
 
+func TestPacketQueueMixedStorageAccountingAndPayloadDrops(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, err := NewPacketQueue(1300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exactReleases atomic.Int32
+	exact := countedPacket(20, &exactReleases, 1)
+	pooled, err := pool.Acquire(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.Enqueue(exact)
+	queue.Enqueue(pooled)
+	if packets, storage, _, _ := queue.Stats(); packets != 2 || storage != 1300 {
+		t.Fatalf("mixed stats = packets %d, storage %d; want 2, 1300", packets, storage)
+	}
+	result, err := queue.SetMaxBytes(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DroppedPackets != 1 || result.DroppedBytes != 20 || exactReleases.Load() != 1 {
+		t.Fatalf("set max result = %+v, releases=%d", result, exactReleases.Load())
+	}
+	result = queue.Drain()
+	if result.DroppedPackets != 1 || result.DroppedBytes != 1 {
+		t.Fatalf("drain result = %+v", result)
+	}
+	if packets, storage, _, _ := queue.Stats(); packets != 0 || storage != 0 {
+		t.Fatalf("stats after drain = packets %d, storage %d", packets, storage)
+	}
+	queue.Enqueue(countedPacket(3, &exactReleases, 3))
+	result = queue.Close()
+	if result.DroppedPackets != 1 || result.DroppedBytes != 3 || exactReleases.Load() != 2 {
+		t.Fatalf("close result = %+v, releases=%d", result, exactReleases.Load())
+	}
+}
+
+func TestPacketQueueBoundsPacketCountIndependently(t *testing.T) {
+	queue, err := NewPacketQueue(MaxQueuedPackets + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releases atomic.Int32
+	for range MaxQueuedPackets {
+		if result := queue.Enqueue(countedPacket(1, &releases, 1)); !result.Accepted || result.DroppedPackets != 0 {
+			t.Fatalf("enqueue before count limit = %+v", result)
+		}
+	}
+	result := queue.Enqueue(countedPacket(1, &releases, 2))
+	if !result.Accepted || result.Reason != QueueDropOldest || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
+		t.Fatalf("enqueue at count limit = %+v", result)
+	}
+	if packets, _, _, _ := queue.Stats(); packets != MaxQueuedPackets {
+		t.Fatalf("queued packets = %d, want %d", packets, MaxQueuedPackets)
+	}
+	queue.Close()
+	if releases.Load() != MaxQueuedPackets+1 {
+		t.Fatalf("release count = %d, want %d", releases.Load(), MaxQueuedPackets+1)
+	}
+}
+
 func TestPacketQueueOversizeAndCloseOwnPackets(t *testing.T) {
 	queue, _ := NewPacketQueue(4)
 	var releases atomic.Int32
