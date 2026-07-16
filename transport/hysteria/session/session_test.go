@@ -209,6 +209,9 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 		}
 	}
 	probeCeiling := limits.MaxDatagramBytes - 1 - probePackerSafetyMargin
+	if got := session.MaximumProbeInnerPacketSize(); got != probeCeiling {
+		t.Fatalf("MaximumProbeInnerPacketSize = %d, want %d", got, probeCeiling)
+	}
 	if err := session.ProbeInnerPacketSize(context.Background(), probeCeiling); err != nil {
 		t.Fatalf("ProbeInnerPacketSize(safe max): %v", err)
 	}

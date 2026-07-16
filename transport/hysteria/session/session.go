@@ -34,6 +34,8 @@ const (
 	probePackerSafetyMargin = 7
 )
 
+var transportCeilingProbe [AbsoluteMaxDatagramBytes]byte
+
 type datagramSendRequest struct {
 	payload []byte
 	result  chan error
@@ -228,6 +230,19 @@ func (s *Session) ProbeInnerPacketSize(ctx context.Context, innerBytes int) erro
 	return s.ProbeDatagram(ctx, innerBytes+1+probePackerSafetyMargin)
 }
 
+// MaximumProbeInnerPacketSize is the largest inner size that can be tested
+// without exceeding this Session's bounded probe allocation.
+func (s *Session) MaximumProbeInnerPacketSize() int {
+	ceiling := s.limits.MaxDatagramBytes - 1 - probePackerSafetyMargin
+	if ceiling > s.limits.MaxPacketBytes {
+		ceiling = s.limits.MaxPacketBytes
+	}
+	if ceiling < 0 {
+		return 0
+	}
+	return ceiling
+}
+
 // ProbePayloadCeiling converts a QUIC DATAGRAM size error into the maximum
 // totalPayloadBytes accepted by ProbeDatagram for this request stream. The
 // result also respects the configured session allocation limit.
@@ -254,6 +269,28 @@ func (s *Session) ProbeOuterPacketCeiling(sizeError *quic.DatagramTooLargeError)
 		return 0
 	}
 	return int(sizeError.MaxDatagramPayloadSize) + forkShortHeaderEstimateOverhead
+}
+
+// CurrentDatagramSizeError asks the pinned fork for its current QUIC DATAGRAM
+// payload estimate without coupling the query to the configured inner-packet
+// allocation bound. The deliberately oversized static buffer is never queued
+// by the pinned fork; a nil error is treated as an incompatible fork behavior.
+func (s *Session) CurrentDatagramSizeError() (*quic.DatagramTooLargeError, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if s.conn == nil {
+		return nil, errors.New("QUIC connection is unavailable")
+	}
+	err := s.conn.SendDatagram(transportCeilingProbe[:])
+	var sizeError *quic.DatagramTooLargeError
+	if !errors.As(err, &sizeError) {
+		if err == nil {
+			return nil, errors.New("QUIC transport accepted the ceiling query probe")
+		}
+		return nil, err
+	}
+	return sizeError, nil
 }
 
 // ProbeInnerPacketCeiling returns the largest innerBytes value implied by a

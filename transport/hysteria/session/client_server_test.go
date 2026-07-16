@@ -163,6 +163,13 @@ func TestProbeCeilingIsDeliverableWithMaximumConnectionID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sizeError, err := clientSession.CurrentDatagramSizeError()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outer := clientSession.ProbeOuterPacketCeiling(sizeError); outer != 1452 {
+		t.Fatalf("current outer packet estimate = %d, want 1452", outer)
+	}
 
 	var tooLarge *quic.DatagramTooLargeError
 	if err := clientSession.ProbeInnerPacketSize(testContext(t), DefaultMaxPacketBytes-probePackerSafetyMargin); !errors.As(err, &tooLarge) {
