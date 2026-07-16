@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -292,10 +293,9 @@ func TestRemovePeerCancelsAndJoinsDialSetup(t *testing.T) {
 	}
 }
 
-func TestManagerRejectsMasqueradeURLUserInfo(t *testing.T) {
+func TestManagerConfigurationRejectsMasqueradeURLUserInfo(t *testing.T) {
 	certificatePath, privateKeyPath, pin := managerServerIdentity(t)
-	resolved := managerResolveLoopbackConfig(t, true, 443, certificatePath, privateKeyPath, pin, "https://user:secret@example.test/", false)
-	if _, err := NewManager(resolved, Options{}); !errors.Is(err, ErrInvalidManagerConfig) {
+	if _, err := managerTryResolveLoopbackConfig(t, true, 443, certificatePath, privateKeyPath, pin, "https://user:secret@example.test/", false); err == nil || !strings.Contains(err.Error(), "MasqueradeURL") {
 		t.Fatalf("userinfo masquerade error = %v", err)
 	}
 }
@@ -425,6 +425,15 @@ func (s *managerLoopbackStack) start(t *testing.T) {
 
 func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) *config.ResolvedConfig {
 	t.Helper()
+	resolved, err := managerTryResolveLoopbackConfig(t, server, port, certificatePath, privateKeyPath, pin, masqueradeURL, dynamicAddress, fallbacks...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func managerTryResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) (*config.ResolvedConfig, error) {
+	t.Helper()
 	var fallback string
 	if len(fallbacks) != 0 {
 		fallback = fallbacks[0]
@@ -444,8 +453,9 @@ func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certifica
 		peer := config.PeerConfig{
 			PeerID: managerEncodedID(32), Role: config.RoleAccept,
 			AuthProfile: config.ProfileMasqueradeToken, Token: token,
-			AllowedIPs: []string{"10.0.0.0/24"}, SourceIPs: []string{"10.0.0.0/24"},
-			QueueBytes: 1 << 16, FallbackCongestion: fallback,
+			AllowedIPs: []string{"10.0.0.0/24"}, SourceIPs: []string{"10.0.0.0/24"}, RoutesToPeer: []string{"10.1.0.0/24"},
+			RoutesByPeer: []string{"10.0.0.0/24"},
+			QueueBytes:   1 << 16, FallbackCongestion: fallback,
 		}
 		if dynamicAddress {
 			peer.AssignedToPeer = []string{"10.0.0.2/32", "10.0.0.3/32"}
@@ -468,8 +478,9 @@ func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certifica
 			PeerID: managerEncodedID(31), Role: config.RoleDial,
 			AuthProfile: config.ProfileMasqueradeToken,
 			Endpoint:    fmt.Sprintf("127.0.0.1:%d", port), ServerName: "localhost", SPKIPin: pin, Token: token,
-			AllowedIPs: []string{"10.1.0.0/24"}, SourceIPs: []string{"10.1.0.0/24"},
-			QueueBytes: 1 << 16, FallbackCongestion: fallback,
+			AllowedIPs: []string{"10.1.0.0/24"}, SourceIPs: []string{"10.1.0.0/24"}, RoutesToPeer: []string{"10.0.0.0/24"},
+			RoutesByPeer: []string{"10.1.0.0/24"},
+			QueueBytes:   1 << 16, FallbackCongestion: fallback,
 			ReconnectMin: config.Duration(200 * time.Millisecond), ReconnectMax: config.Duration(300 * time.Millisecond),
 		}
 		if dynamicAddress {
@@ -483,13 +494,9 @@ func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certifica
 			Peers:     []config.PeerConfig{peer},
 		}
 	}
-	resolved, err := config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
+	return config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
 		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
 	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resolved
 }
 
 func managerServerIdentity(t *testing.T) (string, string, string) {

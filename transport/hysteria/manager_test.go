@@ -283,7 +283,11 @@ func TestManagerPrevalidatesStaticCapsulePayloadBoundaries(t *testing.T) {
 	}{
 		{
 			name: "address assignment", field: "AssignedToPeer", payload: addressPayloadBytes,
-			configure: func(c *config.Config) { c.Peers[0].AssignedToPeer = []string{addressPrefix.String()} },
+			configure: func(c *config.Config) {
+				c.Peers[0].AssignedToPeer = []string{addressPrefix.String()}
+				c.Peers[0].SourceIPs = []string{addressPrefix.String()}
+				c.Peers[0].RoutesToPeer = []string{"10.255.0.1/32"}
+			},
 		},
 		{
 			name: "route advertisement", field: "RoutesToPeer", payload: routePayloadBytes,
