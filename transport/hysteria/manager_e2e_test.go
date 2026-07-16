@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: MIT
+
+package hysteria
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
+)
+
+type managerLoopbackStack struct {
+	server        *Manager
+	client        *Manager
+	serverPeerID  transport.PeerID
+	clientPeerID  transport.PeerID
+	serverPacket  net.PacketConn
+	serverStarted atomic.Bool
+	clientRun     uint64
+	serverRun     uint64
+}
+
+func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
+	stack.start(t)
+	earlyPacket := managerIPv4Packet([4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, bytes.Repeat([]byte{0x40}, 24))
+	if result := stack.client.Send(stack.serverPeerID, managerPacketFromBytes(t, earlyPacket, nil)); !result.Accepted() {
+		t.Fatalf("early Send = %+v", result)
+	}
+	serverUp := managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+	clientUp := managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+		return event.PeerID == stack.serverPeerID && event.Type == transport.EventSessionUp
+	})
+	if serverUp.InnerMTU != 1280 || clientUp.InnerMTU != 1280 {
+		t.Fatalf("initial MTUs = server %d client %d", serverUp.InnerMTU, clientUp.InnerMTU)
+	}
+	if stack.server.ListenerAddr() == nil {
+		t.Fatal("running listener did not expose its address")
+	}
+	earlyReceived := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Type == transport.EventPacket
+	})
+	if !bytes.Equal(earlyReceived.Packet.Bytes(), earlyPacket) {
+		t.Fatalf("early packet = %x, want %x", earlyReceived.Packet.Bytes(), earlyPacket)
+	}
+	earlyReceived.Packet.Release()
+
+	clientToServer := managerIPv4Packet([4]byte{10, 0, 0, 1}, [4]byte{10, 1, 0, 1}, bytes.Repeat([]byte{0x41}, 44))
+	clientReleased := make(chan struct{})
+	if result := stack.client.Send(stack.serverPeerID, managerPacketFromBytes(t, clientToServer, func() { close(clientReleased) })); !result.Accepted() {
+		t.Fatalf("client Send = %+v", result)
+	}
+	managerAwaitSignal(t, clientReleased, "client packet ownership release")
+	received := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Type == transport.EventPacket
+	})
+	if !bytes.Equal(received.Packet.Bytes(), clientToServer) {
+		t.Fatalf("server packet = %x, want %x", received.Packet.Bytes(), clientToServer)
+	}
+	received.Packet.Release()
+
+	serverToClient := managerIPv4Packet([4]byte{10, 1, 0, 1}, [4]byte{10, 0, 0, 1}, bytes.Repeat([]byte{0x42}, 28))
+	serverReleased := make(chan struct{})
+	if result := stack.server.Send(stack.clientPeerID, managerPacketFromBytes(t, serverToClient, func() { close(serverReleased) })); !result.Accepted() {
+		t.Fatalf("server Send = %+v", result)
+	}
+	managerAwaitSignal(t, serverReleased, "server packet ownership release")
+	received = managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+		return event.PeerID == stack.serverPeerID && event.Type == transport.EventPacket
+	})
+	if !bytes.Equal(received.Packet.Bytes(), serverToClient) {
+		t.Fatalf("client packet = %x, want %x", received.Packet.Bytes(), serverToClient)
+	}
+	received.Packet.Release()
+
+	active := managerCurrentActive(t, stack.client, stack.serverPeerID)
+	quarterStreamID := uint64(active.session.StreamID() / 4)
+	if quarterStreamID >= 64 {
+		t.Fatalf("test session Quarter Stream ID %d needs multi-byte varint", quarterStreamID)
+	}
+	// Raw QUIC DATAGRAM payload: Quarter Stream ID, known Context ID 0, then
+	// no IP header. The receiver must terminate the session instead of leaving
+	// an apparently-active session with a dead receive pump.
+	if err := active.session.QUICConn().SendDatagram([]byte{byte(quarterStreamID), 0}); err != nil {
+		t.Fatalf("send malformed HTTP Datagram: %v", err)
+	}
+	managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Type == transport.EventSessionDown && event.Generation == serverUp.Generation
+	})
+	reconnectedServer := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Type == transport.EventSessionUp && event.Generation > serverUp.Generation
+	})
+	reconnectedClient := managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+		return event.PeerID == stack.serverPeerID && event.Type == transport.EventSessionUp && event.Generation > clientUp.Generation
+	})
+	if reconnectedServer.InnerMTU != 1280 || reconnectedClient.InnerMTU != 1280 {
+		t.Fatal("reconnected session lost its verified MTU")
+	}
+}
+
+func TestRemovePeerCancelsAndJoinsAcceptedSetup(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
+	gate := newManagerDiscoveryGate(t)
+	stack.server.discoverPathMTU = gate.discover
+	stack.start(t)
+	managerAwaitSignal(t, gate.entered, "accepted PMTU setup")
+	removed := make(chan error, 1)
+	go func() { removed <- stack.server.RemovePeer(stack.clientPeerID) }()
+	managerAwaitSignal(t, gate.canceled, "accepted setup cancellation")
+	select {
+	case err := <-removed:
+		t.Fatalf("RemovePeer returned before accepted setup joined: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	gate.release()
+	managerAwaitSignal(t, gate.returned, "accepted setup return")
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemovePeer did not join accepted setup")
+	}
+	if failures := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID).SessionFailures; failures != 0 {
+		t.Fatalf("ordinary accepted setup cancellation counted as %d failures", failures)
+	}
+}
+
+func TestRemovePeerCancelsAndJoinsDialSetup(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
+	gate := newManagerDiscoveryGate(t)
+	stack.client.discoverPathMTU = gate.discover
+	stack.start(t)
+	managerAwaitSignal(t, gate.entered, "dial PMTU setup")
+	removed := make(chan error, 1)
+	go func() { removed <- stack.client.RemovePeer(stack.serverPeerID) }()
+	managerAwaitSignal(t, gate.canceled, "dial setup cancellation")
+	select {
+	case err := <-removed:
+		t.Fatalf("RemovePeer returned before dial setup joined: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	gate.release()
+	managerAwaitSignal(t, gate.returned, "dial setup return")
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemovePeer did not join dial setup")
+	}
+}
+
+func TestManagerRejectsMasqueradeURLUserInfo(t *testing.T) {
+	certificatePath, privateKeyPath, pin := managerServerIdentity(t)
+	resolved := managerResolveLoopbackConfig(t, true, 443, certificatePath, privateKeyPath, pin, "https://user:secret@example.test/")
+	if _, err := NewManager(resolved, Options{}); !errors.Is(err, ErrInvalidManagerConfig) {
+		t.Fatalf("userinfo masquerade error = %v", err)
+	}
+}
+
+type managerDiscoveryGate struct {
+	entered      chan struct{}
+	canceled     chan struct{}
+	allow        chan struct{}
+	returned     chan struct{}
+	enteredOnce  sync.Once
+	canceledOnce sync.Once
+	allowOnce    sync.Once
+	returnedOnce sync.Once
+}
+
+func newManagerDiscoveryGate(t *testing.T) *managerDiscoveryGate {
+	t.Helper()
+	gate := &managerDiscoveryGate{
+		entered: make(chan struct{}), canceled: make(chan struct{}),
+		allow: make(chan struct{}), returned: make(chan struct{}),
+	}
+	t.Cleanup(gate.release)
+	return gate
+}
+
+func (g *managerDiscoveryGate) discover(ctx context.Context, _ pmtu.Prober, _ pmtu.Config) (pmtu.Result, error) {
+	g.enteredOnce.Do(func() { close(g.entered) })
+	<-ctx.Done()
+	g.canceledOnce.Do(func() { close(g.canceled) })
+	<-g.allow
+	g.returnedOnce.Do(func() { close(g.returned) })
+	return pmtu.Result{}, ctx.Err()
+}
+
+func (g *managerDiscoveryGate) release() {
+	g.allowOnce.Do(func() { close(g.allow) })
+}
+
+func newManagerLoopbackStack(t *testing.T) *managerLoopbackStack {
+	t.Helper()
+	packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificatePath, privateKeyPath, pin := managerServerIdentity(t)
+	port := packetConn.LocalAddr().(*net.UDPAddr).Port
+	serverPeerID := transport.PeerID(bytesToID(31))
+	clientPeerID := transport.PeerID(bytesToID(32))
+	serverResolved := managerResolveLoopbackConfig(t, true, port, certificatePath, privateKeyPath, pin, "")
+	clientResolved := managerResolveLoopbackConfig(t, false, port, certificatePath, privateKeyPath, pin, "")
+	probeConfig := pmtu.Config{
+		MinimumInnerMTU: 1280,
+		MaximumInnerMTU: 1280,
+		RetryInterval:   50 * time.Millisecond,
+		ProbeTimeout:    5 * time.Second,
+		MaxAttempts:     100,
+	}
+	stack := &managerLoopbackStack{
+		serverPeerID: serverPeerID,
+		clientPeerID: clientPeerID,
+		serverPacket: packetConn,
+		serverRun:    1,
+		clientRun:    1,
+	}
+	stack.server, err = NewManager(serverResolved, Options{
+		EventBuffer: 64, PMTUConfig: probeConfig, ReprobeInterval: time.Hour,
+		ListenPacket: func(context.Context, string, string) (net.PacketConn, error) {
+			if !stack.serverStarted.CompareAndSwap(false, true) {
+				return nil, errors.New("test listener was opened more than once")
+			}
+			return packetConn, nil
+		},
+	})
+	if err != nil {
+		_ = packetConn.Close()
+		t.Fatal(err)
+	}
+	stack.client, err = NewManager(clientResolved, Options{
+		EventBuffer: 64, PMTUConfig: probeConfig, ReprobeInterval: time.Hour,
+	})
+	if err != nil {
+		_ = stack.server.Close()
+		t.Fatal(err)
+	}
+	if err := stack.server.AddPeer(clientPeerID, transport.PeerConfig{TxQueueBytes: 1 << 16}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stack.client.AddPeer(serverPeerID, transport.PeerConfig{TxQueueBytes: 1 << 16}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stack.client.Close()
+		_ = stack.server.Close()
+		_ = packetConn.Close()
+	})
+	return stack
+}
+
+func (s *managerLoopbackStack) start(t *testing.T) {
+	t.Helper()
+	device := transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 8}
+	device.RunGeneration = s.serverRun
+	if err := s.server.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	device.RunGeneration = s.clientRun
+	if err := s.client.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string) *config.ResolvedConfig {
+	t.Helper()
+	var token config.SecretRef
+	if err := token.UnmarshalText([]byte("env:MANAGER_E2E_TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	transportConfig := config.TransportConfig{
+		HandshakeTimeout:  config.Duration(3 * time.Second),
+		IdleTimeout:       config.Duration(5 * time.Second),
+		KeepAlive:         config.Duration(time.Second),
+		InboundQueueBytes: 1 << 16,
+	}
+	var raw *config.Config
+	if server {
+		raw = &config.Config{
+			Version: config.CurrentVersion,
+			Interface: config.InterfaceConfig{
+				Name: "hgs", Address: []string{"10.1.0.1/24"}, MTU: 1280,
+				PeerID: managerEncodedID(31), ListenAddress: fmt.Sprintf("127.0.0.1:%d", port),
+				AuthProfile:    config.ProfileMasqueradeToken,
+				TLSCertificate: certificatePath, TLSPrivateKey: privateKeyPath,
+				MasqueradeURL: masqueradeURL,
+			},
+			Transport: transportConfig,
+			Peers: []config.PeerConfig{{
+				PeerID: managerEncodedID(32), Role: config.RoleAccept,
+				AuthProfile: config.ProfileMasqueradeToken, Token: token,
+				AllowedIPs: []string{"10.0.0.0/24"}, SourceIPs: []string{"10.0.0.0/24"},
+				QueueBytes: 1 << 16,
+			}},
+		}
+	} else {
+		raw = &config.Config{
+			Version:   config.CurrentVersion,
+			Interface: config.InterfaceConfig{Name: "hgc", Address: []string{"10.0.0.1/24"}, MTU: 1280, PeerID: managerEncodedID(32)},
+			Transport: transportConfig,
+			Peers: []config.PeerConfig{{
+				PeerID: managerEncodedID(31), Role: config.RoleDial,
+				AuthProfile: config.ProfileMasqueradeToken,
+				Endpoint:    fmt.Sprintf("127.0.0.1:%d", port), ServerName: "localhost", SPKIPin: pin, Token: token,
+				AllowedIPs: []string{"10.1.0.0/24"}, SourceIPs: []string{"10.1.0.0/24"},
+				QueueBytes:   1 << 16,
+				ReconnectMin: config.Duration(200 * time.Millisecond), ReconnectMax: config.Duration(300 * time.Millisecond),
+			}},
+		}
+	}
+	resolved, err := config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
+		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func managerServerIdentity(t *testing.T) (string, string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"},
+		DNSNames: []string{"localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	certificatePath := filepath.Join(directory, "server.crt")
+	privateKeyPath := filepath.Join(directory, "server.key")
+	if err := os.WriteFile(certificatePath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privateKeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
+	return certificatePath, privateKeyPath, "sha256:" + base64.RawStdEncoding.EncodeToString(digest[:])
+}
+
+func bytesToID(value byte) [32]byte {
+	var id [32]byte
+	for index := range id {
+		id[index] = value
+	}
+	return id
+}
+
+func managerIPv4Packet(source, destination [4]byte, payload []byte) []byte {
+	packet := make([]byte, 20+len(payload))
+	packet[0] = 0x45
+	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+	packet[8] = 64
+	packet[9] = 17
+	copy(packet[12:16], source[:])
+	copy(packet[16:20], destination[:])
+	copy(packet[20:], payload)
+	binary.BigEndian.PutUint16(packet[10:12], managerChecksum(packet[:20]))
+	return packet
+}
+
+func managerChecksum(data []byte) uint16 {
+	var sum uint32
+	for index := 0; index+1 < len(data); index += 2 {
+		sum += uint32(binary.BigEndian.Uint16(data[index : index+2]))
+	}
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	return ^uint16(sum)
+}
+
+func managerPacketFromBytes(t *testing.T, data []byte, release func()) *transport.Packet {
+	t.Helper()
+	buffer := append([]byte(nil), data...)
+	packet, err := transport.NewPacket(buffer, 0, len(buffer), release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func managerWaitEvent(t *testing.T, manager *Manager, matches func(transport.Event) bool) transport.Event {
+	t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event, ok := <-manager.Events():
+			if !ok {
+				t.Fatal("manager Events closed while waiting")
+			}
+			if matches(event) {
+				return event
+			}
+			if event.Packet != nil {
+				event.Packet.Release()
+			}
+		case <-deadline.C:
+			t.Fatal("timed out waiting for manager event")
+		}
+	}
+}
+
+func managerWaitUpBeforePacket(t *testing.T, manager *Manager, id transport.PeerID) transport.Event {
+	t.Helper()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event, ok := <-manager.Events():
+			if !ok {
+				t.Fatal("manager Events closed while waiting for SessionUp")
+			}
+			if event.PeerID != id {
+				if event.Packet != nil {
+					event.Packet.Release()
+				}
+				continue
+			}
+			switch event.Type {
+			case transport.EventSessionUp:
+				return event
+			case transport.EventPacket:
+				event.Packet.Release()
+				t.Fatal("packet event overtook its generation's SessionUp event")
+			}
+			if event.Packet != nil {
+				event.Packet.Release()
+			}
+		case <-deadline.C:
+			t.Fatal("timed out waiting for ordered SessionUp")
+		}
+	}
+}
+
+func managerCurrentActive(t *testing.T, manager *Manager, id transport.PeerID) *activeSession {
+	t.Helper()
+	manager.mu.Lock()
+	peer := manager.peers[id]
+	manager.mu.Unlock()
+	if peer == nil {
+		t.Fatal("active peer is absent")
+	}
+	peer.mu.Lock()
+	active := peer.active
+	peer.mu.Unlock()
+	if active == nil {
+		t.Fatal("peer has no active session")
+	}
+	return active
+}
+
+func managerPeerSnapshot(t *testing.T, metrics *Metrics, id transport.PeerID) PeerMetricsSnapshot {
+	t.Helper()
+	for _, peer := range metrics.Snapshot().Peers {
+		if peer.PeerID == id {
+			return peer
+		}
+	}
+	t.Fatalf("metrics for peer %x are absent", id)
+	return PeerMetricsSnapshot{}
+}

@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: MIT
+
+package hysteria
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"math"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+)
+
+type managerTestResolver struct {
+	addresses []netip.Addr
+	err       error
+}
+
+func (r managerTestResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	return append([]netip.Addr(nil), r.addresses...), r.err
+}
+
+func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{err: errors.New("offline")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+
+	device := transport.DeviceConfig{MaxInnerPacketSize: 1500, TUNBatchSize: 16, RunGeneration: 1}
+	if err := manager.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	queueBytes := resolved.Peers()[0].QueueBytes()
+	unknownReleased := make(chan struct{})
+	unknown := managerTrackedPacket(t, 64, func() { close(unknownReleased) })
+	if result := manager.Send(peerID, unknown); result.Status != transport.SendDroppedUnknownPeer {
+		t.Fatalf("catalog peer was activated before AddPeer: %+v", result)
+	}
+	managerAwaitSignal(t, unknownReleased, "unknown peer packet release")
+
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes}); !errors.Is(err, transport.ErrPeerExists) {
+		t.Fatalf("duplicate AddPeer error = %v", err)
+	}
+	queuedReleased := make(chan struct{})
+	queued := managerTrackedPacket(t, 1280, func() { close(queuedReleased) })
+	if result := manager.Send(peerID, queued); !result.Accepted() {
+		t.Fatalf("Send after AddPeer = %+v", result)
+	}
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	managerAwaitSignal(t, queuedReleased, "first run queue drain")
+
+	device.RunGeneration = 2
+	if err := manager.Start(context.Background(), device); err != nil {
+		t.Fatal(err)
+	}
+	secondReleased := make(chan struct{})
+	second := managerTrackedPacket(t, 256, func() { close(secondReleased) })
+	if result := manager.Send(peerID, second); !result.Accepted() {
+		t.Fatalf("Send after restart = %+v", result)
+	}
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	managerAwaitSignal(t, secondReleased, "second run queue drain")
+	if err := manager.RemovePeer(peerID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerRequiresExactCatalogQueueMapping(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	want := resolved.Peers()[0].QueueBytes()
+	for _, queueBytes := range []int{0, want - 1, want + 1} {
+		if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes}); !errors.Is(err, ErrPeerQueueMismatch) {
+			t.Fatalf("AddPeer queue %d error = %v", queueBytes, err)
+		}
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: want}); err != nil {
+		t.Fatal(err)
+	}
+	peer := manager.peers[peerID]
+	_, _, before, _ := peer.queue.Stats()
+	if err := manager.UpdatePeer(peerID, transport.PeerConfig{TxQueueBytes: want - 1}); !errors.Is(err, ErrPeerQueueMismatch) {
+		t.Fatalf("UpdatePeer mismatch error = %v", err)
+	}
+	_, _, after, _ := peer.queue.Stats()
+	if before != want || after != before {
+		t.Fatalf("failed UpdatePeer changed queue limit from %d to %d", before, after)
+	}
+}
+
+func TestManagerReloadRejectsRawDeviceConstructionChanges(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	originalFingerprint := manager.ConfigFingerprint()
+
+	same, _ := managerTestConfig(t, nil)
+	if err := manager.ReloadConfig(same); err != nil {
+		t.Fatalf("same fingerprint reload: %v", err)
+	}
+	if manager.ConfigFingerprint() != originalFingerprint {
+		t.Fatal("same reload changed fingerprint")
+	}
+
+	tests := map[string]func(*config.Config){
+		"interface name": func(c *config.Config) { c.Interface.Name = "hg1" },
+		"interface MTU":  func(c *config.Config) { c.Interface.MTU = 1400 },
+		"interface address": func(c *config.Config) {
+			c.Interface.Address = []string{"192.0.2.1/24"}
+		},
+		"inbound queue": func(c *config.Config) { c.Transport.InboundQueueBytes = 1 << 20 },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			next, _ := managerTestConfig(t, mutate)
+			if err := manager.ReloadConfig(next); !errors.Is(err, ErrIncompatibleReload) {
+				t.Fatalf("ReloadConfig error = %v", err)
+			}
+			if manager.ConfigFingerprint() != originalFingerprint {
+				t.Fatal("failed reload changed active fingerprint")
+			}
+		})
+	}
+
+	compatible, _ := managerTestConfig(t, func(c *config.Config) {
+		c.Transport.HandshakeTimeout = config.Duration(7 * time.Second)
+	})
+	if err := manager.ReloadConfig(compatible); err != nil {
+		t.Fatalf("compatible reload: %v", err)
+	}
+	if manager.ConfigFingerprint() == originalFingerprint {
+		t.Fatal("compatible reload did not install the new fingerprint")
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	runningReload, _ := managerTestConfig(t, func(c *config.Config) {
+		c.Transport.HandshakeTimeout = config.Duration(8 * time.Second)
+	})
+	if err := manager.ReloadConfig(runningReload); !errors.Is(err, ErrManagerRunning) {
+		t.Fatalf("running reload error = %v", err)
+	}
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerPrevalidatesStaticCapsulePayloadBoundaries(t *testing.T) {
+	addressPrefix := netip.MustParsePrefix("2001:db8::1/128")
+	addressWire, err := connectip.MarshalCapsule(&connectip.AddressAssign{Addresses: []connectip.Address{{Prefix: addressPrefix}}}, connectip.DefaultCapsuleLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addressPayloadBytes := len(addressWire) - 2 // Both capsule header varints are one byte here.
+	routes := prefixesToRoutes([]netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")})
+	routeWire, err := connectip.MarshalCapsule(&connectip.RouteAdvertisement{Routes: routes}, connectip.DefaultCapsuleLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	routePayloadBytes := len(routeWire) - 2
+
+	tests := []struct {
+		name      string
+		field     string
+		payload   int
+		configure func(*config.Config)
+	}{
+		{
+			name: "address assignment", field: "AssignedToPeer", payload: addressPayloadBytes,
+			configure: func(c *config.Config) { c.Peers[0].AssignedToPeer = []string{addressPrefix.String()} },
+		},
+		{
+			name: "route advertisement", field: "RoutesToPeer", payload: routePayloadBytes,
+			configure: func(c *config.Config) { c.Peers[0].RoutesToPeer = []string{"2001:db8:1::/64"} },
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			exact, _ := managerTestConfig(t, func(c *config.Config) {
+				test.configure(c)
+				c.Transport.MaxCapsuleBytes = test.payload
+			})
+			manager, err := NewManager(exact, Options{})
+			if err != nil {
+				t.Fatalf("exact payload limit rejected: %v", err)
+			}
+			_ = manager.Close()
+
+			tooSmall, _ := managerTestConfig(t, func(c *config.Config) {
+				test.configure(c)
+				c.Transport.MaxCapsuleBytes = test.payload - 1
+			})
+			if _, err := NewManager(tooSmall, Options{}); err == nil || !strings.Contains(err.Error(), test.field) {
+				t.Fatalf("undersized limit error = %v", err)
+			}
+
+			base, _ := managerTestConfig(t, nil)
+			reloadManager, err := NewManager(base, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fingerprint := reloadManager.ConfigFingerprint()
+			if err := reloadManager.ReloadConfig(tooSmall); err == nil || !strings.Contains(err.Error(), test.field) {
+				t.Fatalf("undersized reload error = %v", err)
+			}
+			if reloadManager.ConfigFingerprint() != fingerprint {
+				t.Fatal("failed static capsule reload changed fingerprint")
+			}
+			_ = reloadManager.Close()
+		})
+	}
+}
+
+func TestManagerSessionLimitsTrackDeviceCeiling(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+
+	for _, test := range []struct {
+		device       int
+		wantPacket   int
+		wantDatagram int
+	}{
+		{device: 1280, wantPacket: 1280, wantDatagram: 1288},
+		{device: transport.MaxInnerPacketSize, wantPacket: session.AbsoluteMaxPacketBytes, wantDatagram: session.AbsoluteMaxDatagramBytes},
+	} {
+		limits, err := manager.sessionLimits(manager.spec, transport.DeviceConfig{MaxInnerPacketSize: test.device})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limits.MaxPacketBytes != test.wantPacket || limits.MaxDatagramBytes != test.wantDatagram {
+			t.Fatalf("device %d limits = packet %d datagram %d", test.device, limits.MaxPacketBytes, limits.MaxDatagramBytes)
+		}
+	}
+}
+
+func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+
+	run := &managerRun{spec: manager.spec}
+	one, err := sessionInboundQueueLimit(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one != manager.spec.transport.InboundQueueBytes() {
+		t.Fatalf("single-peer queue = %d", one)
+	}
+
+	manySpec := *manager.spec
+	manySpec.peers = make(map[transport.PeerID]config.ResolvedPeer, config.MaxPeers)
+	for index := range config.MaxPeers {
+		var id transport.PeerID
+		binary.BigEndian.PutUint32(id[:4], uint32(index))
+		manySpec.peers[id] = config.ResolvedPeer{}
+	}
+	many, err := sessionInboundQueueLimit(&managerRun{spec: &manySpec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if many != transport.MaxInnerPacketSize {
+		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.MaxInnerPacketSize)
+	}
+	if many*config.MaxPeers > maximumAggregateSessionInboundQueueBytes {
+		t.Fatal("derived queues exceed aggregate payload bound")
+	}
+	pool, err := transport.NewPacketPool(transport.MaxInnerPacketSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, err := transport.NewPacketQueue(many)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := pool.Copy(make([]byte, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.AccountedSize() != transport.MaxInnerPacketSize {
+		t.Fatalf("minimum IPv4 packet storage charge = %d", first.AccountedSize())
+	}
+	if result := queue.Enqueue(first); !result.Accepted {
+		t.Fatalf("first maximum-pool packet rejected: %+v", result)
+	}
+	second, err := pool.Copy(make([]byte, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := queue.Enqueue(second); !result.Accepted || result.DroppedPackets != 1 {
+		t.Fatalf("second maximum-pool packet did not evict within budget: %+v", result)
+	}
+	packets, storage, _, _ := queue.Stats()
+	if packets != 1 || storage != transport.MaxInnerPacketSize {
+		t.Fatalf("short-packet queue retained packets=%d storage=%d", packets, storage)
+	}
+	queue.Close()
+}
+
+func TestPeerSetupLeaseAndOperationCancellation(t *testing.T) {
+	lifetime, cancelLifetime := context.WithCancel(context.Background())
+	peer := &managedPeer{lifetime: lifetime, lifetimeCancel: cancelLifetime, setup: make(chan struct{}, 1)}
+	lease := peer.tryAcquireSetup()
+	if lease == nil {
+		t.Fatal("first setup lease was rejected")
+	}
+	var wait sync.WaitGroup
+	for range 64 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if acquired := peer.tryAcquireSetup(); acquired != nil {
+				acquired.release()
+				t.Error("concurrent setup lease was admitted")
+			}
+		}()
+	}
+	wait.Wait()
+	lease.release()
+	if next := peer.tryAcquireSetup(); next == nil {
+		t.Fatal("setup lease was not reusable")
+	} else {
+		next.release()
+	}
+
+	operationContext, finishOperation, ok := peer.beginOperation(context.Background())
+	if !ok {
+		t.Fatal("peer operation was rejected")
+	}
+	peer.mu.Lock()
+	peer.removed = true
+	peer.mu.Unlock()
+	cancelLifetime()
+	select {
+	case <-operationContext.Done():
+	case <-time.After(time.Second):
+		t.Fatal("accepted setup context was not canceled by peer removal")
+	}
+	joined := make(chan struct{})
+	go func() {
+		peer.operations.Wait()
+		close(joined)
+	}()
+	select {
+	case <-joined:
+		t.Fatal("peer removal join completed before setup returned")
+	case <-time.After(20 * time.Millisecond):
+	}
+	finishOperation()
+	managerAwaitSignal(t, joined, "peer setup join")
+}
+
+func TestLifecycleBrokerDoesNotBlockStopRemoveOrClose(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{EventBuffer: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: resolved.Peers()[0].QueueBytes()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
+	up := transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionUp, InnerMTU: 1280}
+	down := transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionDown}
+	if !manager.emitLifecycle(up) || !manager.emitLifecycle(down) {
+		t.Fatal("live lifecycle transition was rejected")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("full public Events channel blocked Stop")
+	}
+	removed := make(chan error, 1)
+	go func() { removed <- manager.RemovePeer(peerID) }()
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lifecycle backlog blocked RemovePeer")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("full public Events channel blocked Close")
+	}
+
+	interrupted, err := NewManager(resolved, Options{EventBuffer: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted.events <- transport.Event{Type: transport.EventPathMTUChanged}
+	if !interrupted.emitLifecycle(up) {
+		t.Fatal("lifecycle broker rejected transition before Close")
+	}
+	if err := interrupted.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLifecycleBrokerCoalescesToLatestFinalState(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{EventBuffer: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
+	for generation := uint64(1); generation <= 2; generation++ {
+		if !manager.emitLifecycle(transport.Event{
+			PeerID: peerID, RunGeneration: 1, Generation: generation,
+			Type: transport.EventSessionUp, InnerMTU: 1280,
+		}) || !manager.emitLifecycle(transport.Event{
+			PeerID: peerID, RunGeneration: 1, Generation: generation,
+			Type: transport.EventSessionDown,
+		}) {
+			t.Fatal("lifecycle transition was rejected")
+		}
+	}
+	<-manager.Events()
+	deadline := time.After(2 * time.Second)
+	sawLatestUp := false
+	for {
+		select {
+		case event := <-manager.Events():
+			if event.PeerID != peerID || event.RunGeneration != 1 {
+				continue
+			}
+			if event.Generation == 2 && event.Type == transport.EventSessionUp {
+				sawLatestUp = true
+			}
+			if event.Generation == 2 && event.Type == transport.EventSessionDown {
+				if !sawLatestUp {
+					t.Fatal("coalesced Down was not preceded by its idempotent Up")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("latest coalesced lifecycle state was not delivered")
+		}
+	}
+}
+
+func TestSessionUpPublicationCanBeCanceled(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{EventBuffer: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan bool, 1)
+	go func() {
+		result <- manager.emitSessionUp(ctx, transport.Event{
+			PeerID: peerID, RunGeneration: 1, Generation: 1,
+			Type: transport.EventSessionUp, InnerMTU: 1280,
+		})
+	}()
+	cancel()
+	select {
+	case published := <-result:
+		if published {
+			t.Fatal("canceled SessionUp was reported as published")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("active context cancellation did not release SessionUp publication")
+	}
+}
+
+func TestQLogDirectoryIsCapturedAsAbsolutePath(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	resolved, _ := managerTestConfig(t, func(c *config.Config) { c.Transport.QLogDirectory = "qlog" })
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	run := manager.run
+	manager.mu.Unlock()
+	if run == nil {
+		t.Fatal("manager run is absent")
+	}
+	if run.qlogDirectory != filepath.Join(root, "qlog") {
+		t.Fatalf("run qlog directory = %q", run.qlogDirectory)
+	}
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCallbacksAfterCloseRunSynchronouslyAndMayReenter(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var called atomic.Int32
+	packet := managerTrackedPacket(t, 64, func() {
+		called.Add(1)
+		if err := manager.Close(); err != nil {
+			t.Errorf("reentrant Close: %v", err)
+		}
+		if err := manager.SetMark(7); !errors.Is(err, transport.ErrClosed) {
+			t.Errorf("reentrant SetMark error = %v", err)
+		}
+	})
+	if result := manager.Send(peerID, packet); result.Status != transport.SendDroppedClosed {
+		t.Fatalf("Send after Close = %+v", result)
+	}
+	if called.Load() != 1 {
+		t.Fatalf("callback count at Send return = %d", called.Load())
+	}
+}
+
+func TestDynamicCapsuleFlagsAreEnforced(t *testing.T) {
+	denied, deniedID := managerTestConfig(t, func(c *config.Config) {
+		c.Peers[0].AssignedByPeer = []string{"10.0.0.0/24"}
+		c.Peers[0].RoutesByPeer = []string{"10.0.0.0/24"}
+	})
+	deniedManager, err := NewManager(denied, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = deniedManager.Close() })
+	deniedSpec := deniedManager.spec.peers[deniedID]
+
+	allowed, allowedID := managerTestConfig(t, func(c *config.Config) {
+		c.Peers[0].AcceptDynamicAddressCapsules = true
+		c.Peers[0].AcceptDynamicRouteCapsules = true
+	})
+	allowedManager, err := NewManager(allowed, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = allowedManager.Close() })
+	allowedSpec := allowedManager.spec.peers[allowedID]
+
+	assign := &connectip.AddressAssign{Addresses: []connectip.Address{{Prefix: netip.MustParsePrefix("10.0.0.1/32")}}}
+	request := &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: netip.MustParsePrefix("10.0.0.1/32")}}}
+	route := &connectip.RouteAdvertisement{Routes: []connectip.Route{{Start: netip.MustParseAddr("10.0.0.1"), End: netip.MustParseAddr("10.0.0.1")}}}
+	if !dynamicCapsuleAllowed(deniedSpec, assign, false, false) || !dynamicCapsuleAllowed(deniedSpec, route, false, false) {
+		t.Fatal("first static capsule within its configured ceiling was rejected")
+	}
+	if dynamicCapsuleAllowed(deniedSpec, assign, true, false) || dynamicCapsuleAllowed(deniedSpec, route, false, true) || dynamicCapsuleAllowed(deniedSpec, request, false, false) {
+		t.Fatal("dynamic capsule was allowed while its flag was disabled")
+	}
+	for _, capsule := range []connectip.Capsule{assign, request, route} {
+		if !dynamicCapsuleAllowed(allowedSpec, capsule, true, true) {
+			t.Fatalf("enabled dynamic capsule %T was rejected", capsule)
+		}
+	}
+	state, err := newPeerCapsuleState(connectip.DefaultCapsuleLimits(), deniedSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Apply(assign); err != nil {
+		t.Fatalf("first static address assignment did not fit configured ceiling: %v", err)
+	}
+	if err := state.Apply(route); err != nil {
+		t.Fatalf("first static route advertisement did not fit configured ceiling: %v", err)
+	}
+}
+
+func TestResolveEndpointAndJitterAreBounded(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	tooMany := make([]netip.Addr, maxResolvedEndpointAddresses+1)
+	for index := range tooMany {
+		tooMany[index] = netip.AddrFrom4([4]byte{192, 0, 2, byte(index + 1)})
+	}
+	manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{addresses: tooMany}, Rand: bytes.NewReader(bytes.Repeat([]byte{0xff}, 8))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	peer := resolved.Peers()[0]
+	if _, err := manager.resolveEndpoint(context.Background(), peer.Endpoint()); err == nil {
+		t.Fatal("oversized DNS response was accepted")
+	}
+	if got := manager.jitterBackoff(time.Duration(math.MaxInt64)); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("saturating jitter = %v", got)
+	}
+}
+
+func managerTestConfig(t *testing.T, mutate func(*config.Config)) (*config.ResolvedConfig, transport.PeerID) {
+	t.Helper()
+	var token config.SecretRef
+	if err := token.UnmarshalText([]byte("env:MANAGER_TEST_TOKEN")); err != nil {
+		t.Fatal(err)
+	}
+	raw := &config.Config{
+		Version: config.CurrentVersion,
+		Interface: config.InterfaceConfig{
+			Name:    "hg0",
+			Address: []string{"10.255.0.1/24"},
+			MTU:     1280,
+			PeerID:  managerEncodedID(1),
+		},
+		Peers: []config.PeerConfig{{
+			PeerID:      managerEncodedID(2),
+			Role:        config.RoleDial,
+			AuthProfile: config.ProfileMasqueradeToken,
+			Endpoint:    "server.example:443",
+			ServerName:  "server.example",
+			SPKIPin:     managerSPKIPin(2),
+			Token:       token,
+			AllowedIPs:  []string{"10.0.0.0/24"},
+		}},
+	}
+	if mutate != nil {
+		mutate(raw)
+	}
+	resolved, err := config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
+		if name != "MANAGER_TEST_TOKEN" {
+			return "", false
+		}
+		return managerStrongToken(9), true
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved, transport.PeerID(resolved.Peers()[0].PeerID())
+}
+
+func managerEncodedID(value byte) string {
+	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32))
+}
+
+func managerSPKIPin(value byte) string {
+	return "sha256:" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32))
+}
+
+func managerStrongToken(value byte) string {
+	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{value}, config.TokenRawBytes))
+}
+
+func managerTrackedPacket(t *testing.T, size int, release func()) *transport.Packet {
+	t.Helper()
+	packet, err := transport.NewPacket(make([]byte, size), 0, size, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func managerAwaitSignal(t *testing.T, signal <-chan struct{}, description string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", description)
+	}
+}
