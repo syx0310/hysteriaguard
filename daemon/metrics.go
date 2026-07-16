@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -48,7 +49,7 @@ func PrepareMetricsServer(address string, metrics *hysteria.Metrics, listen List
 		if listener != nil {
 			closeErr = listener.Close()
 		}
-		return nil, failWithCleanup(errors.New("metrics listener cannot be opened"), closeErr)
+		return nil, failWithCleanup(fmt.Errorf("open metrics listener: %w", err), closeErr)
 	}
 	if listener == nil {
 		return nil, errors.New("metrics listener factory returned nil")

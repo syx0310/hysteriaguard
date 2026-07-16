@@ -111,11 +111,12 @@ func TestLimitedListenerCloseUnblocksFullPermitAcquire(t *testing.T) {
 }
 
 func TestPrepareMetricsServerReturnsListenerCleanupFailure(t *testing.T) {
-	injected := errors.New("injected listener cleanup failure")
+	listenFailure := errors.New("injected listen failure")
+	cleanupFailure := errors.New("injected listener cleanup failure")
 	server, err := PrepareMetricsServer("127.0.0.1:9090", hysteria.NewMetrics(), func(string, string) (net.Listener, error) {
-		return errorListener{err: injected}, errors.New("injected listen failure")
+		return errorListener{err: cleanupFailure}, listenFailure
 	})
-	if server != nil || !errors.Is(err, injected) || !errors.Is(err, ErrResourceCleanupFailed) {
+	if server != nil || !errors.Is(err, listenFailure) || !errors.Is(err, cleanupFailure) || !errors.Is(err, ErrResourceCleanupFailed) {
 		t.Fatalf("server=%v error=%v", server, err)
 	}
 }
