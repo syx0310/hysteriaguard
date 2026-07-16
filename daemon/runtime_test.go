@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria"
+	"golang.zx2c4.com/wireguard/tun"
 )
 
 func TestRuntimeReloadRemovesAndReaddsCompleteCatalog(t *testing.T) {
@@ -102,6 +104,35 @@ func TestRuntimeReloadCancellationAfterManagerReloadRestoresOldDeployment(t *tes
 	}
 	if raw.upCalls != 1 {
 		t.Fatalf("old deployment restart count = %d", raw.upCalls)
+	}
+}
+
+func TestRuntimeCancellationDuringPeerReplacementUsesUncancelledRollback(t *testing.T) {
+	oldResolved := new(config.ResolvedConfig)
+	nextResolved := new(config.ResolvedConfig)
+	first := transport.PeerID{1}
+	second := transport.PeerID{2}
+	nextID := transport.PeerID{3}
+	old := deployment{resolved: oldResolved, peers: PeerCatalog{first: rawPeer(1024), second: rawPeer(2048)}}
+	next := deployment{resolved: nextResolved, peers: PeerCatalog{nextID: rawPeer(4096)}}
+	manager := newFakeRuntimeManager(oldResolved)
+	raw := newFakeRuntimeDevice(old.peers)
+	runtime := testRuntime(manager, raw, old)
+	ctx, cancel := context.WithCancel(context.Background())
+	raw.removeHook = func(id transport.PeerID) {
+		if id == first {
+			cancel()
+		}
+	}
+	err := runtime.applyDeployment(ctx, next, nil, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("reload error = %v", err)
+	}
+	if runtime.current.resolved != oldResolved || manager.current != oldResolved || !reflect.DeepEqual(runtime.actual, old.peers) || !reflect.DeepEqual(raw.peers, old.peers) {
+		t.Fatalf("mid-replacement cancellation was not restored: current=%p manager=%p actual=%v raw=%v", runtime.current.resolved, manager.current, runtime.actual, raw.peers)
+	}
+	if raw.upCalls != 1 {
+		t.Fatalf("uncancelled rollback restart count = %d", raw.upCalls)
 	}
 }
 
@@ -189,6 +220,82 @@ func TestRuntimeReportsOldMetricsShutdownFailureWithoutRollingBack(t *testing.T)
 	}
 }
 
+func TestRuntimeProvisionalMetricsCleanupFailureIsTerminal(t *testing.T) {
+	resolved := new(config.ResolvedConfig)
+	current := deployment{resolved: resolved, peers: PeerCatalog{}}
+	manager := newFakeRuntimeManager(resolved)
+	raw := newFakeRuntimeDevice(current.peers)
+	runtime := testRuntime(manager, raw, current)
+	injected := errors.New("injected provisional metrics close failure")
+	nextMetrics := &MetricsServer{listener: errorListener{err: injected}}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runtime.applyDeployment(canceled, current, nextMetrics, true)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrResourceCleanupFailed) || !errors.Is(err, injected) {
+		t.Fatalf("provisional cleanup error = %v", err)
+	}
+	if raw.downCalls != 0 || runtime.current.resolved != resolved {
+		t.Fatalf("canceled provisional reload mutated runtime: down=%d current=%p", raw.downCalls, runtime.current.resolved)
+	}
+}
+
+func TestBuilderStartReturnsAllOwnedCleanupFailures(t *testing.T) {
+	resolved := mappingResolvedConfig(t)
+	manager := newFakeRuntimeManager(resolved)
+	tunDevice := newFakeTUN("hg-cleanup")
+	raw := newFakeRuntimeDevice(PeerCatalog{})
+	primary := errors.New("injected interface configuration failure")
+	rawClose := errors.New("injected raw close failure")
+	metricsClose := errors.New("injected metrics close failure")
+	raw.closeErr = rawClose
+	raw.closeHook = func() {
+		_ = tunDevice.Close()
+		_ = manager.Close()
+	}
+	builder := Builder{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Dependencies: Dependencies{
+			LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
+			NewManager:   func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return manager, nil },
+			CreateTUN:    func(string, int) (tun.Device, error) { return tunDevice, nil },
+			NewDevice: func(tun.Device, transport.Manager, *device.Logger, device.RawDeviceConfig) (RuntimeDevice, error) {
+				return raw, nil
+			},
+			Listen: func(string, string) (net.Listener, error) {
+				return errorListener{err: metricsClose}, nil
+			},
+			ConfigureInterface: func(context.Context, string, []netip.Prefix, int) error { return primary },
+		},
+	}
+	_, err := builder.Start(context.Background(), "ignored.toml")
+	for _, expected := range []error{primary, rawClose, metricsClose, ErrResourceCleanupFailed} {
+		if !errors.Is(err, expected) {
+			t.Fatalf("startup error %v does not contain %v", err, expected)
+		}
+	}
+	if !raw.closed {
+		t.Fatal("raw device was not closed")
+	}
+	if raw.closeCalls != 1 || tunDevice.closeCalls != 1 || manager.closeCalls != 1 {
+		t.Fatalf("cleanup ownership raw=%d tun=%d manager=%d", raw.closeCalls, tunDevice.closeCalls, manager.closeCalls)
+	}
+}
+
+func TestBuilderCheckReturnsManagerCleanupFailure(t *testing.T) {
+	resolved := mappingResolvedConfig(t)
+	manager := newFakeRuntimeManager(resolved)
+	injected := errors.New("injected preflight manager close failure")
+	manager.closeErr = injected
+	builder := Builder{Dependencies: Dependencies{
+		LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
+		NewManager:   func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return manager, nil },
+	}}
+	err := builder.Check("ignored.toml")
+	if !errors.Is(err, injected) || !errors.Is(err, ErrResourceCleanupFailed) {
+		t.Fatalf("check cleanup error = %v", err)
+	}
+}
+
 func testRuntime(manager *fakeRuntimeManager, raw *fakeRuntimeDevice, current deployment) *Runtime {
 	return &Runtime{
 		builder: Builder{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
@@ -213,6 +320,10 @@ type fakeRuntimeDevice struct {
 	upCalls     int
 	closed      bool
 	failUp      bool
+	removeHook  func(transport.PeerID)
+	closeErr    error
+	closeHook   func()
+	closeCalls  int
 }
 
 func newFakeRuntimeDevice(peers PeerCatalog) *fakeRuntimeDevice {
@@ -262,12 +373,19 @@ func (d *fakeRuntimeDevice) RemovePeer(id transport.PeerID) error {
 		return device.ErrRawUnknownPeer
 	}
 	delete(d.peers, id)
+	if d.removeHook != nil {
+		d.removeHook(id)
+	}
 	return nil
 }
 
 func (d *fakeRuntimeDevice) Close() error {
 	d.closed = true
-	return nil
+	d.closeCalls++
+	if d.closeHook != nil {
+		d.closeHook()
+	}
+	return d.closeErr
 }
 
 func peerLabel(id transport.PeerID) string { return fmt.Sprintf("%02x", id[0]) }
@@ -278,6 +396,8 @@ type fakeRuntimeManager struct {
 	current    *config.ResolvedConfig
 	reloads    []*config.ResolvedConfig
 	reloadHook func(*config.ResolvedConfig)
+	closeErr   error
+	closeCalls int
 }
 
 func newFakeRuntimeManager(current *config.ResolvedConfig) *fakeRuntimeManager {
@@ -299,7 +419,10 @@ func (m *fakeRuntimeManager) Send(_ transport.PeerID, _ transport.SendIdentity, 
 }
 func (m *fakeRuntimeManager) Events() <-chan transport.Event { return m.events }
 func (m *fakeRuntimeManager) SetMark(uint32) error           { return nil }
-func (m *fakeRuntimeManager) Close() error                   { return nil }
+func (m *fakeRuntimeManager) Close() error {
+	m.closeCalls++
+	return m.closeErr
+}
 func (m *fakeRuntimeManager) ReloadConfig(resolved *config.ResolvedConfig) error {
 	m.current = resolved
 	m.reloads = append(m.reloads, resolved)

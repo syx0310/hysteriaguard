@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+// reloadTimeout bounds only the forward reload path. Once mutation begins,
+// Runtime deliberately completes rollback without the canceled process context.
 const reloadTimeout = 30 * time.Second
 
 func Main(args []string, stdout, stderr io.Writer, version string, dependencies Dependencies) int {
@@ -56,40 +58,51 @@ func Main(args []string, stdout, stderr io.Writer, version string, dependencies 
 		fmt.Fprintln(stdout, "configuration OK")
 		return 0
 	}
-	runtime, err := builder.Start(context.Background(), *configPath)
+	broker, err := newSignalBroker(context.Background(), dependencies.SubscribeSignals)
 	if err != nil {
+		fmt.Fprintf(stderr, "hysteriaguard: signal setup failed: %v\n", err)
+		return 1
+	}
+	defer broker.Close()
+	runtime, err := builder.Start(broker.Context(), *configPath)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && broker.Context().Err() != nil && !errors.Is(err, ErrResourceCleanupFailed) {
+			return 0
+		}
 		fmt.Fprintf(stderr, "hysteriaguard: startup failed: %v\n", err)
 		return 1
 	}
-	subscribe := dependencies.SubscribeSignals
-	if subscribe == nil {
-		subscribe = subscribeSignals
-	}
-	signals, stopSignals := subscribe()
-	if stopSignals == nil {
-		stopSignals = func() {}
-	}
-	defer stopSignals()
 	exitCode := 0
 	running := true
+	runtimeErrors := runtime.Errors()
 	for running {
 		select {
-		case signal := <-signals:
-			if isReloadSignal(signal) {
-				ctx, cancel := context.WithTimeout(context.Background(), reloadTimeout)
-				err := runtime.Reload(ctx)
-				cancel()
-				if err != nil {
+		case <-broker.Context().Done():
+			running = false
+		case <-broker.Terminal():
+			running = false
+		case <-broker.Reloads():
+			ctx, cancel := context.WithTimeout(broker.Context(), reloadTimeout)
+			err := runtime.Reload(ctx)
+			cancel()
+			fatal := fatalReloadFailure(err)
+			if err != nil {
+				if fatal || broker.Context().Err() == nil {
 					logger.Error("configuration reload failed", "error", err)
-					if errors.Is(err, ErrReloadRollbackFailed) {
-						exitCode = 1
-						running = false
-					}
 				}
+				if fatal {
+					exitCode = 1
+					running = false
+				}
+			}
+			if broker.Context().Err() != nil {
+				running = false
+			}
+		case err, ok := <-runtimeErrors:
+			if !ok {
+				runtimeErrors = nil
 				continue
 			}
-			running = false
-		case err := <-runtime.Errors():
 			if err != nil {
 				logger.Error("runtime service failed", "error", err)
 				exitCode = 1
@@ -102,4 +115,8 @@ func Main(args []string, stdout, stderr io.Writer, version string, dependencies 
 		exitCode = 1
 	}
 	return exitCode
+}
+
+func fatalReloadFailure(err error) bool {
+	return errors.Is(err, ErrReloadRollbackFailed) || errors.Is(err, ErrResourceCleanupFailed)
 }

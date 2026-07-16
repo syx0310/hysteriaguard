@@ -42,7 +42,7 @@ func (r ExecRunner) Run(parent context.Context, binary string, args ...string) e
 	defer cancel()
 	if err := exec.CommandContext(ctx, binary, args...).Run(); err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("%s timed out", binary)
+			return fmt.Errorf("%s interrupted: %w", binary, ctx.Err())
 		}
 		// Do not include subprocess output: platform tools can echo command-line
 		// input, and daemon errors must remain safe to log.
@@ -86,6 +86,12 @@ func InterfaceCommands(goos, name string, addresses []netip.Prefix, mtu int) ([]
 	if name == "" || strings.HasPrefix(name, "-") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return nil, errors.New("invalid interface name")
 	}
+	if goos == "darwin" && !matchesNumberedInterface(name, "utun") {
+		return nil, errors.New("Darwin interface name must be utun or utun followed by digits")
+	}
+	if goos == "openbsd" && !matchesNumberedInterface(name, "tun") {
+		return nil, errors.New("OpenBSD interface name must be tun or tun followed by digits")
+	}
 	if mtu <= 0 {
 		return nil, errors.New("invalid interface MTU")
 	}
@@ -97,13 +103,29 @@ func InterfaceCommands(goos, name string, addresses []netip.Prefix, mtu int) ([]
 	switch goos {
 	case "linux":
 		return linuxInterfaceCommands(name, addresses, mtu), nil
-	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+	case "darwin", "freebsd", "openbsd":
 		return bsdInterfaceCommands(name, addresses, mtu), nil
 	case "windows":
 		return windowsInterfaceCommands(name, addresses, mtu), nil
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnsupportedPlatform, goos)
 	}
+}
+
+func matchesNumberedInterface(name, prefix string) bool {
+	if name == prefix {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(name, prefix)
+	if !ok || suffix == "" {
+		return false
+	}
+	for _, character := range suffix {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func linuxInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []InterfaceCommand {

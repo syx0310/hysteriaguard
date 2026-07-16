@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.zx2c4.com/wireguard/config"
 	"golang.zx2c4.com/wireguard/device"
@@ -66,7 +67,6 @@ func TestCLISignalExitPreservesAtomicStartupOrdering(t *testing.T) {
 	configured := false
 	signalsStopped := false
 	signalChannel := make(chan os.Signal, 1)
-	signalChannel <- os.Interrupt
 	dependencies := Dependencies{
 		LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
 		NewManager:   func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return manager, nil },
@@ -79,12 +79,18 @@ func TestCLISignalExitPreservesAtomicStartupOrdering(t *testing.T) {
 			metricsPrepared = true
 			return net.Listen("tcp", "127.0.0.1:0")
 		},
-		ConfigureInterface: func(_ context.Context, name string, _ []netip.Prefix, _ int) error {
+		ConfigureInterface: func(ctx context.Context, name string, _ []netip.Prefix, _ int) error {
 			if name != "hg-actual" || raw == nil || len(raw.peers) != 1 || !metricsPrepared || raw.upCalls != 0 {
 				return errors.New("interface configured before peers and metrics were ready")
 			}
 			configured = true
-			return nil
+			signalChannel <- os.Interrupt
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(time.Second):
+				return errors.New("terminal signal did not cancel startup context")
+			}
 		},
 		SubscribeSignals: func() (<-chan os.Signal, func()) {
 			return signalChannel, func() { signalsStopped = true }
@@ -94,8 +100,54 @@ func TestCLISignalExitPreservesAtomicStartupOrdering(t *testing.T) {
 	if code := Main([]string{"-config", "ignored.toml"}, &stdout, &stderr, "test", dependencies); code != 0 {
 		t.Fatalf("exit code=%d stderr=%q", code, stderr.String())
 	}
-	if !configured || raw == nil || raw.upCalls != 1 || !raw.closed || !signalsStopped {
+	if !configured || raw == nil || raw.upCalls != 0 || !raw.closed || !signalsStopped {
 		t.Fatalf("configured=%v up=%d closed=%v signals_stopped=%v", configured, raw.upCalls, raw.closed, signalsStopped)
+	}
+}
+
+func TestCLIStartupCancellationDoesNotHideCleanupFailure(t *testing.T) {
+	resolved := mappingResolvedConfig(t)
+	manager := newFakeRuntimeManager(resolved)
+	tunDevice := newFakeTUN("hg-cleanup")
+	raw := newFakeRuntimeDevice(PeerCatalog{})
+	injected := errors.New("injected canceled-start cleanup failure")
+	raw.closeErr = injected
+	signalChannel := make(chan os.Signal, 1)
+	dependencies := Dependencies{
+		LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
+		NewManager:   func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return manager, nil },
+		CreateTUN:    func(string, int) (tun.Device, error) { return tunDevice, nil },
+		NewDevice: func(tun.Device, transport.Manager, *device.Logger, device.RawDeviceConfig) (RuntimeDevice, error) {
+			return raw, nil
+		},
+		Listen: func(_, _ string) (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") },
+		ConfigureInterface: func(ctx context.Context, _ string, _ []netip.Prefix, _ int) error {
+			signalChannel <- os.Interrupt
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(time.Second):
+				return errors.New("terminal signal did not cancel startup context")
+			}
+		},
+		SubscribeSignals: func() (<-chan os.Signal, func()) { return signalChannel, func() {} },
+	}
+	var stdout, stderr bytes.Buffer
+	if code := Main([]string{"-config", "ignored.toml"}, &stdout, &stderr, "test", dependencies); code != 1 {
+		t.Fatalf("exit code=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "startup failed") || !strings.Contains(stderr.String(), injected.Error()) {
+		t.Fatalf("cleanup failure was hidden: %q", stderr.String())
+	}
+}
+
+func TestFatalReloadFailureTakesPriorityOverTerminalCancellation(t *testing.T) {
+	err := errors.Join(context.Canceled, ErrResourceCleanupFailed)
+	if !fatalReloadFailure(err) {
+		t.Fatal("terminal cancellation hid reload cleanup failure")
+	}
+	if fatalReloadFailure(context.Canceled) {
+		t.Fatal("pure terminal cancellation was classified as fatal")
 	}
 }
 
@@ -110,9 +162,10 @@ func (m *closeTrackingManager) Close() error {
 }
 
 type fakeTUN struct {
-	name   string
-	events chan tun.Event
-	closed bool
+	name       string
+	events     chan tun.Event
+	closed     bool
+	closeCalls int
 }
 
 func newFakeTUN(name string) *fakeTUN { return &fakeTUN{name: name, events: make(chan tun.Event)} }
@@ -127,6 +180,7 @@ func (t *fakeTUN) Name() (string, error)                    { return t.name, nil
 func (t *fakeTUN) Events() <-chan tun.Event                 { return t.events }
 func (t *fakeTUN) Close() error {
 	t.closed = true
+	t.closeCalls++
 	return nil
 }
 func (*fakeTUN) BatchSize() int { return 1 }

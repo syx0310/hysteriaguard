@@ -60,8 +60,8 @@ ip route add 10.80.0.0/16 dev hg0
 
 `SIGINT` and `SIGTERM` stop the daemon. On Unix, `SIGHUP` loads and resolves a
 complete new snapshot, validates it, stops packet processing, reloads the QUIC
-manager, and removes/re-adds every peer. A failed step restores the old catalog
-and restarts it.
+manager, and removes/re-adds every peer. A failed step attempts to restore and
+restart the old catalog; if that rollback also fails, the daemon terminates.
 
 TUN name, address, MTU, and inbound queue size are immutable across `SIGHUP`;
 changing them requires a process restart. Changing the metrics listen address
@@ -80,8 +80,12 @@ It configures interfaces by executing argument arrays directly, never through a
 shell:
 
 - Linux: `ip`
-- macOS and BSD: `ifconfig`
+- macOS, FreeBSD, and OpenBSD: `ifconfig`
 - Windows: `netsh`
+
+On macOS, `Interface.Name` must be `utun` or `utun[0-9]+`; using `utun` lets the
+kernel choose the numeric suffix. On OpenBSD it must likewise be `tun` or
+`tun[0-9]+`. HysteriaGuard queries and configures the actual assigned name.
 
 The relevant command must be installed and the process must have permission to
 create and configure a TUN device.

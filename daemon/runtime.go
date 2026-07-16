@@ -23,7 +23,10 @@ import (
 
 const metricsShutdownTimeout = 5 * time.Second
 
-var ErrReloadRollbackFailed = errors.New("configuration reload rollback failed")
+var (
+	ErrReloadRollbackFailed  = errors.New("configuration reload rollback failed")
+	ErrResourceCleanupFailed = errors.New("resource cleanup failed")
+)
 
 type RuntimeManager interface {
 	transport.Manager
@@ -141,16 +144,13 @@ func (b Builder) preflight(next deployment) error {
 	}
 	manager, err := b.Dependencies.NewManager(next.resolved, options)
 	if err != nil {
-		if manager != nil {
-			_ = manager.Close()
-		}
-		return err
+		return failWithCleanup(err, closeManager(manager))
 	}
 	if manager == nil {
 		return errors.New("manager factory returned nil")
 	}
 	if err := manager.Close(); err != nil {
-		return fmt.Errorf("close preflight manager: %w", err)
+		return fmt.Errorf("close preflight manager: %w", wrapCleanupError(err))
 	}
 	return nil
 }
@@ -185,6 +185,9 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	if _, err := InterfaceCommands(runtime.GOOS, interfaceConfig.Name(), interfaceConfig.Addresses(), interfaceConfig.MTU()); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	metrics := hysteria.NewMetrics()
 	managerOptions := b.ManagerOptions
 	managerOptions.Metrics = metrics
@@ -193,31 +196,30 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	}
 	manager, err := b.Dependencies.NewManager(next.resolved, managerOptions)
 	if err != nil {
-		if manager != nil {
-			_ = manager.Close()
-		}
-		return nil, fmt.Errorf("create QUIC manager: %w", err)
+		return nil, failWithCleanup(fmt.Errorf("create QUIC manager: %w", err), closeManager(manager))
 	}
 	if manager == nil {
 		return nil, errors.New("manager factory returned nil")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeManager(manager))
+	}
 	tunDevice, err := b.Dependencies.CreateTUN(interfaceConfig.Name(), interfaceConfig.MTU())
 	if err != nil {
-		if tunDevice != nil {
-			_ = tunDevice.Close()
-		}
-		_ = manager.Close()
-		return nil, fmt.Errorf("create TUN: %w", err)
+		return nil, failWithCleanup(fmt.Errorf("create TUN: %w", err), closeTUNAndManager(tunDevice, manager))
 	}
 	if tunDevice == nil {
-		_ = manager.Close()
-		return nil, errors.New("TUN factory returned nil")
+		return nil, failWithCleanup(errors.New("TUN factory returned nil"), closeManager(manager))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeTUNAndManager(tunDevice, manager))
 	}
 	actualName, err := tunDevice.Name()
 	if err != nil {
-		_ = tunDevice.Close()
-		_ = manager.Close()
-		return nil, errors.New("query TUN name failed")
+		return nil, failWithCleanup(errors.New("query TUN name failed"), closeTUNAndManager(tunDevice, manager))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeTUNAndManager(tunDevice, manager))
 	}
 	rawDevice, err := b.Dependencies.NewDevice(tunDevice, manager, newRawLogger(b.Logger, actualName, b.Verbose), device.RawDeviceConfig{
 		MaxInnerPacketSize: interfaceConfig.MTU(),
@@ -226,41 +228,49 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	})
 	if err != nil {
 		if rawDevice != nil {
-			_ = rawDevice.Close()
-		} else {
-			_ = tunDevice.Close()
-			_ = manager.Close()
+			// A returned RawDevice has taken ownership of both TUN and Manager.
+			return nil, failWithCleanup(fmt.Errorf("create raw device: %w", err), rawDevice.Close())
 		}
-		return nil, fmt.Errorf("create raw device: %w", err)
+		return nil, failWithCleanup(fmt.Errorf("create raw device: %w", err), closeTUNAndManager(tunDevice, manager))
 	}
 	if rawDevice == nil {
-		_ = tunDevice.Close()
-		_ = manager.Close()
-		return nil, errors.New("raw device factory returned nil")
+		return nil, failWithCleanup(errors.New("raw device factory returned nil"), closeTUNAndManager(tunDevice, manager))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, rawDevice.Close())
 	}
 	actual := make(PeerCatalog, len(next.peers))
 	for _, id := range sortedPeerIDs(next.peers) {
+		if err := ctx.Err(); err != nil {
+			return nil, failWithCleanup(err, rawDevice.Close())
+		}
 		peer := next.peers[id]
 		if err := rawDevice.AddPeer(id, peer); err != nil {
-			_ = rawDevice.Close()
-			return nil, fmt.Errorf("add peer: %w", err)
+			return nil, failWithCleanup(fmt.Errorf("add peer: %w", err), rawDevice.Close())
 		}
 		actual[id] = cloneRawPeerConfig(peer)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, rawDevice.Close())
+	}
 	metricsServer, err := PrepareMetricsServer(next.metricsAddress, metrics, b.Dependencies.Listen)
 	if err != nil {
-		_ = rawDevice.Close()
-		return nil, err
+		return nil, failWithCleanup(err, rawDevice.Close())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
 	}
 	if err := b.Dependencies.ConfigureInterface(ctx, actualName, interfaceConfig.Addresses(), interfaceConfig.MTU()); err != nil {
-		closeMetricsServer(metricsServer)
-		_ = rawDevice.Close()
-		return nil, err
+		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
 	}
 	if err := rawDevice.Up(); err != nil {
-		closeMetricsServer(metricsServer)
-		_ = rawDevice.Close()
-		return nil, fmt.Errorf("start raw device: %w", err)
+		return nil, failWithCleanup(fmt.Errorf("start raw device: %w", err), closeRawAndMetrics(rawDevice, metricsServer))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
 	}
 	runtime := &Runtime{
 		builder:     b,
@@ -385,41 +395,28 @@ func (r *Runtime) Reload(ctx context.Context) error {
 func (r *Runtime) applyDeployment(ctx context.Context, next deployment, nextMetrics *MetricsServer, metricsChanged bool) error {
 	old := r.current
 	if err := ctx.Err(); err != nil {
-		closeMetricsServer(nextMetrics)
-		return err
+		return failReload(err, closeMetricsServer(nextMetrics), nil)
 	}
 	if err := r.device.Down(); err != nil {
-		closeMetricsServer(nextMetrics)
-		upErr := r.device.Up()
-		return errors.Join(fmt.Errorf("stop raw device for reload: %w", err), wrapRollbackError(upErr))
+		return failReload(fmt.Errorf("stop raw device for reload: %w", err), closeMetricsServer(nextMetrics), r.device.Up())
 	}
 	if err := ctx.Err(); err != nil {
-		closeMetricsServer(nextMetrics)
-		upErr := r.device.Up()
-		return errors.Join(err, wrapRollbackError(upErr))
+		return failReload(err, closeMetricsServer(nextMetrics), r.device.Up())
 	}
 	if err := r.manager.ReloadConfig(next.resolved); err != nil {
-		closeMetricsServer(nextMetrics)
-		upErr := r.device.Up()
-		return errors.Join(fmt.Errorf("reload manager configuration: %w", err), wrapRollbackError(upErr))
+		return failReload(fmt.Errorf("reload manager configuration: %w", err), closeMetricsServer(nextMetrics), r.device.Up())
 	}
 	if err := ctx.Err(); err != nil {
-		closeMetricsServer(nextMetrics)
-		return errors.Join(err, wrapRollbackError(r.restore(context.Background(), old)))
+		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old))
 	}
-	if err := r.replaceAllPeers(next.peers); err != nil {
-		closeMetricsServer(nextMetrics)
-		rollbackErr := r.restore(ctx, old)
-		return errors.Join(fmt.Errorf("replace peers: %w", err), wrapRollbackError(rollbackErr))
+	if err := r.replaceAllPeers(ctx, next.peers); err != nil {
+		return failReload(fmt.Errorf("replace peers: %w", err), closeMetricsServer(nextMetrics), r.restore(old))
 	}
 	if err := ctx.Err(); err != nil {
-		closeMetricsServer(nextMetrics)
-		return errors.Join(err, wrapRollbackError(r.restore(context.Background(), old)))
+		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old))
 	}
 	if err := r.device.Up(); err != nil {
-		closeMetricsServer(nextMetrics)
-		rollbackErr := r.restore(ctx, old)
-		return errors.Join(fmt.Errorf("restart raw device: %w", err), wrapRollbackError(rollbackErr))
+		return failReload(fmt.Errorf("restart raw device: %w", err), closeMetricsServer(nextMetrics), r.restore(old))
 	}
 	r.current = next
 	if metricsChanged {
@@ -430,31 +427,39 @@ func (r *Runtime) applyDeployment(ctx context.Context, next deployment, nextMetr
 			r.monitorMetrics(nextMetrics)
 		}
 		if err := closeMetricsServer(oldMetrics); err != nil {
-			r.reportRuntimeError(fmt.Errorf("close previous metrics server: %w", err))
+			r.reportRuntimeError(fmt.Errorf("close previous metrics server: %w", wrapCleanupError(err)))
 		}
 	}
 	r.builder.Logger.Info("configuration reloaded", "peers", len(next.peers))
 	return nil
 }
 
-func (r *Runtime) replaceAllPeers(target PeerCatalog) error {
+func (r *Runtime) replaceAllPeers(ctx context.Context, target PeerCatalog) error {
 	for _, id := range sortedPeerIDs(r.actual) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := r.device.RemovePeer(id); err != nil {
 			return err
 		}
 		delete(r.actual, id)
 	}
 	for _, id := range sortedPeerIDs(target) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		peer := target[id]
 		if err := r.device.AddPeer(id, peer); err != nil {
 			return err
 		}
 		r.actual[id] = cloneRawPeerConfig(peer)
 	}
-	return nil
+	return ctx.Err()
 }
 
-func (r *Runtime) restore(_ context.Context, old deployment) error {
+func (r *Runtime) restore(old deployment) error {
+	// Rollback is intentionally not context-bound: once the forward mutation
+	// starts, restoring a coherent stopped catalog takes priority over timeout.
 	var rollbackErr error
 	// First remove identities that cannot exist in the old manager catalog.
 	for _, id := range sortedPeerIDs(r.actual) {
@@ -511,6 +516,45 @@ func wrapRollbackError(err error) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %w", ErrReloadRollbackFailed, err)
+}
+
+func wrapCleanupError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrResourceCleanupFailed, err)
+}
+
+func failWithCleanup(primary, cleanup error) error {
+	return errors.Join(primary, wrapCleanupError(cleanup))
+}
+
+func failReload(primary, cleanup, rollback error) error {
+	return errors.Join(primary, wrapCleanupError(cleanup), wrapRollbackError(rollback))
+}
+
+func closeManager(manager RuntimeManager) error {
+	if manager == nil {
+		return nil
+	}
+	return manager.Close()
+}
+
+func closeTUNAndManager(tunDevice tun.Device, manager RuntimeManager) error {
+	var tunErr error
+	if tunDevice != nil {
+		tunErr = tunDevice.Close()
+	}
+	return errors.Join(tunErr, closeManager(manager))
+}
+
+func closeRawAndMetrics(rawDevice RuntimeDevice, metrics *MetricsServer) error {
+	metricsErr := closeMetricsServer(metrics)
+	var rawErr error
+	if rawDevice != nil {
+		rawErr = rawDevice.Close()
+	}
+	return errors.Join(metricsErr, rawErr)
 }
 
 func closeMetricsServer(server *MetricsServer) error {

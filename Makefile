@@ -8,7 +8,7 @@ all: hysteriaguard
 
 MAKEFLAGS += --no-print-directory
 
-hysteriaguard: $(wildcard *.go) $(shell find config daemon device transport tun -name '*.go' -type f)
+hysteriaguard:
 	go build -trimpath -ldflags "-X main.Version=$(VERSION)" -o "$@" .
 
 install: hysteriaguard
@@ -20,4 +20,4 @@ test:
 clean:
 	rm -f hysteriaguard
 
-.PHONY: all clean test install
+.PHONY: all clean hysteriaguard test install

@@ -44,10 +44,11 @@ func PrepareMetricsServer(address string, metrics *hysteria.Metrics, listen List
 	}
 	listener, err := listen("tcp", address)
 	if err != nil {
+		var closeErr error
 		if listener != nil {
-			_ = listener.Close()
+			closeErr = listener.Close()
 		}
-		return nil, errors.New("metrics listener cannot be opened")
+		return nil, failWithCleanup(errors.New("metrics listener cannot be opened"), closeErr)
 	}
 	if listener == nil {
 		return nil, errors.New("metrics listener factory returned nil")
