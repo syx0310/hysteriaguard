@@ -17,9 +17,10 @@ import (
 const maxRawPolicyEntries = 4096
 
 var (
-	ErrInvalidPrefix = errors.New("invalid IP prefix")
-	ErrInvalidRoute  = errors.New("invalid inbound IP route")
-	ErrPolicyLimit   = errors.New("raw peer policy exceeds implementation limit")
+	ErrInvalidPrefix    = errors.New("invalid IP prefix")
+	ErrInvalidRoute     = errors.New("invalid inbound IP route")
+	ErrPolicyLimit      = errors.New("raw peer policy exceeds implementation limit")
+	ErrRawRouteConflict = errors.New("raw outbound route already belongs to another peer")
 )
 
 type RawInboundRoute struct {
@@ -156,6 +157,24 @@ func (t *prefixTable[T]) lookup(addr netip.Addr) (T, bool) {
 		node = node.child[prefixBit(addr, bit)]
 	}
 	return found, foundOK
+}
+
+func (t *prefixTable[T]) exact(prefix netip.Prefix) (T, bool) {
+	var zero T
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	root := t.root4
+	if prefix.Addr().Is6() {
+		root = t.root6
+	}
+	node := root
+	for bit := 0; node != nil && bit < prefix.Bits(); bit++ {
+		node = node.child[prefixBit(prefix.Addr(), bit)]
+	}
+	if node == nil || !node.set {
+		return zero, false
+	}
+	return node.value, true
 }
 
 func (t *prefixTable[T]) removePrefixLocked(prefix netip.Prefix, expected T) {
@@ -341,6 +360,18 @@ func (p *rawPolicies) installPreparedPeer(id transport.PeerID, prepared *prepare
 	}
 	p.inbound[id] = prepared.inbound
 	p.inboundMu.Unlock()
+}
+
+func (p *rawPolicies) outboundConflict(id transport.PeerID, prepared *preparedRawPolicy) (netip.Prefix, bool) {
+	p.snapshotMu.RLock()
+	defer p.snapshotMu.RUnlock()
+	for _, prefix := range prepared.outbound {
+		owner, ok := p.outboundRoutes.exact(prefix)
+		if ok && owner != id {
+			return prefix, true
+		}
+	}
+	return netip.Prefix{}, false
 }
 
 func (p *rawPolicies) setPeer(id transport.PeerID, config RawPeerConfig) error {

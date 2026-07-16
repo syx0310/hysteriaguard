@@ -629,6 +629,78 @@ func TestRawDevicePeerIncarnationExhaustionIsPermanent(t *testing.T) {
 	}
 }
 
+func TestRawDeviceRunGenerationExhaustionIsPermanent(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	device.nextRunGeneration.Store(^uint64(0))
+	if err := device.Up(); !errors.Is(err, ErrRawRunExhausted) {
+		t.Fatalf("overflow Up error = %v, want ErrRawRunExhausted", err)
+	}
+	if !device.runGenerationExhausted || device.deviceState() != rawDeviceDown || device.activeRunGeneration.Load() != 0 {
+		t.Fatalf("overflow state: exhausted=%v state=%d active=%d", device.runGenerationExhausted, device.deviceState(), device.activeRunGeneration.Load())
+	}
+	device.nextRunGeneration.Store(0)
+	if err := device.Up(); !errors.Is(err, ErrRawRunExhausted) {
+		t.Fatalf("post-overflow Up error = %v, want ErrRawRunExhausted", err)
+	}
+}
+
+func TestRawDeviceRejectsExactOutboundRouteConflictsTransactionally(t *testing.T) {
+	fault := errors.New("manager should not receive conflicting config")
+	tunDevice := newRawTestTUN(1)
+	manager := &faultTransportManager{Manager: transporttest.NewManager(transporttest.Options{})}
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	first := rawPeerID(1)
+	second := rawPeerID(2)
+	third := rawPeerID(3)
+	if err := device.AddPeer(first, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("10.1.2.3/8")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.AddPeer(second, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("10.1.0.0/16")}}); err != nil {
+		t.Fatalf("longest-prefix overlap was rejected: %v", err)
+	}
+	if got, ok := device.policies.route(netip.MustParseAddr("10.2.0.1")); !ok || got != first {
+		t.Fatalf("outer route owner=%x ok=%v, want first peer", got[0], ok)
+	}
+	if got, ok := device.policies.route(netip.MustParseAddr("10.1.0.1")); !ok || got != second {
+		t.Fatalf("nested route owner=%x ok=%v, want second peer", got[0], ok)
+	}
+
+	manager.addErr = fault
+	err = device.AddPeer(third, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("10.0.0.0/8")}})
+	if !errors.Is(err, ErrRawRouteConflict) || errors.Is(err, fault) {
+		t.Fatalf("exact-conflict AddPeer error = %v, want ErrRawRouteConflict", err)
+	}
+	if _, exists := device.peers[third]; exists {
+		t.Fatal("conflicting AddPeer installed peer state")
+	}
+
+	manager.updateErr = fault
+	err = device.UpdatePeer(second, RawPeerConfig{OutboundRoutes: []netip.Prefix{mustPrefix("10.0.0.0/8")}})
+	if !errors.Is(err, ErrRawRouteConflict) || errors.Is(err, fault) {
+		t.Fatalf("exact-conflict UpdatePeer error = %v, want ErrRawRouteConflict", err)
+	}
+	err = device.SetPeerRoutes(second, []netip.Prefix{mustPrefix("10.0.0.0/8")})
+	if !errors.Is(err, ErrRawRouteConflict) {
+		t.Fatalf("exact-conflict SetPeerRoutes error = %v, want ErrRawRouteConflict", err)
+	}
+	if got, ok := device.policies.route(netip.MustParseAddr("10.2.0.1")); !ok || got != first {
+		t.Fatalf("outer route changed after conflicts: owner=%x ok=%v", got[0], ok)
+	}
+	if got, ok := device.policies.route(netip.MustParseAddr("10.1.0.1")); !ok || got != second {
+		t.Fatalf("nested route changed after conflicts: owner=%x ok=%v", got[0], ok)
+	}
+}
+
 func TestRawDevicePairIPv4AndIPv6(t *testing.T) {
 	_, tuns, _, _ := newRawDevicePair(t)
 	ipv4 := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))

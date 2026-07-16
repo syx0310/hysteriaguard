@@ -36,6 +36,7 @@ var (
 	ErrRawPeerExists   = errors.New("raw device peer already exists")
 	ErrRawUnknownPeer  = errors.New("unknown raw device peer")
 	ErrRawPeerLimit    = errors.New("raw device peer limit reached")
+	ErrRawRunExhausted = errors.New("raw device run generation exhausted")
 	ErrMalformedIP     = errors.New("malformed IP packet")
 )
 
@@ -98,14 +99,15 @@ type RawDevice struct {
 	catalogMu sync.Mutex
 	catalog   map[transport.PeerID]*rawPeerCatalogEntry
 
-	generationMu         sync.RWMutex
-	generations          map[transport.PeerID]uint64
-	activeIncarnations   map[transport.PeerID]uint64
-	innerMTUs            map[transport.PeerID]int
-	nextPeerIncarnation  atomic.Uint64
-	incarnationExhausted bool
-	nextRunGeneration    atomic.Uint64
-	activeRunGeneration  atomic.Uint64
+	generationMu           sync.RWMutex
+	generations            map[transport.PeerID]uint64
+	activeIncarnations     map[transport.PeerID]uint64
+	innerMTUs              map[transport.PeerID]int
+	nextPeerIncarnation    atomic.Uint64
+	incarnationExhausted   bool
+	nextRunGeneration      atomic.Uint64
+	runGenerationExhausted bool
+	activeRunGeneration    atomic.Uint64
 
 	ctx               context.Context
 	cancel            context.CancelFunc
@@ -363,8 +365,16 @@ func (d *RawDevice) Up() error {
 	case rawDeviceUp:
 		return nil
 	}
+	if d.runGenerationExhausted {
+		return ErrRawRunExhausted
+	}
 	d.writeGate.Lock()
 	runGeneration := d.nextRunGeneration.Add(1)
+	if runGeneration == 0 {
+		d.runGenerationExhausted = true
+		d.writeGate.Unlock()
+		return ErrRawRunExhausted
+	}
 	d.activeRunGeneration.Store(runGeneration)
 	d.state.value.Store(uint32(rawDeviceUp))
 	d.writeGate.Unlock()
@@ -432,6 +442,9 @@ func (d *RawDevice) AddPeer(id transport.PeerID, config RawPeerConfig) error {
 	if err != nil {
 		return err
 	}
+	if prefix, conflict := d.policies.outboundConflict(id, prepared); conflict {
+		return fmt.Errorf("%w: %s", ErrRawRouteConflict, prefix)
+	}
 	if d.incarnationExhausted {
 		return ErrRawPeerLimit
 	}
@@ -489,6 +502,9 @@ func (d *RawDevice) UpdatePeer(id transport.PeerID, config RawPeerConfig) error 
 	prepared, err := prepareRawPolicy(config)
 	if err != nil {
 		return err
+	}
+	if prefix, conflict := d.policies.outboundConflict(id, prepared); conflict {
+		return fmt.Errorf("%w: %s", ErrRawRouteConflict, prefix)
 	}
 	d.catalogMu.Lock()
 	entry := d.catalog[id]
@@ -548,6 +564,9 @@ func (d *RawDevice) SetPeerRoutes(id transport.PeerID, prefixes []netip.Prefix) 
 	prepared, err := prepareRawPolicy(config)
 	if err != nil {
 		return err
+	}
+	if prefix, conflict := d.policies.outboundConflict(id, prepared); conflict {
+		return fmt.Errorf("%w: %s", ErrRawRouteConflict, prefix)
 	}
 	d.policies.installPreparedPeer(id, prepared)
 	d.peers[id] = config
