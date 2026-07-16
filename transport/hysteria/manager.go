@@ -1,0 +1,1227 @@
+// SPDX-License-Identifier: MIT
+
+package hysteria
+
+import (
+	"context"
+	cryptorand "crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"sync"
+	"time"
+
+	quic "github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/qlogwriter"
+
+	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
+	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+)
+
+const (
+	defaultEventBuffer          = 1024
+	defaultPerSourceAuthDivisor = 8
+)
+
+var (
+	ErrManagerRunning       = errors.New("hysteriaguard manager is running")
+	ErrInvalidManagerConfig = errors.New("invalid hysteriaguard manager configuration")
+	ErrPeerNotInCatalog     = errors.New("peer is not present in the resolved configuration catalog")
+	ErrPeerSessionSetupBusy = errors.New("peer already has a session setup in progress")
+	ErrIncompatibleReload   = errors.New("configuration change requires reconstructing the raw device")
+	ErrPeerQueueMismatch    = errors.New("peer queue limit does not match the resolved catalog")
+)
+
+// Resolver is the bounded DNS surface used by dial supervisors.
+type Resolver interface {
+	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
+}
+
+type pathMTUDiscoverer func(context.Context, pmtu.Prober, pmtu.Config) (pmtu.Result, error)
+
+// Options contains injectable process services and implementation limits.
+// Zero values select production defaults.
+type Options struct {
+	Metrics         *Metrics
+	Resolver        Resolver
+	ListenPacket    func(context.Context, string, string) (net.PacketConn, error)
+	Masquerade      http.Handler
+	SessionLimits   session.Limits
+	PMTUConfig      pmtu.Config
+	EventBuffer     int
+	Clock           func() time.Time
+	Rand            io.Reader
+	QUICTracer      func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace
+	Logger          *slog.Logger
+	ReprobeInterval time.Duration
+
+	// Per-source authentication budgets default to one eighth of the
+	// configured global budget, making the two admission layers independent.
+	PerSourceAuthRate  int
+	PerSourceAuthBurst int
+}
+
+type runtimeConfig struct {
+	resolved   *config.ResolvedConfig
+	interface_ config.ResolvedInterface
+	transport  config.ResolvedTransport
+	peers      map[transport.PeerID]config.ResolvedPeer
+	masquerade http.Handler
+}
+
+type sendEpoch struct {
+	inFlight sync.WaitGroup
+}
+
+type pendingLifecycle struct {
+	sequence uint64
+	events   [2]transport.Event
+	count    int
+}
+
+type managerRun struct {
+	id            uint64
+	ctx           context.Context
+	cancel        context.CancelFunc
+	device        transport.DeviceConfig
+	spec          *runtimeConfig
+	pool          *transport.PacketPool
+	limits        session.Limits
+	epoch         *sendEpoch
+	qlogDirectory string
+
+	spawnMu  sync.Mutex
+	stopping bool
+	wg       sync.WaitGroup
+
+	resourceMu sync.Mutex
+	listener   *listenerRuntime
+}
+
+func (r *managerRun) spawn(worker func()) bool {
+	if r == nil || worker == nil {
+		return false
+	}
+	r.spawnMu.Lock()
+	if r.stopping {
+		r.spawnMu.Unlock()
+		return false
+	}
+	r.wg.Add(1)
+	r.spawnMu.Unlock()
+	go func() {
+		defer r.wg.Done()
+		worker()
+	}()
+	return true
+}
+
+func (r *managerRun) beginStop() {
+	if r == nil {
+		return
+	}
+	r.spawnMu.Lock()
+	if !r.stopping {
+		r.stopping = true
+		r.cancel()
+	}
+	r.spawnMu.Unlock()
+}
+
+type managedPeer struct {
+	id      transport.PeerID
+	queue   *transport.PacketQueue
+	metrics *PeerMetrics
+	markers *connectip.SessionMarkerSet
+
+	installMu        sync.Mutex
+	mu               sync.Mutex
+	config           transport.PeerConfig
+	spec             config.ResolvedPeer
+	removed          bool
+	active           *activeSession
+	supervisorCancel context.CancelFunc
+	supervisorDone   chan struct{}
+	supervisorRunID  uint64
+	lifetime         context.Context
+	lifetimeCancel   context.CancelFunc
+	operations       sync.WaitGroup
+	setup            chan struct{}
+}
+
+type peerSetupLease struct {
+	peer *managedPeer
+	once sync.Once
+}
+
+func (p *managedPeer) tryAcquireSetup() *peerSetupLease {
+	if p == nil || p.setup == nil {
+		return nil
+	}
+	select {
+	case p.setup <- struct{}{}:
+		return &peerSetupLease{peer: p}
+	default:
+		return nil
+	}
+}
+
+func (l *peerSetupLease) release() {
+	if l == nil || l.peer == nil {
+		return
+	}
+	l.once.Do(func() { <-l.peer.setup })
+}
+
+func (p *managedPeer) beginOperation(parent context.Context) (context.Context, func(), bool) {
+	if p == nil {
+		return nil, nil, false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	p.mu.Lock()
+	if p.removed || p.lifetime == nil {
+		p.mu.Unlock()
+		return nil, nil, false
+	}
+	p.operations.Add(1)
+	lifetime := p.lifetime
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(parent)
+	stopLifetimeCancellation := context.AfterFunc(lifetime, cancel)
+	var once sync.Once
+	finish := func() {
+		once.Do(func() {
+			stopLifetimeCancellation()
+			cancel()
+			p.operations.Done()
+		})
+	}
+	return ctx, finish, true
+}
+
+// Manager implements authenticated CONNECT-IP directly over QUIC DATAGRAM.
+// Resolved peers form a catalog only; AddPeer explicitly activates one catalog
+// entry so RawDevice can install routing policy and the transport queue as one
+// transaction.
+type Manager struct {
+	opMu sync.Mutex
+	mu   sync.Mutex
+
+	options         Options
+	metrics         *Metrics
+	logger          *slog.Logger
+	discoverPathMTU pathMTUDiscoverer
+	events          chan transport.Event
+	closed          chan struct{}
+
+	spec           *runtimeConfig
+	peers          map[transport.PeerID]*managedPeer
+	lastGeneration map[transport.PeerID]uint64
+	run            *managerRun
+	nextRunID      uint64
+	running        bool
+	closing        bool
+	terminal       bool
+
+	socketMu     sync.Mutex
+	sockets      map[net.PacketConn]struct{}
+	mark         uint32
+	markExplicit bool
+	randMu       sync.Mutex
+
+	supervisors sync.WaitGroup
+	closeOnce   sync.Once
+	closeDone   chan struct{}
+	closeErr    error
+
+	callbackMu    sync.Mutex
+	callbackQueue []transport.PacketReleaseCallbacks
+	callbackWake  chan struct{}
+	callbackStop  bool
+	callbackDone  chan struct{}
+
+	lifecycleMu       sync.Mutex
+	lifecyclePending  map[transport.PeerID]pendingLifecycle
+	lifecycleLastUp   map[transport.PeerID]transport.Event
+	lifecycleSentUp   map[transport.PeerID]transport.Event
+	lifecycleSequence uint64
+	lifecycleWake     chan struct{}
+	lifecycleDone     chan struct{}
+}
+
+var _ transport.Manager = (*Manager)(nil)
+
+func NewManager(resolved *config.ResolvedConfig, options Options) (*Manager, error) {
+	preparedOptions, err := normalizeManagerOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := prepareRuntimeConfig(resolved, preparedOptions)
+	if err != nil {
+		return nil, err
+	}
+	metrics := preparedOptions.Metrics
+	if metrics == nil {
+		metrics = NewMetrics()
+	}
+	logger := preparedOptions.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	manager := &Manager{
+		options:          preparedOptions,
+		metrics:          metrics,
+		logger:           logger,
+		discoverPathMTU:  pmtu.Discover,
+		events:           make(chan transport.Event, preparedOptions.EventBuffer),
+		closed:           make(chan struct{}),
+		spec:             spec,
+		peers:            make(map[transport.PeerID]*managedPeer),
+		lastGeneration:   make(map[transport.PeerID]uint64),
+		sockets:          make(map[net.PacketConn]struct{}),
+		mark:             spec.interface_.FwMark(),
+		closeDone:        make(chan struct{}),
+		callbackWake:     make(chan struct{}, 1),
+		callbackDone:     make(chan struct{}),
+		lifecyclePending: make(map[transport.PeerID]pendingLifecycle),
+		lifecycleLastUp:  make(map[transport.PeerID]transport.Event),
+		lifecycleSentUp:  make(map[transport.PeerID]transport.Event),
+		lifecycleWake:    make(chan struct{}, 1),
+		lifecycleDone:    make(chan struct{}),
+	}
+	go manager.runReleaseCallbacks()
+	go manager.runLifecycleEvents()
+	return manager, nil
+}
+
+func normalizeManagerOptions(options Options) (Options, error) {
+	if options.Resolver == nil {
+		options.Resolver = net.DefaultResolver
+	}
+	if options.Clock == nil {
+		options.Clock = time.Now
+	}
+	if options.Rand == nil {
+		options.Rand = cryptorand.Reader
+	}
+	if options.ReprobeInterval == 0 {
+		options.ReprobeInterval = 30 * time.Second
+	}
+	if options.ReprobeInterval < 10*time.Millisecond || options.ReprobeInterval > time.Hour {
+		return Options{}, fmt.Errorf("%w: PMTU reprobe interval is outside its safe range", ErrInvalidManagerConfig)
+	}
+	if options.EventBuffer == 0 {
+		options.EventBuffer = defaultEventBuffer
+	}
+	if options.EventBuffer < 0 || options.EventBuffer > 1<<20 {
+		return Options{}, fmt.Errorf("%w: event buffer is outside its safe range", ErrInvalidManagerConfig)
+	}
+	if options.PerSourceAuthRate < 0 || options.PerSourceAuthRate > maximumAuthRate ||
+		options.PerSourceAuthBurst < 0 || options.PerSourceAuthBurst > maximumAuthBurst {
+		return Options{}, fmt.Errorf("%w: per-source authentication budget is outside its safe range", ErrInvalidManagerConfig)
+	}
+	if options.SessionLimits != (session.Limits{}) {
+		if err := options.SessionLimits.Validate(); err != nil {
+			return Options{}, fmt.Errorf("%w: %v", ErrInvalidManagerConfig, err)
+		}
+	}
+	if options.PMTUConfig != (pmtu.Config{}) {
+		if err := options.PMTUConfig.Validate(); err != nil {
+			return Options{}, fmt.Errorf("%w: %v", ErrInvalidManagerConfig, err)
+		}
+	}
+	return options, nil
+}
+
+func prepareRuntimeConfig(resolved *config.ResolvedConfig, options Options) (*runtimeConfig, error) {
+	if resolved == nil {
+		return nil, fmt.Errorf("%w: nil resolved configuration", ErrInvalidManagerConfig)
+	}
+	clone := resolved.Clone()
+	interfaceConfig := clone.Interface()
+	transportConfig := clone.Transport()
+	peers := clone.Peers()
+	if transportConfig.InboundQueueBytes() < interfaceConfig.MTU() {
+		return nil, fmt.Errorf("%w: Transport.InboundQueueBytes cannot retain one maximum interface packet", ErrInvalidManagerConfig)
+	}
+	if len(peers) == 0 || len(peers) > config.MaxPeers {
+		return nil, fmt.Errorf("%w: peer catalog size %d", ErrInvalidManagerConfig, len(peers))
+	}
+	catalog := make(map[transport.PeerID]config.ResolvedPeer, len(peers))
+	capsuleLimits, err := configuredCapsuleLimits(options, transportConfig)
+	if err != nil {
+		return nil, err
+	}
+	hasAccept := false
+	for index, peer := range peers {
+		id := transport.PeerID(peer.PeerID())
+		if _, exists := catalog[id]; exists {
+			return nil, fmt.Errorf("%w: duplicate peer identity", ErrInvalidManagerConfig)
+		}
+		switch peer.Role() {
+		case config.RoleDial:
+			if peer.Endpoint().Port() == 0 {
+				return nil, fmt.Errorf("%w: dial peer has no endpoint", ErrInvalidManagerConfig)
+			}
+			if _, ok := peer.ClientTLSConfig(); !ok {
+				return nil, fmt.Errorf("%w: dial peer has no TLS configuration", ErrInvalidManagerConfig)
+			}
+		case config.RoleAccept:
+			hasAccept = true
+		default:
+			return nil, fmt.Errorf("%w: invalid peer role %q", ErrInvalidManagerConfig, peer.Role())
+		}
+		if err := validateStaticPeerCapsules(index, peer, capsuleLimits); err != nil {
+			return nil, err
+		}
+		catalog[id] = peer
+	}
+	if hasAccept {
+		if interfaceConfig.ListenAddress().Port() == 0 {
+			return nil, fmt.Errorf("%w: accept peers require a listener", ErrInvalidManagerConfig)
+		}
+		if _, ok := interfaceConfig.ServerTLSConfig(); !ok {
+			return nil, fmt.Errorf("%w: listener has no TLS configuration", ErrInvalidManagerConfig)
+		}
+	}
+	masquerade := options.Masquerade
+	if masquerade == nil {
+		masquerade = http.NotFoundHandler()
+		if targetText := interfaceConfig.MasqueradeURL(); targetText != "" {
+			target, err := url.Parse(targetText)
+			if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
+				return nil, fmt.Errorf("%w: invalid masquerade URL", ErrInvalidManagerConfig)
+			}
+			masquerade = httputil.NewSingleHostReverseProxy(target)
+		}
+	}
+	return &runtimeConfig{
+		resolved:   clone,
+		interface_: interfaceConfig,
+		transport:  transportConfig,
+		peers:      catalog,
+		masquerade: masquerade,
+	}, nil
+}
+
+func configuredCapsuleLimits(options Options, transportConfig config.ResolvedTransport) (connectip.CapsuleLimits, error) {
+	limits := options.SessionLimits
+	if limits == (session.Limits{}) {
+		limits = session.DefaultLimits()
+	}
+	capsule := limits.Capsule
+	capsule.MaxPayloadBytes = transportConfig.MaxCapsuleBytes()
+	if capsule.MaxUnknownPayload > capsule.MaxPayloadBytes {
+		capsule.MaxUnknownPayload = capsule.MaxPayloadBytes
+	}
+	capsule.MaxAssignedAddresses = config.MaxPrefixesPerPeer
+	capsule.MaxRequestedAddresses = config.MaxPrefixesPerPeer
+	capsule.MaxRoutes = config.MaxPrefixesPerPeer
+	if err := capsule.Validate(); err != nil {
+		return connectip.CapsuleLimits{}, fmt.Errorf("%w: %v", ErrInvalidManagerConfig, err)
+	}
+	return capsule, nil
+}
+
+func validateStaticPeerCapsules(index int, peer config.ResolvedPeer, limits connectip.CapsuleLimits) error {
+	if prefixes := peer.AssignedToPeer(); len(prefixes) != 0 {
+		addresses := make([]connectip.Address, len(prefixes))
+		for prefixIndex, prefix := range prefixes {
+			addresses[prefixIndex] = connectip.Address{Prefix: prefix}
+		}
+		if _, err := connectip.MarshalCapsule(&connectip.AddressAssign{Addresses: addresses}, limits); err != nil {
+			return fmt.Errorf("%w: Peer[%d].AssignedToPeer: %v", ErrInvalidManagerConfig, index, err)
+		}
+	}
+	if routes := prefixesToRoutes(peer.RoutesToPeer()); len(routes) != 0 {
+		if _, err := connectip.MarshalCapsule(&connectip.RouteAdvertisement{Routes: routes}, limits); err != nil {
+			return fmt.Errorf("%w: Peer[%d].RoutesToPeer: %v", ErrInvalidManagerConfig, index, err)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Events() <-chan transport.Event { return m.events }
+func (m *Manager) Metrics() *Metrics              { return m.metrics }
+
+func (m *Manager) ConfigFingerprint() [32]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.spec == nil {
+		return [32]byte{}
+	}
+	return m.spec.resolved.Fingerprint()
+}
+
+func (m *Manager) ListenerAddr() net.Addr {
+	m.mu.Lock()
+	run := m.run
+	m.mu.Unlock()
+	if run == nil {
+		return nil
+	}
+	run.resourceMu.Lock()
+	defer run.resourceMu.Unlock()
+	if run.listener == nil || run.listener.server == nil {
+		return nil
+	}
+	return run.listener.server.Addr()
+}
+
+// ReloadConfig transactionally replaces the immutable catalog. Runtime peers
+// are intentionally unchanged; the daemon subsequently applies its peer diff
+// through RawDevice AddPeer, UpdatePeer, and RemovePeer.
+func (m *Manager) ReloadConfig(resolved *config.ResolvedConfig) error {
+	prepared, err := prepareRuntimeConfig(resolved, m.options)
+	if err != nil {
+		return err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closing || m.terminal {
+		return transport.ErrClosed
+	}
+	if m.running {
+		return ErrManagerRunning
+	}
+	if m.spec.resolved.Fingerprint() == prepared.resolved.Fingerprint() {
+		return nil
+	}
+	if err := validateReloadCompatibility(m.spec, prepared); err != nil {
+		return err
+	}
+	m.resetLifecycleBacklog()
+	m.spec = prepared
+	if !m.markExplicit {
+		m.socketMu.Lock()
+		m.mark = prepared.interface_.FwMark()
+		m.socketMu.Unlock()
+	}
+	return nil
+}
+
+func validateReloadCompatibility(current, next *runtimeConfig) error {
+	if current == nil || next == nil {
+		return fmt.Errorf("%w: missing runtime configuration", ErrIncompatibleReload)
+	}
+	if current.interface_.Name() != next.interface_.Name() {
+		return fmt.Errorf("%w: Interface.Name changed", ErrIncompatibleReload)
+	}
+	if current.interface_.MTU() != next.interface_.MTU() {
+		return fmt.Errorf("%w: Interface.MTU changed", ErrIncompatibleReload)
+	}
+	if !samePrefixSet(current.interface_.Addresses(), next.interface_.Addresses()) {
+		return fmt.Errorf("%w: Interface.Address changed", ErrIncompatibleReload)
+	}
+	if current.transport.InboundQueueBytes() != next.transport.InboundQueueBytes() {
+		return fmt.Errorf("%w: Transport.InboundQueueBytes changed", ErrIncompatibleReload)
+	}
+	return nil
+}
+
+func samePrefixSet(first, second []netip.Prefix) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	remaining := make(map[netip.Prefix]int, len(first))
+	for _, prefix := range first {
+		remaining[prefix]++
+	}
+	for _, prefix := range second {
+		count := remaining[prefix]
+		if count == 0 {
+			return false
+		}
+		if count == 1 {
+			delete(remaining, prefix)
+		} else {
+			remaining[prefix] = count - 1
+		}
+	}
+	return len(remaining) == 0
+}
+
+func validateDeviceConfig(device transport.DeviceConfig) error {
+	if device.RunGeneration == 0 || device.TUNBatchSize <= 0 ||
+		device.MaxInnerPacketSize < pmtu.MinimumIPv6InnerMTU || device.MaxInnerPacketSize > transport.MaxInnerPacketSize {
+		return fmt.Errorf("%w: invalid device run configuration", ErrInvalidManagerConfig)
+	}
+	return nil
+}
+
+func (m *Manager) Start(parent context.Context, device transport.DeviceConfig) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if err := validateDeviceConfig(device); err != nil {
+		return err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		m.mu.Unlock()
+		return transport.ErrClosed
+	}
+	if m.running {
+		m.mu.Unlock()
+		return nil
+	}
+	spec := m.spec
+	peers := make([]*managedPeer, 0, len(m.peers))
+	for _, peer := range m.peers {
+		peers = append(peers, peer)
+	}
+	m.nextRunID++
+	runID := m.nextRunID
+	m.mu.Unlock()
+
+	pool, err := transport.NewPacketPool(device.MaxInnerPacketSize)
+	if err != nil {
+		return err
+	}
+	limits, err := m.sessionLimits(spec, device)
+	if err != nil {
+		return err
+	}
+	runContext, cancel := context.WithCancel(parent)
+	run := &managerRun{
+		id:     runID,
+		ctx:    runContext,
+		cancel: cancel,
+		device: device,
+		spec:   spec,
+		pool:   pool,
+		limits: limits,
+		epoch:  new(sendEpoch),
+	}
+	if err := m.prepareRunObservability(run); err != nil {
+		cancel()
+		return err
+	}
+	if err := m.startRunNetwork(run); err != nil {
+		cancel()
+		m.stopRunNetwork(run)
+		return err
+	}
+
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		m.mu.Unlock()
+		cancel()
+		m.stopRunNetwork(run)
+		return transport.ErrClosed
+	}
+	m.run = run
+	m.running = true
+	m.mu.Unlock()
+
+	if !m.startRunNetworkWorkers(run) {
+		callbacks := m.stopLocked()
+		m.submitCallbacks(callbacks)
+		return context.Canceled
+	}
+	for _, peer := range peers {
+		m.startPeerSupervisor(run, peer)
+	}
+	m.supervisors.Add(1)
+	go m.superviseRun(run)
+	return nil
+}
+
+func (m *Manager) sessionLimits(spec *runtimeConfig, device transport.DeviceConfig) (session.Limits, error) {
+	limits := m.options.SessionLimits
+	if limits == (session.Limits{}) {
+		limits = session.DefaultLimits()
+	}
+	maxPacket := device.MaxInnerPacketSize
+	if maxPacket > session.AbsoluteMaxPacketBytes {
+		maxPacket = session.AbsoluteMaxPacketBytes
+	}
+	limits.MaxPacketBytes = maxPacket
+	limits.MaxDatagramBytes = maxPacket + 8 // Context ID plus pinned-fork probe margin.
+	if limits.MaxDatagramBytes > session.AbsoluteMaxDatagramBytes {
+		limits.MaxDatagramBytes = session.AbsoluteMaxDatagramBytes
+	}
+	capsuleLimits, err := configuredCapsuleLimits(m.options, spec.transport)
+	if err != nil {
+		return session.Limits{}, err
+	}
+	limits.Capsule = capsuleLimits
+	if err := limits.Validate(); err != nil {
+		return session.Limits{}, fmt.Errorf("%w: %v", ErrInvalidManagerConfig, err)
+	}
+	return limits, nil
+}
+
+func (m *Manager) superviseRun(run *managerRun) {
+	defer m.supervisors.Done()
+	<-run.ctx.Done()
+	m.opMu.Lock()
+	m.mu.Lock()
+	current := m.running && m.run == run && !m.closing && !m.terminal
+	m.mu.Unlock()
+	var callbacks transport.PacketReleaseCallbacks
+	if current {
+		callbacks = m.stopLocked()
+	}
+	m.opMu.Unlock()
+	m.submitCallbacks(callbacks)
+}
+
+func (m *Manager) Stop() error {
+	m.opMu.Lock()
+	callbacks := m.stopLocked()
+	m.opMu.Unlock()
+	m.submitCallbacks(callbacks)
+	return nil
+}
+
+func (m *Manager) stopLocked() transport.PacketReleaseCallbacks {
+	m.mu.Lock()
+	if !m.running {
+		m.mu.Unlock()
+		return transport.PacketReleaseCallbacks{}
+	}
+	run := m.run
+	m.running = false
+	m.run = nil
+	epoch := run.epoch
+	peers := make([]*managedPeer, 0, len(m.peers))
+	for _, peer := range m.peers {
+		peers = append(peers, peer)
+	}
+	m.mu.Unlock()
+
+	run.beginStop()
+	m.stopRunNetwork(run)
+	if epoch != nil {
+		epoch.inFlight.Wait()
+	}
+	run.wg.Wait()
+
+	var callbacks transport.PacketReleaseCallbacks
+	for _, peer := range peers {
+		result, releases := peer.queue.DrainDeferred()
+		callbacks.Append(releases.ReleaseDeferred())
+		m.recordTXQueueDrops(peer.metrics, result)
+		peer.metrics.txQueueBytes.Store(0)
+	}
+	return callbacks
+}
+
+func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) error {
+	queueLimit := peerConfig.QueueBytes()
+	if queueLimit <= 0 || queueLimit > config.MaxQueueBytes {
+		return transport.ErrInvalidQueueLimit
+	}
+	queue, err := transport.NewPacketQueue(queueLimit)
+	if err != nil {
+		return err
+	}
+
+	m.opMu.Lock()
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		queue.Close()
+		return transport.ErrClosed
+	}
+	if _, exists := m.peers[id]; exists {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		queue.Close()
+		return transport.ErrPeerExists
+	}
+	spec, exists := m.spec.peers[id]
+	if !exists {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		queue.Close()
+		return ErrPeerNotInCatalog
+	}
+	if peerConfig.TxQueueBytes != spec.QueueBytes() {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		queue.Close()
+		return ErrPeerQueueMismatch
+	}
+	markers, markerErr := connectip.NewSessionMarkerSet(m.sessionMarkerLimit())
+	if markerErr != nil {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		queue.Close()
+		return markerErr
+	}
+	peer := &managedPeer{
+		id:      id,
+		queue:   queue,
+		metrics: m.metrics.peer(id),
+		markers: markers,
+		config:  peerConfig,
+		spec:    spec,
+		setup:   make(chan struct{}, 1),
+	}
+	peer.lifetime, peer.lifetimeCancel = context.WithCancel(context.Background())
+	m.peers[id] = peer
+	run := m.run
+	running := m.running
+	m.mu.Unlock()
+	if running {
+		m.startPeerSupervisor(run, peer)
+	}
+	m.opMu.Unlock()
+	return nil
+}
+
+func (m *Manager) sessionMarkerLimit() int {
+	limits := m.options.SessionLimits
+	if limits == (session.Limits{}) {
+		return connectip.DefaultMetadataLimits().MaxSessionMarkers
+	}
+	return limits.Metadata.MaxSessionMarkers
+}
+
+func (m *Manager) UpdatePeer(id transport.PeerID, peerConfig transport.PeerConfig) error {
+	queueLimit := peerConfig.QueueBytes()
+	if queueLimit <= 0 || queueLimit > config.MaxQueueBytes {
+		return transport.ErrInvalidQueueLimit
+	}
+	m.opMu.Lock()
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return transport.ErrClosed
+	}
+	peer := m.peers[id]
+	if peer == nil {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return transport.ErrUnknownPeer
+	}
+	spec, exists := m.spec.peers[id]
+	if !exists {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return ErrPeerNotInCatalog
+	}
+	if peerConfig.TxQueueBytes != spec.QueueBytes() {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return ErrPeerQueueMismatch
+	}
+	m.mu.Unlock()
+
+	result, releases, err := peer.queue.SetMaxBytesDeferred(queueLimit)
+	if err != nil {
+		m.opMu.Unlock()
+		return err
+	}
+	callbacks := releases.ReleaseDeferred()
+	peer.mu.Lock()
+	peer.config = peerConfig
+	peer.spec = spec
+	peer.mu.Unlock()
+	m.recordTXQueueDrops(peer.metrics, result)
+	m.updateQueueGauge(peer)
+	m.opMu.Unlock()
+	m.submitCallbacks(callbacks)
+	return nil
+}
+
+func (m *Manager) RemovePeer(id transport.PeerID) error {
+	m.opMu.Lock()
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return transport.ErrClosed
+	}
+	peer := m.peers[id]
+	if peer == nil {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		return transport.ErrUnknownPeer
+	}
+	delete(m.peers, id)
+	peer.mu.Lock()
+	peer.removed = true
+	active := peer.active
+	supervisorCancel := peer.supervisorCancel
+	supervisorDone := peer.supervisorDone
+	lifetimeCancel := peer.lifetimeCancel
+	peer.mu.Unlock()
+	m.mu.Unlock()
+	if lifetimeCancel != nil {
+		lifetimeCancel()
+	}
+	if supervisorCancel != nil {
+		supervisorCancel()
+	}
+	if active != nil {
+		active.cancel()
+		_ = active.session.Close()
+		<-active.done
+	}
+	if supervisorDone != nil {
+		<-supervisorDone
+	}
+	peer.operations.Wait()
+	result, releases := peer.queue.CloseDeferred()
+	callbacks := releases.ReleaseDeferred()
+	m.recordTXQueueDrops(peer.metrics, result)
+	m.metrics.RetirePeer(id)
+	m.opMu.Unlock()
+	m.submitCallbacks(callbacks)
+	return nil
+}
+
+func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.SendResult {
+	if packet == nil {
+		return transport.SendResult{Status: transport.SendDroppedQueueFull, Err: transport.ErrNilPacket}
+	}
+	packetBytes := packet.Len()
+	if packet.Released() {
+		return transport.SendResult{
+			Status:         transport.SendDroppedReleased,
+			DroppedPackets: 1,
+			DroppedBytes:   packetBytes,
+			Err:            transport.ErrPacketReleased,
+		}
+	}
+
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		callbacks, _ := packet.ReleaseDeferred()
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.SendResult{Status: transport.SendDroppedClosed, DroppedPackets: 1, DroppedBytes: packetBytes, Err: transport.ErrClosed}
+	}
+	if !m.running || m.run == nil {
+		callbacks, _ := packet.ReleaseDeferred()
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.SendResult{Status: transport.SendDroppedNotRunning, DroppedPackets: 1, DroppedBytes: packetBytes, Err: transport.ErrNotRunning}
+	}
+	peer := m.peers[id]
+	if peer == nil {
+		callbacks, _ := packet.ReleaseDeferred()
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.SendResult{Status: transport.SendDroppedUnknownPeer, DroppedPackets: 1, DroppedBytes: packetBytes, Err: transport.ErrUnknownPeer}
+	}
+	epoch := m.run.epoch
+	epoch.inFlight.Add(1)
+	result, releases := peer.queue.EnqueueDeferred(packet)
+	m.mu.Unlock()
+	callbacks := releases.ReleaseDeferred()
+	m.recordTXQueueDrops(peer.metrics, result)
+	m.updateQueueGauge(peer)
+	epoch.inFlight.Done()
+	m.submitCallbacks(callbacks)
+
+	if !result.Accepted {
+		if result.Reason == transport.QueueDropAlreadyReleased {
+			return transport.SendResult{Status: transport.SendDroppedReleased, DroppedPackets: result.DroppedPackets, DroppedBytes: result.DroppedBytes, Err: transport.ErrPacketReleased}
+		}
+		return transport.SendResult{Status: transport.SendDroppedQueueFull, DroppedPackets: result.DroppedPackets, DroppedBytes: result.DroppedBytes}
+	}
+	return transport.SendResult{Status: transport.SendAccepted, DroppedPackets: result.DroppedPackets, DroppedBytes: result.DroppedBytes}
+}
+
+func (m *Manager) recordTXQueueDrops(metrics *PeerMetrics, result transport.EnqueueResult) {
+	if metrics == nil || result.DroppedPackets == 0 {
+		return
+	}
+	metrics.txQueueDrops.Add(uint64(result.DroppedPackets))
+	metrics.txQueueDropBytes.Add(uint64(result.DroppedBytes))
+}
+
+func (m *Manager) updateQueueGauge(peer *managedPeer) {
+	if peer == nil || peer.metrics == nil {
+		return
+	}
+	_, bytes, _, _ := peer.queue.Stats()
+	peer.metrics.txQueueBytes.Store(int64(bytes))
+}
+
+func (m *Manager) emitContext(ctx context.Context, event transport.Event) bool {
+	select {
+	case m.events <- event:
+		return true
+	case <-ctx.Done():
+	case <-m.closed:
+	}
+	if event.Packet != nil {
+		callbacks, _ := event.Packet.ReleaseDeferred()
+		m.submitCallbacks(callbacks)
+	}
+	return false
+}
+
+// emitSessionUp is the publication barrier for a new generation. Packet
+// workers are started only after this event enters the public FIFO, so a
+// consumer can never observe that generation's data before its Up transition.
+func (m *Manager) emitSessionUp(ctx context.Context, event transport.Event) bool {
+	if event.Type != transport.EventSessionUp {
+		return false
+	}
+	select {
+	case m.events <- event:
+		m.lifecycleMu.Lock()
+		m.lifecycleLastUp[event.PeerID] = event
+		m.lifecycleSentUp[event.PeerID] = event
+		m.lifecycleMu.Unlock()
+		return true
+	case <-ctx.Done():
+	case <-m.closed:
+	}
+	return false
+}
+
+// emitLifecycle coalesces transitions by peer so lifecycle completion never
+// depends on a public Events consumer. A pending Down is represented as an
+// idempotent Up+Down pair, allowing it to clear any older delivered generation.
+func (m *Manager) emitLifecycle(event transport.Event) bool {
+	select {
+	case <-m.closed:
+		return false
+	default:
+	}
+	m.lifecycleMu.Lock()
+	select {
+	case <-m.closed:
+		m.lifecycleMu.Unlock()
+		return false
+	default:
+	}
+	m.lifecycleSequence++
+	pending := pendingLifecycle{sequence: m.lifecycleSequence}
+	switch event.Type {
+	case transport.EventSessionUp:
+		m.lifecycleLastUp[event.PeerID] = event
+		pending.events[0] = event
+		pending.count = 1
+	case transport.EventSessionDown:
+		up, ok := m.lifecycleLastUp[event.PeerID]
+		if !ok || up.RunGeneration != event.RunGeneration || up.Generation != event.Generation {
+			up = transport.Event{
+				PeerID:        event.PeerID,
+				RunGeneration: event.RunGeneration,
+				Generation:    event.Generation,
+				Type:          transport.EventSessionUp,
+				InnerMTU:      event.InnerMTU,
+			}
+		}
+		delete(m.lifecycleLastUp, event.PeerID)
+		pending.events[0] = up
+		pending.events[1] = event
+		pending.count = 2
+	default:
+		m.lifecycleMu.Unlock()
+		return false
+	}
+	m.lifecyclePending[event.PeerID] = pending
+	m.lifecycleMu.Unlock()
+	m.signalLifecycleRunner()
+	return true
+}
+
+func (m *Manager) signalLifecycleRunner() {
+	select {
+	case m.lifecycleWake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) runLifecycleEvents() {
+	defer close(m.lifecycleDone)
+	for {
+		m.lifecycleMu.Lock()
+		var id transport.PeerID
+		var pending pendingLifecycle
+		found := false
+		for candidate, candidatePending := range m.lifecyclePending {
+			id, pending, found = candidate, candidatePending, true
+			break
+		}
+		m.lifecycleMu.Unlock()
+		if !found {
+			select {
+			case <-m.lifecycleWake:
+				continue
+			case <-m.closed:
+				return
+			}
+		}
+		start := 0
+		if pending.count == 2 {
+			m.lifecycleMu.Lock()
+			sent := m.lifecycleSentUp[id]
+			m.lifecycleMu.Unlock()
+			if sent.RunGeneration == pending.events[0].RunGeneration && sent.Generation == pending.events[0].Generation {
+				start = 1
+			}
+		}
+		for index := start; index < pending.count; index++ {
+			select {
+			case m.events <- pending.events[index]:
+			case <-m.closed:
+				return
+			}
+			m.lifecycleMu.Lock()
+			switch pending.events[index].Type {
+			case transport.EventSessionUp:
+				m.lifecycleSentUp[id] = pending.events[index]
+			case transport.EventSessionDown:
+				sent := m.lifecycleSentUp[id]
+				if sent.RunGeneration == pending.events[index].RunGeneration && sent.Generation == pending.events[index].Generation {
+					delete(m.lifecycleSentUp, id)
+				}
+			}
+			m.lifecycleMu.Unlock()
+		}
+		m.lifecycleMu.Lock()
+		if current, ok := m.lifecyclePending[id]; ok && current.sequence == pending.sequence {
+			delete(m.lifecyclePending, id)
+		}
+		m.lifecycleMu.Unlock()
+	}
+}
+
+func (m *Manager) resetLifecycleBacklog() {
+	m.lifecycleMu.Lock()
+	clear(m.lifecyclePending)
+	clear(m.lifecycleLastUp)
+	clear(m.lifecycleSentUp)
+	m.lifecycleMu.Unlock()
+}
+
+func (m *Manager) nextGeneration(id transport.PeerID) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastGeneration[id]++
+	return m.lastGeneration[id]
+}
+
+func (m *Manager) Close() error {
+	m.closeOnce.Do(func() {
+		m.closeErr = m.closeStructural()
+		close(m.closeDone)
+	})
+	<-m.closeDone
+	return m.closeErr
+}
+
+func (m *Manager) closeStructural() error {
+	m.mu.Lock()
+	m.closing = true
+	close(m.closed)
+	m.mu.Unlock()
+
+	m.opMu.Lock()
+	callbacks := m.stopLocked()
+	m.mu.Lock()
+	if m.terminal {
+		m.mu.Unlock()
+		m.opMu.Unlock()
+		m.submitCallbacks(callbacks)
+		return nil
+	}
+	m.terminal = true
+	peers := make([]*managedPeer, 0, len(m.peers))
+	for _, peer := range m.peers {
+		peers = append(peers, peer)
+	}
+	m.peers = make(map[transport.PeerID]*managedPeer)
+	m.mu.Unlock()
+	for _, peer := range peers {
+		peer.mu.Lock()
+		peer.removed = true
+		lifetimeCancel := peer.lifetimeCancel
+		peer.mu.Unlock()
+		if lifetimeCancel != nil {
+			lifetimeCancel()
+		}
+		_, releases := peer.queue.CloseDeferred()
+		callbacks.Append(releases.ReleaseDeferred())
+		m.metrics.RetirePeer(peer.id)
+	}
+	m.opMu.Unlock()
+	m.supervisors.Wait()
+	<-m.lifecycleDone
+	close(m.events)
+	m.submitCallbacks(callbacks)
+	m.callbackMu.Lock()
+	m.callbackStop = true
+	m.callbackMu.Unlock()
+	m.signalCallbackRunner()
+	return nil
+}
+
+func (m *Manager) submitCallbacks(callbacks transport.PacketReleaseCallbacks) {
+	if callbacks.Len() == 0 {
+		return
+	}
+	m.callbackMu.Lock()
+	if m.callbackStop {
+		m.callbackMu.Unlock()
+		callbacks.Run()
+		return
+	}
+	m.callbackQueue = append(m.callbackQueue, callbacks)
+	m.callbackMu.Unlock()
+	m.signalCallbackRunner()
+}
+
+func (m *Manager) signalCallbackRunner() {
+	select {
+	case m.callbackWake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) runReleaseCallbacks() {
+	defer close(m.callbackDone)
+	for {
+		m.callbackMu.Lock()
+		if len(m.callbackQueue) != 0 {
+			callbacks := m.callbackQueue[0]
+			m.callbackQueue[0] = transport.PacketReleaseCallbacks{}
+			if len(m.callbackQueue) == 1 {
+				m.callbackQueue = nil
+			} else {
+				m.callbackQueue = m.callbackQueue[1:]
+			}
+			m.callbackMu.Unlock()
+			callbacks.Run()
+			continue
+		}
+		stopped := m.callbackStop
+		m.callbackMu.Unlock()
+		if stopped {
+			return
+		}
+		<-m.callbackWake
+	}
+}

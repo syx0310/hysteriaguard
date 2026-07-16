@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: MIT
+
+package hysteria
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	quic "github.com/apernet/quic-go"
+	quiccongestion "github.com/apernet/quic-go/congestion"
+
+	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/congestion"
+	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/bbr"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
+	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+)
+
+var (
+	ErrDuplicateSessionRejected = errors.New("duplicate peer session rejected")
+	ErrSessionNoLongerCurrent   = errors.New("session no longer belongs to the active manager run")
+)
+
+// The catalog-derived share bounds queued payload bytes across active sessions.
+// PacketQueue separately accounts backing-buffer storage so short packets from
+// a maximum-size pool cannot bypass the actual memory budget.
+const maximumAggregateSessionInboundQueueBytes = config.MaxPeers * transport.MaxInnerPacketSize
+
+type activeSession struct {
+	manager *Manager
+	run     *managerRun
+	peer    *managedPeer
+	session *session.Session
+	spec    config.ResolvedPeer
+	server  bool
+
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	generation  uint64
+	verifiedMTU int
+	innerMTU    atomic.Int64
+	rxQueue     *transport.PacketQueue
+	policer     *congestion.Policer
+	capsules    *connectip.CapsuleState
+	reprobe     chan struct{}
+	workers     sync.WaitGroup
+	setupCtx    context.Context
+}
+
+func (m *Manager) runDialSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session) (bool, error) {
+	setup := peer.tryAcquireSetup()
+	if setup == nil {
+		_ = connected.Close()
+		return false, ErrPeerSessionSetupBusy
+	}
+	return m.runManagedSession(ctx, run, peer, connected, false, setup)
+}
+
+func (m *Manager) runAcceptedSession(ctx context.Context, run *managerRun, peer *managedPeer, accepted *session.Session, setup *peerSetupLease) {
+	active, err := m.runManagedSession(ctx, run, peer, accepted, true, setup)
+	if err != nil && ctx.Err() == nil && run.ctx.Err() == nil {
+		peer.metrics.sessionFailures.Add(1)
+		m.logger.Warn("accepted QUIC peer session failed",
+			"peer_id", encodeTransportPeerID(peer.id),
+			"role", config.RoleAccept,
+			"active", active,
+			"error", err,
+		)
+	}
+}
+
+func (m *Manager) runManagedSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session, server bool, setup *peerSetupLease) (bool, error) {
+	if setup == nil {
+		if connected != nil {
+			_ = connected.Close()
+		}
+		return false, ErrPeerSessionSetupBusy
+	}
+	if connected == nil {
+		setup.release()
+		return false, errors.New("nil CONNECT-IP session")
+	}
+	setupHeld := true
+	defer func() {
+		if setupHeld {
+			setup.release()
+		}
+	}()
+	prepared, err := m.prepareActiveSession(ctx, run, peer, connected, server)
+	if err != nil {
+		_ = connected.Close()
+		return false, err
+	}
+	if err := m.installActiveSession(prepared); err != nil {
+		_, releases := prepared.rxQueue.CloseDeferred()
+		m.submitCallbacks(releases.ReleaseDeferred())
+		_ = connected.Close()
+		return false, err
+	}
+	setup.release()
+	setupHeld = false
+	return true, m.serveActiveSession(prepared)
+}
+
+func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session, server bool) (*activeSession, error) {
+	if err := ValidateDatagramState(connected.ConnectionState()); err != nil {
+		return nil, err
+	}
+	peer.mu.Lock()
+	spec := peer.spec
+	removed := peer.removed
+	peer.mu.Unlock()
+	if removed {
+		return nil, transport.ErrUnknownPeer
+	}
+	expectedRole := config.RoleDial
+	if server {
+		expectedRole = config.RoleAccept
+	}
+	if spec.Role() != expectedRole {
+		return nil, fmt.Errorf("peer role changed during session setup")
+	}
+	probeConfig, err := m.pathMTUConfig(run, connected)
+	if err != nil {
+		return nil, err
+	}
+	result, probeErr := m.discoverPathMTU(ctx, connected, probeConfig)
+	if probeErr != nil && !(errors.Is(probeErr, pmtu.ErrProbeBudgetExhausted) && result.InnerMTU >= pmtu.MinimumIPv6InnerMTU) {
+		return nil, probeErr
+	}
+	if probeErr != nil {
+		m.logger.Warn("using partial path MTU discovery result",
+			"peer_id", encodeTransportPeerID(peer.id),
+			"inner_mtu", result.InnerMTU,
+			"probes", result.Probes,
+			"error", probeErr,
+		)
+	}
+	sizeError, err := connected.CurrentDatagramSizeError()
+	if err != nil {
+		return nil, fmt.Errorf("query QUIC datagram ceiling: %w", err)
+	}
+	outerPacketSize := connected.ProbeOuterPacketCeiling(sizeError)
+	if outerPacketSize < int(quiccongestion.MinInitialPacketSize) || outerPacketSize > int(quiccongestion.MaxPacketBufferSize) {
+		return nil, fmt.Errorf("QUIC outer packet estimate %d is outside controller bounds", outerPacketSize)
+	}
+	selection, err := selectSessionCongestion(spec, connected, server, run.spec.transport.IgnoreClientBandwidth())
+	if err != nil {
+		return nil, err
+	}
+	if _, err := congestion.Install(connected.QUICConn(), congestion.ControllerConfig{
+		Selection:               selection,
+		BBRProfile:              bbr.Profile(spec.BBRProfile()),
+		InstallState:            congestion.InstallStateFreshDefaultReno,
+		CurrentMaxDatagramSize:  quiccongestion.ByteCount(outerPacketSize),
+		DisableLossCompensation: spec.DisableLossCompensation(),
+	}); err != nil {
+		return nil, fmt.Errorf("install congestion controller: %w", err)
+	}
+	capsules, err := newPeerCapsuleState(run.limits.Capsule, spec)
+	if err != nil {
+		return nil, err
+	}
+	capsuleContext, cancelCapsules := context.WithTimeout(ctx, run.spec.transport.HandshakeTimeout())
+	err = sendStaticCapsules(capsuleContext, connected, spec)
+	cancelCapsules()
+	if err != nil {
+		return nil, err
+	}
+	inboundQueueBytes, err := sessionInboundQueueLimit(run)
+	if err != nil {
+		return nil, err
+	}
+	rxQueue, err := transport.NewPacketQueue(inboundQueueBytes)
+	if err != nil {
+		return nil, err
+	}
+	policer, err := newPeerPolicer(spec.MaxRx(), inboundQueueBytes, result.InnerMTU, m.options.Clock())
+	if err != nil {
+		_, releases := rxQueue.CloseDeferred()
+		m.submitCallbacks(releases.ReleaseDeferred())
+		return nil, err
+	}
+	return &activeSession{
+		manager:     m,
+		run:         run,
+		peer:        peer,
+		session:     connected,
+		spec:        spec,
+		server:      server,
+		done:        make(chan struct{}),
+		rxQueue:     rxQueue,
+		policer:     policer,
+		capsules:    capsules,
+		verifiedMTU: result.InnerMTU,
+		reprobe:     make(chan struct{}, 1),
+		setupCtx:    ctx,
+	}, nil
+}
+
+func sessionInboundQueueLimit(run *managerRun) (int, error) {
+	if run == nil || run.spec == nil || len(run.spec.peers) == 0 {
+		return 0, fmt.Errorf("%w: empty runtime peer catalog", ErrInvalidManagerConfig)
+	}
+	limit := run.spec.transport.InboundQueueBytes()
+	share := maximumAggregateSessionInboundQueueBytes / len(run.spec.peers)
+	if limit > share {
+		limit = share
+	}
+	if limit < run.device.MaxInnerPacketSize {
+		return 0, fmt.Errorf("%w: derived inbound queue cannot retain one run packet buffer", ErrInvalidManagerConfig)
+	}
+	return limit, nil
+}
+
+func (m *Manager) pathMTUConfig(run *managerRun, connected *session.Session) (pmtu.Config, error) {
+	maximum := run.device.MaxInnerPacketSize
+	if probeMaximum := connected.MaximumProbeInnerPacketSize(); maximum > probeMaximum {
+		maximum = probeMaximum
+	}
+	if maximum < pmtu.MinimumIPv6InnerMTU {
+		return pmtu.Config{}, pmtu.ErrMinimumMTUUnavailable
+	}
+	probeConfig := m.options.PMTUConfig
+	if probeConfig == (pmtu.Config{}) {
+		probeConfig = pmtu.DefaultConfig()
+		probeConfig.MaximumInnerMTU = maximum
+	} else if probeConfig.MaximumInnerMTU > maximum {
+		probeConfig.MaximumInnerMTU = maximum
+	}
+	if probeConfig.MinimumInnerMTU > probeConfig.MaximumInnerMTU {
+		return pmtu.Config{}, pmtu.ErrMinimumMTUUnavailable
+	}
+	return probeConfig, probeConfig.Validate()
+}
+
+func selectSessionCongestion(spec config.ResolvedPeer, connected *session.Session, server bool, ignoreClientBandwidth bool) (congestion.Selection, error) {
+	fallback, err := congestion.ParseFallback(spec.FallbackCongestion())
+	if err != nil {
+		return congestion.Selection{}, err
+	}
+	if server {
+		decision, err := congestion.SelectServer(
+			connected.Request().ReceiveBandwidth,
+			spec.MaxTx(),
+			spec.MaxRx(),
+			ignoreClientBandwidth,
+			fallback,
+		)
+		return decision.TX, err
+	}
+	response := connected.Response().ReceiveBandwidth
+	return congestion.SelectClient(spec.MaxTx(), congestion.ReceiveAdvertisement{
+		Auto:  response.Auto,
+		Limit: response.BytesPerSecond,
+	}, fallback)
+}
+
+func newPeerPolicer(rate uint64, queueBytes, innerMTU int, now time.Time) (*congestion.Policer, error) {
+	if rate == 0 {
+		return congestion.NewPolicer(0, 0, now)
+	}
+	burst := uint64(queueBytes)
+	if burst > rate {
+		burst = rate
+	}
+	if burst < uint64(innerMTU) {
+		burst = uint64(innerMTU)
+	}
+	return congestion.NewPolicer(rate, burst, now)
+}
+
+func (m *Manager) installActiveSession(active *activeSession) error {
+	peer := active.peer
+	peer.installMu.Lock()
+	defer peer.installMu.Unlock()
+
+	peer.mu.Lock()
+	if peer.removed {
+		peer.mu.Unlock()
+		return transport.ErrUnknownPeer
+	}
+	old := peer.active
+	policy := peer.spec.DuplicateSessionPolicy()
+	peer.mu.Unlock()
+	if old != nil {
+		if policy == "reject-new" {
+			return ErrDuplicateSessionRejected
+		}
+		old.cancel()
+		_ = old.session.Close()
+		<-old.done
+	}
+	if !m.runIsCurrent(active.run) {
+		return ErrSessionNoLongerCurrent
+	}
+	active.ctx, active.cancel = context.WithCancel(active.setupCtx)
+	active.generation = m.nextGeneration(peer.id)
+	active.innerMTU.Store(int64(active.verifiedMTU))
+	peer.mu.Lock()
+	if peer.removed {
+		peer.mu.Unlock()
+		active.cancel()
+		return transport.ErrUnknownPeer
+	}
+	peer.active = active
+	peer.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) runIsCurrent(run *managerRun) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running && m.run == run && !m.closing && !m.terminal
+}
+
+func (m *Manager) serveActiveSession(active *activeSession) error {
+	defer close(active.done)
+	mtu := int(active.innerMTU.Load())
+	if mtu < pmtu.MinimumIPv6InnerMTU {
+		active.cancel()
+		_ = active.session.Close()
+		m.clearActiveSession(active)
+		return pmtu.ErrMinimumMTUUnavailable
+	}
+	active.peer.metrics.sessionStarts.Add(1)
+	active.peer.metrics.active.Store(true)
+	active.peer.metrics.innerMTU.Store(int64(mtu))
+	if !m.emitSessionUp(active.ctx, transport.Event{
+		PeerID:        active.peer.id,
+		RunGeneration: active.run.device.RunGeneration,
+		Generation:    active.generation,
+		Type:          transport.EventSessionUp,
+		InnerMTU:      mtu,
+	}) {
+		active.cancel()
+	}
+	if active.ctx.Err() == nil {
+		m.emitContext(active.ctx, transport.Event{
+			PeerID:        active.peer.id,
+			RunGeneration: active.run.device.RunGeneration,
+			Generation:    active.generation,
+			Type:          transport.EventPathMTUChanged,
+			InnerMTU:      mtu,
+		})
+	}
+
+	active.startWorker(active.sendPackets)
+	active.startWorker(active.receivePackets)
+	active.startWorker(active.dispatchPackets)
+	active.startWorker(active.receiveCapsules)
+	active.startWorker(active.collectQUICStats)
+	active.startWorker(active.reprobePathMTU)
+	select {
+	case <-active.session.Done():
+	case <-active.ctx.Done():
+	}
+	active.cancel()
+	_ = active.session.Close()
+	_, releases := active.rxQueue.CloseDeferred()
+	callbacks := releases.ReleaseDeferred()
+	active.workers.Wait()
+	m.clearActiveSession(active)
+	active.peer.metrics.active.Store(false)
+	active.peer.metrics.innerMTU.Store(0)
+	active.peer.metrics.rttNanos.Store(0)
+	active.peer.metrics.rxQueueBytes.Store(0)
+	m.emitLifecycle(transport.Event{
+		PeerID:        active.peer.id,
+		RunGeneration: active.run.device.RunGeneration,
+		Generation:    active.generation,
+		Type:          transport.EventSessionDown,
+		Err:           active.session.Err(),
+		InnerMTU:      mtu,
+	})
+	m.submitCallbacks(callbacks)
+	return active.session.Err()
+}
+
+func (a *activeSession) startWorker(worker func()) {
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		worker()
+	}()
+}
+
+func (m *Manager) clearActiveSession(active *activeSession) {
+	active.peer.mu.Lock()
+	if active.peer.active == active {
+		active.peer.active = nil
+	}
+	active.peer.mu.Unlock()
+}
+
+func (a *activeSession) current() bool {
+	a.peer.mu.Lock()
+	defer a.peer.mu.Unlock()
+	return !a.peer.removed && a.peer.active == a
+}
+
+func (a *activeSession) sendPackets() {
+	for {
+		packet, ok := a.peer.queue.Dequeue(a.ctx)
+		if !ok {
+			return
+		}
+		a.manager.updateQueueGauge(a.peer)
+		if a.ctx.Err() != nil || !a.current() {
+			a.requeueOutbound(packet)
+			return
+		}
+		mtu := int(a.innerMTU.Load())
+		if packet.Len() > mtu {
+			a.emitOutboundTooLarge(packet, mtu, false)
+			continue
+		}
+		err := a.session.SendPacket(a.ctx, packet.Bytes())
+		if err == nil {
+			a.peer.metrics.txPackets.Add(1)
+			a.peer.metrics.txBytes.Add(uint64(packet.Len()))
+			callbacks, _ := packet.ReleaseDeferred()
+			a.manager.submitCallbacks(callbacks)
+			continue
+		}
+		var tooLarge *quic.DatagramTooLargeError
+		if errors.As(err, &tooLarge) {
+			a.peer.metrics.quicDrops.Add(1)
+			ceiling := a.session.ProbeInnerPacketCeiling(tooLarge)
+			if ceiling <= 0 || ceiling > mtu {
+				ceiling = mtu
+			}
+			a.lowerMTU(ceiling)
+			a.emitOutboundTooLarge(packet, ceiling, true)
+			if ceiling < pmtu.MinimumIPv6InnerMTU {
+				_ = a.session.Close()
+				return
+			}
+			continue
+		}
+		a.requeueOutbound(packet)
+		_ = a.session.Close()
+		return
+	}
+}
+
+func (a *activeSession) requeueOutbound(packet *transport.Packet) {
+	result, releases := a.peer.queue.EnqueueDeferred(packet)
+	callbacks := releases.ReleaseDeferred()
+	a.manager.recordTXQueueDrops(a.peer.metrics, result)
+	a.manager.updateQueueGauge(a.peer)
+	a.manager.submitCallbacks(callbacks)
+}
+
+func (a *activeSession) lowerMTU(ceiling int) {
+	for {
+		old := a.innerMTU.Load()
+		if int64(ceiling) >= old || a.innerMTU.CompareAndSwap(old, int64(ceiling)) {
+			break
+		}
+	}
+	a.peer.metrics.innerMTU.Store(a.innerMTU.Load())
+}
+
+func (a *activeSession) emitOutboundTooLarge(packet *transport.Packet, mtu int, includePathEvent bool) {
+	if includePathEvent {
+		a.manager.emitContext(a.ctx, transport.Event{
+			PeerID:        a.peer.id,
+			RunGeneration: a.run.device.RunGeneration,
+			Generation:    a.generation,
+			Type:          transport.EventPathMTUChanged,
+			InnerMTU:      mtu,
+		})
+	}
+	a.manager.emitContext(a.ctx, transport.Event{
+		PeerID:        a.peer.id,
+		RunGeneration: a.run.device.RunGeneration,
+		Generation:    a.generation,
+		Type:          transport.EventOutboundPacketTooLarge,
+		Packet:        packet,
+		InnerMTU:      mtu,
+	})
+}
+
+func (a *activeSession) receivePackets() {
+	for {
+		data, err := a.session.ReceivePacket(a.ctx)
+		if err != nil {
+			if a.ctx.Err() == nil {
+				_ = a.session.Close()
+			}
+			return
+		}
+		if len(data) > int(a.innerMTU.Load()) || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
+			a.peer.metrics.quicDrops.Add(1)
+			continue
+		}
+		packet, err := a.run.pool.Copy(data)
+		if err != nil {
+			a.peer.metrics.quicDrops.Add(1)
+			continue
+		}
+		result, releases := a.rxQueue.EnqueueDeferred(packet)
+		callbacks := releases.ReleaseDeferred()
+		if result.DroppedPackets != 0 {
+			a.peer.metrics.rxQueueDrops.Add(uint64(result.DroppedPackets))
+			a.peer.metrics.rxQueueDropBytes.Add(uint64(result.DroppedBytes))
+		}
+		_, bytes, _, _ := a.rxQueue.Stats()
+		a.peer.metrics.rxQueueBytes.Store(int64(bytes))
+		a.manager.submitCallbacks(callbacks)
+		if !result.Accepted {
+			return
+		}
+	}
+}
+
+func (a *activeSession) dispatchPackets() {
+	for {
+		packet, ok := a.rxQueue.Dequeue(a.ctx)
+		if !ok {
+			return
+		}
+		_, bytes, _, _ := a.rxQueue.Stats()
+		a.peer.metrics.rxQueueBytes.Store(int64(bytes))
+		if !a.current() {
+			callbacks, _ := packet.ReleaseDeferred()
+			a.manager.submitCallbacks(callbacks)
+			continue
+		}
+		if a.manager.emitContext(a.ctx, transport.Event{
+			PeerID:        a.peer.id,
+			RunGeneration: a.run.device.RunGeneration,
+			Generation:    a.generation,
+			Type:          transport.EventPacket,
+			Packet:        packet,
+		}) {
+			a.peer.metrics.rxPackets.Add(1)
+			a.peer.metrics.rxBytes.Add(uint64(packet.Len()))
+		}
+	}
+}
+
+func (a *activeSession) receiveCapsules() {
+	addressAssignmentSeen := false
+	routeAdvertisementSeen := false
+	for {
+		capsule, err := a.session.ReceiveCapsule(a.ctx)
+		if err != nil {
+			return
+		}
+		if !dynamicCapsuleAllowed(a.spec, capsule, addressAssignmentSeen, routeAdvertisementSeen) {
+			_ = a.session.Close()
+			return
+		}
+		// Capsule state is session-local metadata. It never mutates RawDevice's
+		// static source or destination routing policy.
+		if err := a.capsules.Apply(capsule); err != nil {
+			_ = a.session.Close()
+			return
+		}
+		switch capsule.(type) {
+		case *connectip.AddressAssign:
+			addressAssignmentSeen = true
+		case *connectip.RouteAdvertisement:
+			routeAdvertisementSeen = true
+		}
+		request, ok := capsule.(*connectip.AddressRequest)
+		if !ok {
+			continue
+		}
+		response := &connectip.AddressAssign{Addresses: make([]connectip.Address, len(request.Addresses))}
+		copy(response.Addresses, request.Addresses)
+		if err := a.session.SendCapsule(a.ctx, response); err != nil {
+			_ = a.session.Close()
+			return
+		}
+	}
+}
+
+func dynamicCapsuleAllowed(spec config.ResolvedPeer, capsule connectip.Capsule, addressAssignmentSeen, routeAdvertisementSeen bool) bool {
+	switch capsule.(type) {
+	case *connectip.AddressAssign:
+		return !addressAssignmentSeen || spec.AcceptDynamicAddressCapsules()
+	case *connectip.AddressRequest:
+		return spec.AcceptDynamicAddressCapsules()
+	case *connectip.RouteAdvertisement:
+		return !routeAdvertisementSeen || spec.AcceptDynamicRouteCapsules()
+	default:
+		return true
+	}
+}
+
+func (a *activeSession) collectQUICStats() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var maximumPacketsLost, maximumBytesLost uint64
+	defer func() {
+		stats := a.session.QUICConn().ConnectionStats()
+		if stats.PacketsLost > maximumPacketsLost {
+			maximumPacketsLost = stats.PacketsLost
+		}
+		if stats.BytesLost > maximumBytesLost {
+			maximumBytesLost = stats.BytesLost
+		}
+		a.peer.metrics.packetsLost.Add(maximumPacketsLost)
+		a.peer.metrics.bytesLost.Add(maximumBytesLost)
+	}()
+	for {
+		select {
+		case <-ticker.C:
+			stats := a.session.QUICConn().ConnectionStats()
+			a.peer.metrics.rttNanos.Store(stats.SmoothedRTT.Nanoseconds())
+			if stats.PacketsLost > maximumPacketsLost {
+				maximumPacketsLost = stats.PacketsLost
+			}
+			if stats.BytesLost > maximumBytesLost {
+				maximumBytesLost = stats.BytesLost
+			}
+		case <-a.ctx.Done():
+			return
+		}
+	}
+}
+
+func (a *activeSession) reprobePathMTU() {
+	ticker := time.NewTicker(a.manager.options.ReprobeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+		case <-a.reprobe:
+		case <-a.ctx.Done():
+			return
+		}
+		a.performReprobe()
+	}
+}
+
+func (a *activeSession) performReprobe() {
+	probeConfig, err := a.manager.pathMTUConfig(a.run, a.session)
+	if err != nil {
+		return
+	}
+	result, err := a.manager.discoverPathMTU(a.ctx, a.session, probeConfig)
+	if err != nil && !(errors.Is(err, pmtu.ErrProbeBudgetExhausted) && result.InnerMTU >= pmtu.MinimumIPv6InnerMTU) {
+		if errors.Is(err, pmtu.ErrMinimumMTUUnavailable) {
+			_ = a.session.Close()
+		}
+		return
+	}
+	if !a.current() {
+		return
+	}
+	for {
+		old := a.innerMTU.Load()
+		if int64(result.InnerMTU) <= old {
+			return
+		}
+		if a.innerMTU.CompareAndSwap(old, int64(result.InnerMTU)) {
+			break
+		}
+	}
+	a.peer.metrics.innerMTU.Store(int64(result.InnerMTU))
+	a.manager.emitContext(a.ctx, transport.Event{
+		PeerID:        a.peer.id,
+		RunGeneration: a.run.device.RunGeneration,
+		Generation:    a.generation,
+		Type:          transport.EventPathMTUChanged,
+		InnerMTU:      result.InnerMTU,
+	})
+}
+
+func (m *Manager) ReprobePeer(id transport.PeerID) error {
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		m.mu.Unlock()
+		return transport.ErrClosed
+	}
+	peer := m.peers[id]
+	m.mu.Unlock()
+	if peer == nil {
+		return transport.ErrUnknownPeer
+	}
+	peer.mu.Lock()
+	active := peer.active
+	peer.mu.Unlock()
+	if active == nil {
+		return transport.ErrNotRunning
+	}
+	select {
+	case active.reprobe <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func newPeerCapsuleState(limits connectip.CapsuleLimits, spec config.ResolvedPeer) (*connectip.CapsuleState, error) {
+	return connectip.NewCapsuleState(limits, connectip.CapsulePolicy{
+		EnforceAssignedPrefixes:  true,
+		AssignedPrefixCeiling:    spec.AssignedByPeer(),
+		EnforceRequestedPrefixes: true,
+		RequestedPrefixCeiling:   spec.AssignedToPeer(),
+		EnforceRoutes:            true,
+		RouteCeiling:             prefixesToRoutes(spec.RoutesByPeer()),
+	})
+}
+
+func sendStaticCapsules(ctx context.Context, connected *session.Session, spec config.ResolvedPeer) error {
+	if prefixes := spec.AssignedToPeer(); len(prefixes) != 0 {
+		addresses := make([]connectip.Address, len(prefixes))
+		for index, prefix := range prefixes {
+			addresses[index] = connectip.Address{Prefix: prefix}
+		}
+		if err := connected.SendCapsule(ctx, &connectip.AddressAssign{Addresses: addresses}); err != nil {
+			return fmt.Errorf("send static address assignment: %w", err)
+		}
+	}
+	if routes := prefixesToRoutes(spec.RoutesToPeer()); len(routes) != 0 {
+		if err := connected.SendCapsule(ctx, &connectip.RouteAdvertisement{Routes: routes}); err != nil {
+			return fmt.Errorf("send static route advertisement: %w", err)
+		}
+	}
+	return nil
+}
+
+func prefixesToRoutes(prefixes []netip.Prefix) []connectip.Route {
+	routes := make([]connectip.Route, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		start, end, ok := prefixRange(prefix)
+		if ok {
+			routes = append(routes, connectip.Route{Start: start, End: end})
+		}
+	}
+	sort.Slice(routes, func(first, second int) bool {
+		firstVersion, secondVersion := 6, 6
+		if routes[first].Start.Is4() {
+			firstVersion = 4
+		}
+		if routes[second].Start.Is4() {
+			secondVersion = 4
+		}
+		if firstVersion != secondVersion {
+			return firstVersion < secondVersion
+		}
+		return routes[first].Start.Compare(routes[second].Start) < 0
+	})
+	merged := routes[:0]
+	for _, route := range routes {
+		if len(merged) == 0 || merged[len(merged)-1].Start.BitLen() != route.Start.BitLen() {
+			merged = append(merged, route)
+			continue
+		}
+		last := &merged[len(merged)-1]
+		overlaps := route.Start.Compare(last.End) <= 0
+		adjacent := last.End.Next().IsValid() && last.End.Next() == route.Start
+		if !overlaps && !adjacent {
+			merged = append(merged, route)
+			continue
+		}
+		if route.End.Compare(last.End) > 0 {
+			last.End = route.End
+		}
+	}
+	return merged
+}
+
+func prefixRange(prefix netip.Prefix) (netip.Addr, netip.Addr, bool) {
+	if !prefix.IsValid() || prefix.Addr().Zone() != "" {
+		return netip.Addr{}, netip.Addr{}, false
+	}
+	prefix = prefix.Masked()
+	start := prefix.Addr()
+	bytes := append([]byte(nil), start.AsSlice()...)
+	for bit := prefix.Bits(); bit < len(bytes)*8; bit++ {
+		bytes[bit/8] |= byte(1 << (7 - bit%8))
+	}
+	end, ok := netip.AddrFromSlice(bytes)
+	return start, end, ok
+}
