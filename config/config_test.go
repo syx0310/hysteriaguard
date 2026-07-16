@@ -36,6 +36,7 @@ AuthProfile = "masquerade-token"
 Token = "env:HG_TOKEN"
 AllowedIPs = ["10.1.0.0/16"]
 SourceIPs = ["10.2.0.0/16"]
+RoutesToPeer = ["10.0.0.0/8"]
 MaxTx = "80 Mbps"
 
 [[Peer]]

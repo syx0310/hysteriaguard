@@ -169,12 +169,12 @@ func TestBrutalConcurrentEventsAndMetrics(t *testing.T) {
 }
 
 func TestNewBrutalSenderRejectsInvalidRate(t *testing.T) {
-	for _, rate := range []uint64{0, maxTargetBytesPerSecond + 1, 1 << 63, ^uint64(0)} {
+	for _, rate := range []uint64{0, MaxTargetBytesPerSecond + 1, 1 << 63, ^uint64(0)} {
 		if _, err := NewBrutalSender(rate, false); err == nil {
 			t.Errorf("accepted invalid rate %d", rate)
 		}
 	}
-	sender, err := NewBrutalSender(maxTargetBytesPerSecond, false)
+	sender, err := NewBrutalSender(MaxTargetBytesPerSecond, false)
 	if err != nil {
 		t.Fatalf("rejected maximum safe rate: %v", err)
 	}

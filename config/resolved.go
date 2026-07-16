@@ -300,6 +300,8 @@ type ResolvedPeer struct {
 	routesByPeer                 []netip.Prefix
 	acceptDynamicAddressCapsules bool
 	acceptDynamicRouteCapsules   bool
+	allowLinkLocal               bool
+	allowUninspectableFragments  bool
 	maxTx                        uint64
 	maxRx                        uint64
 	fallbackCongestion           string
@@ -328,6 +330,8 @@ func (p ResolvedPeer) ReconnectMax() time.Duration        { return p.reconnectMa
 func (p ResolvedPeer) DuplicateSessionPolicy() string     { return p.duplicateSessionPolicy }
 func (p ResolvedPeer) AcceptDynamicAddressCapsules() bool { return p.acceptDynamicAddressCapsules }
 func (p ResolvedPeer) AcceptDynamicRouteCapsules() bool   { return p.acceptDynamicRouteCapsules }
+func (p ResolvedPeer) AllowLinkLocal() bool               { return p.allowLinkLocal }
+func (p ResolvedPeer) AllowUninspectableFragments() bool  { return p.allowUninspectableFragments }
 func (p ResolvedPeer) AllowedIPs() []netip.Prefix         { return slicesClone(p.allowedIPs) }
 func (p ResolvedPeer) SourceIPs() []netip.Prefix          { return slicesClone(p.sourceIPs) }
 func (p ResolvedPeer) AssignedToPeer() []netip.Prefix     { return slicesClone(p.assignedToPeer) }
@@ -653,6 +657,8 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 			routesByPeer:                 mustParsePrefixes(peer.RoutesByPeer),
 			acceptDynamicAddressCapsules: peer.AcceptDynamicAddressCapsules,
 			acceptDynamicRouteCapsules:   peer.AcceptDynamicRouteCapsules,
+			allowLinkLocal:               peer.AllowLinkLocal,
+			allowUninspectableFragments:  peer.AllowUninspectableFragments,
 			maxTx:                        uint64(peer.MaxTx),
 			maxRx:                        uint64(peer.MaxRx),
 			fallbackCongestion:           peer.FallbackCongestion,

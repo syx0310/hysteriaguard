@@ -22,7 +22,9 @@ const (
 	minSampleCount             = 50
 	minAckRate                 = 0.8
 	congestionWindowMultiplier = 2
-	maxTargetBytesPerSecond    = uint64(1<<63-1) / 5 * 4
+	// MaxTargetBytesPerSecond keeps loss-compensated pacing within quic-go's
+	// signed ByteCount range at Brutal's minimum ACK rate.
+	MaxTargetBytesPerSecond = uint64(1<<63-1) / 5 * 4
 
 	debugEnv           = "HYSTERIA_BRUTAL_DEBUG"
 	debugPrintInterval = 2
@@ -68,8 +70,8 @@ type Stats struct {
 // NewBrutalSender creates a Hysteria v2.10 Brutal sender. The target is in
 // bytes per second and must fit quic-go's signed ByteCount.
 func NewBrutalSender(bps uint64, disableLossCompensation bool) (*BrutalSender, error) {
-	if bps == 0 || bps > maxTargetBytesPerSecond {
-		return nil, fmt.Errorf("Brutal bandwidth must be between 1 and %d bytes/s", maxTargetBytesPerSecond)
+	if bps == 0 || bps > MaxTargetBytesPerSecond {
+		return nil, fmt.Errorf("Brutal bandwidth must be between 1 and %d bytes/s", MaxTargetBytesPerSecond)
 	}
 	debug, _ := strconv.ParseBool(os.Getenv(debugEnv))
 	bs := &BrutalSender{

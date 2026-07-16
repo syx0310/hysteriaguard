@@ -547,13 +547,15 @@ ServerName = "server.example"
 SPKIPin = %q
 Token = "env:ROUND_TRIP_TOKEN"
 AllowedIPs = ["10.1.0.0/16"]
-SourceIPs = ["10.2.0.0/16"]
+SourceIPs = ["10.2.0.0/16", "10.3.0.0/16"]
 AssignedToPeer = ["10.3.0.1/32"]
 AssignedByPeer = ["10.4.0.1/32"]
 RoutesToPeer = ["10.5.0.0/16"]
 RoutesByPeer = ["10.6.0.0/16"]
 AcceptDynamicAddressCapsules = true
 AcceptDynamicRouteCapsules = true
+AllowLinkLocal = true
+AllowUninspectableFragments = true
 MaxTx = "80 Mbps"
 MaxRx = "40 Mbps"
 `, peerID(7), peerID(8), testSPKIPin(8))
@@ -585,7 +587,8 @@ MaxRx = "40 Mbps"
 	}
 	peer := resolved.Peers()[0]
 	if len(peer.AssignedToPeer()) != 1 || len(peer.AssignedByPeer()) != 1 || len(peer.RoutesToPeer()) != 1 ||
-		len(peer.RoutesByPeer()) != 1 || !peer.AcceptDynamicAddressCapsules() || !peer.AcceptDynamicRouteCapsules() {
+		len(peer.RoutesByPeer()) != 1 || !peer.AcceptDynamicAddressCapsules() || !peer.AcceptDynamicRouteCapsules() ||
+		!peer.AllowLinkLocal() || !peer.AllowUninspectableFragments() {
 		t.Fatalf("directional capsule fields were lost: %v", peer)
 	}
 	if _, err := Load([]byte(data + "\nAssignedIPs = [\"192.0.2.1/32\"]\n")); err == nil {
@@ -693,18 +696,24 @@ func TestSchemaRejectsDuplicateRoutesKeepAliveAndNonNumericPorts(t *testing.T) {
 	if err := overlapping.NormalizeAndValidate(); err != nil {
 		t.Fatalf("longest-prefix route overlap was rejected: %v", err)
 	}
+	duplicateRoutesToPeer := cloneConfig(base)
+	duplicateRoutesToPeer.Peers[0].RoutesToPeer = []string{"192.0.2.0/24"}
+	duplicateRoutesToPeer.Peers[1].RoutesToPeer = []string{"192.0.2.0/24"}
+	if err := duplicateRoutesToPeer.NormalizeAndValidate(); err != nil {
+		t.Fatalf("same route advertised to multiple peers was rejected: %v", err)
+	}
 	for name, mutate := range map[string]func(*Config){
 		"AllowedIPs": func(c *Config) { c.Peers[1].AllowedIPs = append([]string(nil), c.Peers[0].AllowedIPs...) },
-		"RoutesToPeer": func(c *Config) {
-			c.Peers[0].RoutesToPeer = []string{"192.0.2.0/24"}
-			c.Peers[1].RoutesToPeer = []string{"192.0.2.0/24"}
-		},
 		"RoutesByPeer": func(c *Config) {
 			c.Peers[0].RoutesByPeer = []string{"198.51.100.0/24"}
 			c.Peers[1].RoutesByPeer = []string{"198.51.100.0/24"}
 		},
 		"assigned address": func(c *Config) {
+			c.Peers[0].SourceIPs = []string{"203.0.113.0/24"}
+			c.Peers[0].RoutesToPeer = []string{"0.0.0.0/0"}
 			c.Peers[0].AssignedToPeer = []string{"203.0.113.1/32"}
+			c.Peers[1].SourceIPs = []string{"203.0.113.0/24"}
+			c.Peers[1].RoutesToPeer = []string{"0.0.0.0/0"}
 			c.Peers[1].AssignedByPeer = []string{"203.0.113.1/32"}
 		},
 	} {

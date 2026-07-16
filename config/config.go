@@ -23,6 +23,9 @@ import (
 	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
+
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/session"
 )
 
 const (
@@ -39,12 +42,16 @@ const (
 	MaxPrefixesPerPeer             = 4096
 	MaxTotalPolicyPrefixes         = 16_384
 	MaxInterfaceAddresses          = 256
+	MinMTU                         = 1280
+	MaxMTU                         = session.AbsoluteMaxPacketBytes
 	MaxQueueBytes                  = 64 << 20
-	MaxConfiguredCapsuleBytes      = 1 << 20
-	MaxUnauthenticatedConnections  = 4096
-	MaxAuthAttemptsPerSecond       = 100_000
-	MaxAuthBurst                   = 100_000
-	MaxSocketBufferBytes           = 64 << 20
+	// MaxTotalPeerQueueBytes bounds aggregate peer-owned TX backing storage.
+	MaxTotalPeerQueueBytes        = 256 << 20
+	MaxConfiguredCapsuleBytes     = 1 << 20
+	MaxUnauthenticatedConnections = 4096
+	MaxAuthAttemptsPerSecond      = 100_000
+	MaxAuthBurst                  = 100_000
+	MaxSocketBufferBytes          = 64 << 20
 )
 
 type Role string
@@ -131,6 +138,8 @@ type PeerConfig struct {
 	// beyond AssignedByPeer or RoutesByPeer.
 	AcceptDynamicAddressCapsules bool      `toml:"AcceptDynamicAddressCapsules,omitempty"`
 	AcceptDynamicRouteCapsules   bool      `toml:"AcceptDynamicRouteCapsules,omitempty"`
+	AllowLinkLocal               bool      `toml:"AllowLinkLocal,omitempty"`
+	AllowUninspectableFragments  bool      `toml:"AllowUninspectableFragments,omitempty"`
 	MaxTx                        Bandwidth `toml:"MaxTx,omitempty"`
 	MaxRx                        Bandwidth `toml:"MaxRx,omitempty"`
 	FallbackCongestion           string    `toml:"FallbackCongestion,omitempty"`
@@ -198,8 +207,8 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Interface.MTU == 0 {
 		c.Interface.MTU = DefaultMTU
 	}
-	if c.Interface.MTU < 1280 || c.Interface.MTU > 65535 {
-		return errors.New("Interface.MTU must be between 1280 and 65535")
+	if c.Interface.MTU < MinMTU || c.Interface.MTU > MaxMTU {
+		return fmt.Errorf("Interface.MTU must be between %d and %d", MinMTU, MaxMTU)
 	}
 	if len(c.Interface.Address) > MaxInterfaceAddresses {
 		return fmt.Errorf("Interface.Address must not contain more than %d entries", MaxInterfaceAddresses)
@@ -207,8 +216,11 @@ func (c *Config) NormalizeAndValidate() error {
 	if err := validateAddresses("Interface.Address", c.Interface.Address); err != nil {
 		return err
 	}
-	if err := c.Transport.normalizeAndValidate(); err != nil {
+	if err := c.Transport.normalizeAndValidate(c.Interface.MTU); err != nil {
 		return err
+	}
+	if len(c.Peers) == 0 {
+		return errors.New("configuration must contain at least one peer")
 	}
 	if len(c.Peers) > MaxPeers {
 		return fmt.Errorf("configuration must not contain more than %d peers", MaxPeers)
@@ -216,10 +228,10 @@ func (c *Config) NormalizeAndValidate() error {
 
 	seen := make(map[[32]byte]struct{}, len(c.Peers))
 	allowedOwners := make(map[netip.Prefix]int)
-	routeToOwners := make(map[netip.Prefix]int)
 	routeByOwners := make(map[netip.Prefix]int)
 	var assignedOwners []assignedPrefixOwner
 	totalPolicyPrefixes := 0
+	totalPeerQueueBytes := uint64(0)
 	acceptProfile := AuthProfile("")
 	for i := range c.Peers {
 		peer := &c.Peers[i]
@@ -231,17 +243,18 @@ func (c *Config) NormalizeAndValidate() error {
 			return fmt.Errorf("Peer[%d].PeerID is duplicated", i)
 		}
 		seen[id] = struct{}{}
-		if err := peer.normalizeAndValidate(i, c.Transport.QueueBytes); err != nil {
+		if err := peer.normalizeAndValidate(i, c.Transport.QueueBytes, c.Interface.MTU); err != nil {
 			return err
 		}
+		if uint64(peer.QueueBytes) > uint64(MaxTotalPeerQueueBytes)-totalPeerQueueBytes {
+			return fmt.Errorf("combined Peer.QueueBytes must not exceed %d bytes", MaxTotalPeerQueueBytes)
+		}
+		totalPeerQueueBytes += uint64(peer.QueueBytes)
 		totalPolicyPrefixes += peer.policyPrefixCount()
 		if totalPolicyPrefixes > MaxTotalPolicyPrefixes {
 			return fmt.Errorf("configuration must not contain more than %d policy prefixes", MaxTotalPolicyPrefixes)
 		}
 		if err := rejectCrossPeerDuplicates("AllowedIPs", i, peer.AllowedIPs, allowedOwners); err != nil {
-			return err
-		}
-		if err := rejectCrossPeerDuplicates("RoutesToPeer", i, peer.RoutesToPeer, routeToOwners); err != nil {
 			return err
 		}
 		if err := rejectCrossPeerDuplicates("RoutesByPeer", i, peer.RoutesByPeer, routeByOwners); err != nil {
@@ -286,7 +299,7 @@ func (c *Config) NormalizeAndValidate() error {
 	return nil
 }
 
-func (t *TransportConfig) normalizeAndValidate() error {
+func (t *TransportConfig) normalizeAndValidate(mtu int) error {
 	if t.HandshakeTimeout == 0 {
 		t.HandshakeTimeout = Duration(10 * time.Second)
 	}
@@ -332,6 +345,9 @@ func (t *TransportConfig) normalizeAndValidate() error {
 	if t.QueueBytes > MaxQueueBytes || t.InboundQueueBytes > MaxQueueBytes {
 		return fmt.Errorf("Transport queue limits must not exceed %d bytes", MaxQueueBytes)
 	}
+	if t.QueueBytes < mtu || t.InboundQueueBytes < mtu {
+		return fmt.Errorf("Transport queue limits must each retain at least one %d-byte MTU backing buffer", mtu)
+	}
 	if t.MaxCapsuleBytes > MaxConfiguredCapsuleBytes {
 		return fmt.Errorf("Transport.MaxCapsuleBytes must not exceed %d", MaxConfiguredCapsuleBytes)
 	}
@@ -350,7 +366,7 @@ func (t *TransportConfig) normalizeAndValidate() error {
 	return nil
 }
 
-func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
+func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes, mtu int) error {
 	field := fmt.Sprintf("Peer[%d]", index)
 	if p.Role != RoleDial && p.Role != RoleAccept {
 		return fmt.Errorf("%s.Role must be dial or accept", field)
@@ -383,6 +399,15 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 	if len(p.AllowedIPs) == 0 && len(p.SourceIPs) == 0 {
 		return fmt.Errorf("%s must define AllowedIPs or SourceIPs", field)
 	}
+	if len(p.SourceIPs) != 0 && len(p.RoutesToPeer) == 0 {
+		return fmt.Errorf("%s.RoutesToPeer is required when SourceIPs is configured", field)
+	}
+	if err := validateAssignedSourceCeiling(field, p.AssignedToPeer, p.SourceIPs); err != nil {
+		return err
+	}
+	if uint64(p.MaxTx) > MaxBandwidthBytesPerSecond || uint64(p.MaxRx) > MaxBandwidthBytesPerSecond {
+		return fmt.Errorf("%s bandwidth must not exceed %d bytes per second", field, MaxBandwidthBytesPerSecond)
+	}
 	if p.QueueBytes == 0 {
 		p.QueueBytes = defaultQueueBytes
 	}
@@ -391,6 +416,9 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 	}
 	if p.QueueBytes > MaxQueueBytes {
 		return fmt.Errorf("%s.QueueBytes must not exceed %d", field, MaxQueueBytes)
+	}
+	if p.QueueBytes < mtu {
+		return fmt.Errorf("%s.QueueBytes must retain at least one %d-byte MTU backing buffer", field, mtu)
 	}
 	if p.FallbackCongestion == "" {
 		p.FallbackCongestion = "bbr"
@@ -491,7 +519,7 @@ func (i *InterfaceConfig) validateListener(profile AuthProfile) error {
 	}
 	if i.MasqueradeURL != "" {
 		u, err := url.Parse(i.MasqueradeURL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			return errors.New("Interface.MasqueradeURL must be an absolute HTTP(S) URL")
 		}
 	}
@@ -577,6 +605,31 @@ func validateAddresses(field string, values []string) error {
 		}
 		if prefix.Addr().Is4In6() {
 			return fmt.Errorf("%s[%d] must not use an IPv4-mapped IPv6 address", field, index)
+		}
+		if !connectip.IsValidUnicastSource(prefix.Addr()) {
+			return fmt.Errorf("%s[%d] must use a valid unicast host address", field, index)
+		}
+	}
+	return nil
+}
+
+func validateAssignedSourceCeiling(field string, assigned, sources []string) error {
+	parsedSources := make([]netip.Prefix, len(sources))
+	for index, value := range sources {
+		parsedSources[index], _ = netip.ParsePrefix(value)
+	}
+	for _, value := range assigned {
+		prefix, _ := netip.ParsePrefix(value)
+		covered := false
+		for _, source := range parsedSources {
+			if source.Addr().BitLen() == prefix.Addr().BitLen() &&
+				source.Bits() <= prefix.Bits() && source.Contains(prefix.Addr()) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return fmt.Errorf("%s.AssignedToPeer prefix %s is outside SourceIPs", field, prefix)
 		}
 	}
 	return nil

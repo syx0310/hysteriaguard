@@ -17,13 +17,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/brutal"
 )
 
 const (
-	TokenRawBytes     = 32
-	TokenEncodedBytes = 43
-	MinTokenBytes     = TokenEncodedBytes
-	MaxTokenBytes     = TokenEncodedBytes
+	TokenRawBytes              = 32
+	TokenEncodedBytes          = 43
+	MinTokenBytes              = TokenEncodedBytes
+	MaxTokenBytes              = TokenEncodedBytes
+	MaxBandwidthBytesPerSecond = brutal.MaxTargetBytesPerSecond
 )
 
 type Duration time.Duration
@@ -100,7 +103,11 @@ func ParseBandwidth(value string) (uint64, error) {
 	if !amount.IsInt() || !amount.Num().IsUint64() {
 		return 0, fmt.Errorf("bandwidth %q is not an exact whole number of bytes per second", value)
 	}
-	return amount.Num().Uint64(), nil
+	bytesPerSecond := amount.Num().Uint64()
+	if bytesPerSecond > MaxBandwidthBytesPerSecond {
+		return 0, fmt.Errorf("bandwidth %q exceeds the implementation maximum of %d bytes per second", value, MaxBandwidthBytesPerSecond)
+	}
+	return bytesPerSecond, nil
 }
 
 func bandwidthUnit(unit string) (multiplier, divisor int64, ok bool) {
