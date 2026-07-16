@@ -22,6 +22,18 @@ const requestCanceledCode = quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
 // these datagrams instead of forwarding their padding as IP packets.
 const probeContextID byte = 1
 
+const (
+	// The fork derives DatagramTooLargeError from outer MTU minus these 37
+	// bytes: one short-header type byte, a maximum 20-byte CID, and a 16-byte
+	// authentication tag.
+	forkShortHeaderEstimateOverhead = 37
+	// That estimate omits a maximum four-byte packet number and the three-byte
+	// DATAGRAM frame header used at normal path MTUs. Until the fork exposes a
+	// packer-confirmed payload limit, keep this margin so a successful probe
+	// can't sit at the known silent-drop boundary.
+	probePackerSafetyMargin = 7
+)
+
 type datagramSendRequest struct {
 	payload []byte
 	result  chan error
@@ -202,10 +214,10 @@ func (s *Session) ProbeDatagram(ctx context.Context, totalPayloadBytes int) erro
 
 // ProbeInnerPacketSize probes an inner IP packet size without exposing
 // CONNECT-IP or HTTP/3 framing arithmetic to the PMTU discoverer. The Session
-// adds its fixed one-byte probe Context ID, and HTTP/3 adds the Quarter Stream
-// ID. No inner packet bytes are put on the wire; the probe payload is padding.
-// DatagramTooLargeError.MaxDatagramPayloadSize still includes the Quarter
-// Stream ID; ProbeInnerPacketCeiling converts it back to an inner size.
+// adds its fixed one-byte probe Context ID and a packer safety margin, and
+// HTTP/3 adds the Quarter Stream ID. The safety padding makes a nil return prove
+// that an ordinary Context ID 0 packet of innerBytes has enough room even if
+// the probe itself reaches the fork's known silent-drop boundary.
 func (s *Session) ProbeInnerPacketSize(ctx context.Context, innerBytes int) error {
 	if ctx == nil {
 		return fmt.Errorf("probe inner packet size: nil context")
@@ -213,7 +225,7 @@ func (s *Session) ProbeInnerPacketSize(ctx context.Context, innerBytes int) erro
 	if innerBytes < 0 || innerBytes > s.limits.MaxPacketBytes {
 		return fmt.Errorf("probe inner packet size: %w: inner packet is %d bytes, limit is %d", connectip.ErrLimitExceeded, innerBytes, s.limits.MaxPacketBytes)
 	}
-	return s.ProbeDatagram(ctx, innerBytes+1)
+	return s.ProbeDatagram(ctx, innerBytes+1+probePackerSafetyMargin)
 }
 
 // ProbePayloadCeiling converts a QUIC DATAGRAM size error into the maximum
@@ -233,15 +245,29 @@ func (s *Session) ProbePayloadCeiling(sizeError *quic.DatagramTooLargeError) int
 	return int(ceiling)
 }
 
-// ProbeInnerPacketCeiling returns the largest innerBytes value implied by a
-// QUIC DATAGRAM size error, after removing both Quarter Stream ID and probe
-// Context ID overhead.
-func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
-	ceiling := s.ProbePayloadCeiling(sizeError)
-	if ceiling <= 1 {
+// ProbeOuterPacketCeiling converts the fork's conservative QUIC DATAGRAM
+// payload estimate back to its current outer packet-size estimate. This relies
+// on the pinned fork's 37-byte formula and is not a delivery acknowledgement.
+// Congestion controllers consume this outer estimate, not an inner size.
+func (s *Session) ProbeOuterPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
+	if sizeError == nil || sizeError.MaxDatagramPayloadSize <= 0 {
 		return 0
 	}
-	ceiling--
+	return int(sizeError.MaxDatagramPayloadSize) + forkShortHeaderEstimateOverhead
+}
+
+// ProbeInnerPacketCeiling returns the largest innerBytes value implied by a
+// QUIC DATAGRAM size error, after removing Quarter Stream ID, probe Context ID,
+// and the fork packer's omitted packet-number and DATAGRAM-frame overhead.
+func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
+	ceiling := s.ProbePayloadCeiling(sizeError)
+	if ceiling <= 1+probePackerSafetyMargin {
+		return 0
+	}
+	ceiling -= 1 + probePackerSafetyMargin
+	if allocationCeiling := s.limits.MaxDatagramBytes - 1 - probePackerSafetyMargin; ceiling > allocationCeiling {
+		ceiling = allocationCeiling
+	}
 	if ceiling > s.limits.MaxPacketBytes {
 		return s.limits.MaxPacketBytes
 	}

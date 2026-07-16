@@ -31,6 +31,9 @@ func TestQUICConfigUsesStandardDatagramNegotiation(t *testing.T) {
 	if cfg.MaxDatagramFrameSize != advertisedMaxDatagramFrameSize {
 		t.Fatalf("MaxDatagramFrameSize = %d", cfg.MaxDatagramFrameSize)
 	}
+	if cfg.InitialPacketSize != 0 {
+		t.Fatalf("InitialPacketSize overrides the fork default: %d", cfg.InitialPacketSize)
+	}
 	if cfg.OmitMaxDatagramFrameSize {
 		t.Fatal("max_datagram_frame_size must be advertised")
 	}
@@ -69,6 +72,9 @@ func TestQUICDatagramLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.CloseWithError(0, "test complete") })
+	if initialPacketSize := client.Config().InitialPacketSize; initialPacketSize != 1280 {
+		t.Fatalf("normalized InitialPacketSize = %d, want fork default 1280", initialPacketSize)
+	}
 
 	var server *quic.Conn
 	select {
@@ -85,7 +91,9 @@ func TestQUICDatagramLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := make([]byte, 1280)
+	// A 1200-byte application payload fits without relying on path MTU
+	// discovery. Larger CONNECT-IP payloads are verified by Session probes.
+	want := make([]byte, 1200)
 	if _, err := rand.Read(want); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +108,7 @@ func TestQUICDatagramLoopback(t *testing.T) {
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("PMTU discovery never allowed a 1280-byte DATAGRAM: %v", err)
+			t.Fatalf("PMTU discovery never allowed a 1200-byte DATAGRAM: %v", err)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

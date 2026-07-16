@@ -208,13 +208,14 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 			}
 		}
 	}
-	if err := session.ProbeInnerPacketSize(context.Background(), limits.MaxPacketBytes); err != nil {
-		t.Fatalf("ProbeInnerPacketSize(max): %v", err)
+	probeCeiling := limits.MaxDatagramBytes - 1 - probePackerSafetyMargin
+	if err := session.ProbeInnerPacketSize(context.Background(), probeCeiling); err != nil {
+		t.Fatalf("ProbeInnerPacketSize(safe max): %v", err)
 	}
 	if wire := <-stream.sent; len(wire) != limits.MaxDatagramBytes || wire[0] != probeContextID {
 		t.Fatalf("inner-size probe wire length = %d, Context ID = %d", len(wire), wire[0])
 	}
-	for _, size := range []int{-1, limits.MaxPacketBytes + 1} {
+	for _, size := range []int{-1, probeCeiling + 1, limits.MaxPacketBytes + 1} {
 		if err := session.ProbeInnerPacketSize(context.Background(), size); !errors.Is(err, connectip.ErrLimitExceeded) {
 			t.Fatalf("ProbeInnerPacketSize(%d) error = %v", size, err)
 		}
@@ -238,8 +239,14 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 	if ceiling := session.ProbePayloadCeiling(tooLarge); ceiling != 18 {
 		t.Fatalf("ProbePayloadCeiling = %d, want 18 after two-byte Quarter Stream ID", ceiling)
 	}
-	if ceiling := session.ProbeInnerPacketCeiling(tooLarge); ceiling != 17 {
-		t.Fatalf("ProbeInnerPacketCeiling = %d, want 17 after transport framing", ceiling)
+	if ceiling := session.ProbeInnerPacketCeiling(tooLarge); ceiling != 10 {
+		t.Fatalf("ProbeInnerPacketCeiling = %d, want 10 after transport framing", ceiling)
+	}
+	if ceiling := session.ProbeOuterPacketCeiling(tooLarge); ceiling != 57 {
+		t.Fatalf("ProbeOuterPacketCeiling = %d, want 57", ceiling)
+	}
+	if session.ProbeOuterPacketCeiling(nil) != 0 {
+		t.Fatal("nil size error produced an outer packet ceiling")
 	}
 	stream.sendErr = nil
 	canceled, cancel := context.WithCancel(context.Background())

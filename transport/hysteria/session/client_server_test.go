@@ -65,7 +65,7 @@ func TestConnectIPEndToEnd(t *testing.T) {
 		t.Fatalf("probe was injected as an IP packet: packet=%x err=%v", packet, err)
 	}
 	var tooLarge *quic.DatagramTooLargeError
-	if err := clientSession.ProbeInnerPacketSize(testContext(t), DefaultMaxDatagramBytes-1); !errors.As(err, &tooLarge) {
+	if err := clientSession.ProbeInnerPacketSize(testContext(t), DefaultMaxPacketBytes-probePackerSafetyMargin); !errors.As(err, &tooLarge) {
 		t.Fatalf("oversized PMTU probe error = %v, want DatagramTooLargeError", err)
 	}
 
@@ -143,6 +143,62 @@ func TestConnectIPEndToEnd(t *testing.T) {
 	}
 	_ = replacement.Close()
 	waitDone(t, replacementServer.Done())
+}
+
+func TestProbeCeilingIsDeliverableWithMaximumConnectionID(t *testing.T) {
+	stack := newTestStackWithTransportConfig(t, 20, &quic.Config{
+		InitialPacketSize:       1452,
+		DisablePathMTUDiscovery: true,
+	})
+	client := stack.dialClient(t)
+	markers, err := connectip.NewSessionMarkerSet(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSession, err := client.OpenSession(testContext(t), testRequest(testPeerID(19), "good", markers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSession, err := stack.server.Accept(testContext(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var tooLarge *quic.DatagramTooLargeError
+	if err := clientSession.ProbeInnerPacketSize(testContext(t), DefaultMaxPacketBytes-probePackerSafetyMargin); !errors.As(err, &tooLarge) {
+		t.Fatalf("oversized probe error = %v, want DatagramTooLargeError", err)
+	}
+	innerCeiling := clientSession.ProbeInnerPacketCeiling(tooLarge)
+	if innerCeiling <= 0 {
+		t.Fatalf("inner probe ceiling = %d", innerCeiling)
+	}
+	if err := clientSession.ProbeInnerPacketSize(testContext(t), innerCeiling); err != nil {
+		t.Fatalf("safe ceiling probe: %v", err)
+	}
+
+	packet := testIPv6Packet(make([]byte, innerCeiling-40))
+	if len(packet) != innerCeiling {
+		t.Fatalf("test packet length = %d, want %d", len(packet), innerCeiling)
+	}
+	if err := clientSession.SendPacket(testContext(t), packet); err != nil {
+		t.Fatalf("send real packet at conservative ceiling: %v", err)
+	}
+	wire, err := serverSession.ReceivePacket(testContext(t))
+	if err != nil {
+		t.Fatalf("receive real packet at conservative ceiling: %v", err)
+	}
+	if !reflect.DeepEqual(wire, packet) {
+		t.Fatalf("packet at conservative ceiling differs: got len %d, want len %d", len(wire), len(packet))
+	}
+	minimumIPv6 := testIPv6Packet(make([]byte, 1280-40))
+	if err := clientSession.SendPacket(testContext(t), minimumIPv6); err != nil {
+		t.Fatalf("send 1280-byte Context ID 0 packet: %v", err)
+	}
+	if got, err := serverSession.ReceivePacket(testContext(t)); err != nil || !reflect.DeepEqual(got, minimumIPv6) {
+		t.Fatalf("1280-byte Context ID 0 loopback: got len %d, err %v", len(got), err)
+	}
+	_ = clientSession.Close()
+	waitDone(t, serverSession.Done())
 }
 
 func TestAuthenticationContextExposesMTLSAndRemoteAddress(t *testing.T) {
@@ -741,23 +797,34 @@ func TestClientStrictlyValidatesSuccessMetadata(t *testing.T) {
 }
 
 type testStack struct {
-	server     *Server
-	clientTLS  *tls.Config
-	serverUDP  *net.UDPConn
-	serverQUIC *quic.Transport
+	server             *Server
+	clientTLS          *tls.Config
+	serverUDP          *net.UDPConn
+	serverQUIC         *quic.Transport
+	connectionIDLength int
+	quicConfig         *quic.Config
 }
 
 func newTestStack(t *testing.T, limits Limits, authenticate AuthenticateFunc, masquerade http.Handler) *testStack {
 	return newTestStackWithAuthority(t, testAuthority, limits, authenticate, masquerade)
 }
 
+func newTestStackWithTransportConfig(t *testing.T, connectionIDLength int, quicConfig *quic.Config) *testStack {
+	return newTestStackWithOptions(t, testAuthority, DefaultLimits(), testAuthenticator, nil, connectionIDLength, quicConfig)
+}
+
 func newTestStackWithAuthority(t *testing.T, authority string, limits Limits, authenticate AuthenticateFunc, masquerade http.Handler) *testStack {
+	return newTestStackWithOptions(t, authority, limits, authenticate, masquerade, 0, nil)
+}
+
+func newTestStackWithOptions(t *testing.T, authority string, limits Limits, authenticate AuthenticateFunc, masquerade http.Handler, connectionIDLength int, quicConfig *quic.Config) *testStack {
 	t.Helper()
 	serverTLS, clientTLS := testTLSConfigs(t)
 	udp := listenUDP(t)
-	transport := &quic.Transport{Conn: udp}
+	transport := &quic.Transport{Conn: udp, ConnectionIDLength: connectionIDLength}
 	server, err := ListenServer(transport, ServerConfig{
 		TLSConfig:    serverTLS,
+		QUICConfig:   quicConfig,
 		Authority:    authority,
 		Limits:       limits,
 		Authenticate: authenticate,
@@ -766,7 +833,7 @@ func newTestStackWithAuthority(t *testing.T, authority string, limits Limits, au
 	if err != nil {
 		t.Fatal(err)
 	}
-	stack := &testStack{server: server, clientTLS: clientTLS, serverUDP: udp, serverQUIC: transport}
+	stack := &testStack{server: server, clientTLS: clientTLS, serverUDP: udp, serverQUIC: transport, connectionIDLength: connectionIDLength, quicConfig: quicConfig}
 	t.Cleanup(func() {
 		_ = server.Close()
 		_ = transport.Close()
@@ -849,8 +916,8 @@ func rawConnectStatus(t *testing.T, stack *testStack, enableDatagrams bool, path
 func (s *testStack) dialClient(t *testing.T) *Client {
 	t.Helper()
 	udp := listenUDP(t)
-	transport := &quic.Transport{Conn: udp}
-	client, err := DialClient(testContext(t), transport, s.server.Addr(), ClientConfig{TLSConfig: s.clientTLS})
+	transport := &quic.Transport{Conn: udp, ConnectionIDLength: s.connectionIDLength}
+	client, err := DialClient(testContext(t), transport, s.server.Addr(), ClientConfig{TLSConfig: s.clientTLS, QUICConfig: s.quicConfig})
 	if err != nil {
 		_ = transport.Close()
 		_ = udp.Close()
