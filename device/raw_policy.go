@@ -50,6 +50,23 @@ func normalizePrefix(prefix netip.Prefix) (netip.Prefix, error) {
 	return netip.PrefixFrom(addr, bits).Masked(), nil
 }
 
+func normalizePrefixes(prefixes []netip.Prefix) ([]netip.Prefix, error) {
+	normalized := make([]netip.Prefix, 0, len(prefixes))
+	seen := make(map[netip.Prefix]struct{}, len(prefixes))
+	for _, prefix := range prefixes {
+		prefix, err := normalizePrefix(prefix)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[prefix]; ok {
+			continue
+		}
+		seen[prefix] = struct{}{}
+		normalized = append(normalized, prefix)
+	}
+	return normalized, nil
+}
+
 func prefixBit(addr netip.Addr, bit int) int {
 	if addr.Is4() {
 		bytes := addr.As4()
@@ -177,30 +194,24 @@ func (t *prefixTable[T]) removePrefixLocked(prefix netip.Prefix, expected T) {
 }
 
 func (t *prefixTable[T]) ReplaceValue(value T, prefixes []netip.Prefix) error {
-	normalized := make([]netip.Prefix, len(prefixes))
-	seen := make(map[netip.Prefix]struct{}, len(prefixes))
-	for i, prefix := range prefixes {
-		var err error
-		normalized[i], err = normalizePrefix(prefix)
-		if err != nil {
-			return err
-		}
-		if _, ok := seen[normalized[i]]; ok {
-			continue
-		}
-		seen[normalized[i]] = struct{}{}
+	normalized, err := normalizePrefixes(prefixes)
+	if err != nil {
+		return err
 	}
+	t.replaceNormalizedValue(value, normalized)
+	return nil
+}
 
+func (t *prefixTable[T]) replaceNormalizedValue(value T, prefixes []netip.Prefix) {
 	t.mu.Lock()
 	for prefix := range t.byValue[value] {
 		t.removePrefixLocked(prefix, value)
 	}
 	delete(t.byValue, value)
-	for prefix := range seen {
+	for _, prefix := range prefixes {
 		t.insertLocked(prefix, value)
 	}
 	t.mu.Unlock()
-	return nil
 }
 
 func (t *prefixTable[T]) RemoveValue(value T) {
@@ -235,31 +246,59 @@ func (p *sourcePolicy) permits(addr netip.Addr) bool {
 }
 
 type rawPolicies struct {
+	snapshotMu     sync.RWMutex
 	outboundRoutes prefixTable[transport.PeerID]
 	inboundMu      sync.RWMutex
 	inbound        map[transport.PeerID]*sourcePolicy
 }
 
-func (p *rawPolicies) setPeer(id transport.PeerID, outbound, inbound []netip.Prefix) error {
+type preparedRawPolicy struct {
+	outbound []netip.Prefix
+	inbound  *sourcePolicy
+}
+
+func prepareRawPolicy(outbound, inbound []netip.Prefix) (*preparedRawPolicy, error) {
+	routes, err := normalizePrefixes(outbound)
+	if err != nil {
+		return nil, err
+	}
 	sources, err := newSourcePolicy(inbound)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// ReplaceValue validates all route prefixes before changing the trie.
-	if err := p.outboundRoutes.ReplaceValue(id, outbound); err != nil {
-		return err
-	}
+	return &preparedRawPolicy{outbound: routes, inbound: sources}, nil
+}
+
+func (p *rawPolicies) installPreparedPeer(id transport.PeerID, prepared *preparedRawPolicy) {
+	p.snapshotMu.Lock()
+	defer p.snapshotMu.Unlock()
+	p.outboundRoutes.replaceNormalizedValue(id, prepared.outbound)
 	p.inboundMu.Lock()
 	if p.inbound == nil {
 		p.inbound = make(map[transport.PeerID]*sourcePolicy)
 	}
-	p.inbound[id] = sources
+	p.inbound[id] = prepared.inbound
 	p.inboundMu.Unlock()
+}
+
+func (p *rawPolicies) setPeer(id transport.PeerID, outbound, inbound []netip.Prefix) error {
+	prepared, err := prepareRawPolicy(outbound, inbound)
+	if err != nil {
+		return err
+	}
+	p.installPreparedPeer(id, prepared)
 	return nil
 }
 
 func (p *rawPolicies) setOutbound(id transport.PeerID, prefixes []netip.Prefix) error {
-	return p.outboundRoutes.ReplaceValue(id, prefixes)
+	normalized, err := normalizePrefixes(prefixes)
+	if err != nil {
+		return err
+	}
+	p.snapshotMu.Lock()
+	p.outboundRoutes.replaceNormalizedValue(id, normalized)
+	p.snapshotMu.Unlock()
+	return nil
 }
 
 func (p *rawPolicies) setInbound(id transport.PeerID, prefixes []netip.Prefix) error {
@@ -267,29 +306,39 @@ func (p *rawPolicies) setInbound(id transport.PeerID, prefixes []netip.Prefix) e
 	if err != nil {
 		return err
 	}
+	p.snapshotMu.Lock()
 	p.inboundMu.Lock()
 	if p.inbound == nil {
 		p.inbound = make(map[transport.PeerID]*sourcePolicy)
 	}
 	p.inbound[id] = sources
 	p.inboundMu.Unlock()
+	p.snapshotMu.Unlock()
 	return nil
 }
 
 func (p *rawPolicies) removePeer(id transport.PeerID) {
+	p.snapshotMu.Lock()
 	p.outboundRoutes.RemoveValue(id)
 	p.inboundMu.Lock()
 	delete(p.inbound, id)
 	p.inboundMu.Unlock()
+	p.snapshotMu.Unlock()
 }
 
 func (p *rawPolicies) route(destination netip.Addr) (transport.PeerID, bool) {
-	return p.outboundRoutes.lookup(destination)
+	p.snapshotMu.RLock()
+	id, ok := p.outboundRoutes.lookup(destination)
+	p.snapshotMu.RUnlock()
+	return id, ok
 }
 
 func (p *rawPolicies) permitsSource(id transport.PeerID, source netip.Addr) bool {
+	p.snapshotMu.RLock()
 	p.inboundMu.RLock()
 	policy := p.inbound[id]
 	p.inboundMu.RUnlock()
-	return policy.permits(source)
+	permitted := policy.permits(source)
+	p.snapshotMu.RUnlock()
+	return permitted
 }

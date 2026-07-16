@@ -60,6 +60,25 @@ func TestManagerSendOwnershipOnEveryResult(t *testing.T) {
 	}
 }
 
+func TestManagerRejectsReleasedPacket(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	packet := transport.NewPacketCopy([]byte{1})
+	packet.Release()
+	result := manager.Send(id, packet)
+	if result.Status != transport.SendDroppedReleased || result.Err != transport.ErrPacketReleased {
+		t.Fatalf("released Send result = %+v", result)
+	}
+	manager.Close()
+}
+
 func TestManagerSessionUpIsImmediatelySendable(t *testing.T) {
 	manager := NewManager(Options{UnbufferedEvents: true})
 	id := testPeerID(1)
@@ -125,27 +144,6 @@ func TestManagerStartEventFailureRollsBackAndReleases(t *testing.T) {
 	}
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("accepted packet released %d times, want 1", got)
-	}
-	manager.Close()
-}
-
-func TestManagerAddPeerEventFailureRollsBack(t *testing.T) {
-	manager := NewManager(Options{UnbufferedEvents: true})
-	ctx, cancel := context.WithCancel(context.Background())
-	if err := manager.Start(ctx, transport.DeviceConfig{}); err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	id := testPeerID(1)
-	if err := manager.AddPeer(id, transport.PeerConfig{}); err != context.Canceled {
-		t.Fatalf("AddPeer error = %v, want context.Canceled", err)
-	}
-	if _, ok := manager.Generation(id); ok {
-		t.Fatal("failed AddPeer left an active peer")
-	}
-	packet := transport.NewPacketCopy([]byte{1})
-	if result := manager.Send(id, packet); result.Status != transport.SendDroppedUnknownPeer {
-		t.Fatalf("Send to rolled-back peer = %+v, want unknown peer", result)
 	}
 	manager.Close()
 }
@@ -222,6 +220,57 @@ func TestManagerStartStopGenerationsAndRelease(t *testing.T) {
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestManagerParentContextCancellationStopsAndDrains(t *testing.T) {
+	source := NewManager(Options{})
+	destination := NewManager(Options{})
+	sourcePeer, destinationPeer := testPeerID(1), testPeerID(2)
+	if err := source.AddPeer(sourcePeer, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := destination.AddPeer(destinationPeer, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.LinkPeer(sourcePeer, destination, destinationPeer); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.SetPeerDelay(sourcePeer, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := destination.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, destination)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := source.Start(ctx, transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, source)
+
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
+	if result := source.Send(sourcePeer, packet); !result.Accepted() {
+		t.Fatalf("Send before cancellation = %+v", result)
+	}
+	cancel()
+	down := nextEvent(t, source)
+	if down.Type != transport.EventSessionDown || down.Generation != 1 {
+		t.Fatalf("cancellation event = %+v, want SessionDown generation 1", down)
+	}
+	if _, active := source.Generation(sourcePeer); active {
+		t.Fatal("peer remained active after parent context cancellation")
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("queued packet released %d times, want 1", got)
+	}
+	packet = transport.NewPacketCopy([]byte{2})
+	if result := source.Send(sourcePeer, packet); result.Status != transport.SendDroppedNotRunning {
+		t.Fatalf("Send after cancellation = %+v, want not running", result)
+	}
+	source.Close()
+	destination.Close()
 }
 
 func TestManagerStopReleasesQueuedPacketOnce(t *testing.T) {

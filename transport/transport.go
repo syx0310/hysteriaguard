@@ -26,11 +26,12 @@ const (
 )
 
 var (
-	ErrClosed      = errors.New("transport is closed")
-	ErrNotRunning  = errors.New("transport is not running")
-	ErrPeerExists  = errors.New("transport peer already exists")
-	ErrUnknownPeer = errors.New("unknown transport peer")
-	ErrNilPacket   = errors.New("nil transport packet")
+	ErrClosed         = errors.New("transport is closed")
+	ErrNotRunning     = errors.New("transport is not running")
+	ErrPeerExists     = errors.New("transport peer already exists")
+	ErrUnknownPeer    = errors.New("unknown transport peer")
+	ErrNilPacket      = errors.New("nil transport packet")
+	ErrPacketReleased = errors.New("transport packet was already released")
 )
 
 // PeerID is a stable transport identity. Authentication implementations are
@@ -64,10 +65,12 @@ const (
 	SendDroppedUnknownPeer
 	SendDroppedQueueFull
 	SendDroppedClosed
+	SendDroppedReleased
 )
 
 // SendResult reports the synchronous queueing decision. Send always transfers
-// ownership of the packet to the Manager, regardless of this result.
+// ownership of a live packet to the Manager, regardless of this result. An
+// already released packet has no ownership to transfer and is rejected.
 type SendResult struct {
 	Status         SendStatus
 	DroppedPackets int
@@ -102,6 +105,8 @@ type Event struct {
 type Manager interface {
 	Start(context.Context, DeviceConfig) error
 	Stop() error
+	// AddPeer and UpdatePeer are transactional: an error must leave the
+	// Manager's peer configuration unchanged.
 	AddPeer(PeerID, PeerConfig) error
 	UpdatePeer(PeerID, PeerConfig) error
 	RemovePeer(PeerID) error

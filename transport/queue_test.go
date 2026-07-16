@@ -4,6 +4,8 @@ package transport
 
 import (
 	"context"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,4 +95,56 @@ func TestPacketQueueConcurrentEnqueueAndClose(t *testing.T) {
 	if got, want := released.Load(), created.Load(); got != want {
 		t.Fatalf("released %d packets, created %d", got, want)
 	}
+}
+
+func TestPacketQueueRejectsReleasedPacketAfterPoolReuse(t *testing.T) {
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	oldGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGCPercent)
+
+	pool, err := NewPacketPool(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stale, current *Packet
+	for range 100 {
+		stale, err = pool.Acquire(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleBuffer, _ := stale.Buffer()
+		staleAddress := &staleBuffer[0]
+		copy(stale.Bytes(), []byte("old!"))
+		stale.Release()
+
+		current, err = pool.Acquire(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentBuffer, _ := current.Buffer()
+		if &currentBuffer[0] == staleAddress {
+			break
+		}
+		current.Release()
+		current = nil
+	}
+	if current == nil {
+		t.Fatal("PacketPool did not reuse a backing buffer in 100 attempts")
+	}
+	copy(current.Bytes(), []byte("new!"))
+
+	queue, _ := NewPacketQueue(64)
+	result := queue.Enqueue(stale)
+	if result.Accepted || result.Reason != QueueDropAlreadyReleased {
+		t.Fatalf("stale enqueue result = %+v", result)
+	}
+	if current.Released() || string(current.Bytes()) != "new!" {
+		t.Fatalf("stale enqueue affected current owner: released=%v data=%q", current.Released(), current.Bytes())
+	}
+	if packets, _, _, _ := queue.Stats(); packets != 0 {
+		t.Fatalf("queue contains %d packets after stale enqueue", packets)
+	}
+	current.Release()
+	queue.Close()
 }

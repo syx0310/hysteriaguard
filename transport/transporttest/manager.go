@@ -53,9 +53,14 @@ type Manager struct {
 	terminal bool
 	runCtx   context.Context
 	runStop  context.CancelFunc
+	runID    uint64
 	mark     uint32
 
-	producers sync.WaitGroup
+	producers   sync.WaitGroup
+	supervisors sync.WaitGroup
+	closeOnce   sync.Once
+	closeDone   chan struct{}
+	closeErr    error
 }
 
 var _ transport.Manager = (*Manager)(nil)
@@ -70,6 +75,7 @@ func NewManager(options Options) *Manager {
 		lastGeneration: make(map[transport.PeerID]uint64),
 		events:         make(chan transport.Event, eventBuffer),
 		closed:         make(chan struct{}),
+		closeDone:      make(chan struct{}),
 	}
 }
 
@@ -152,6 +158,8 @@ func (m *Manager) Start(parent context.Context, _ transport.DeviceConfig) error 
 	runCtx, runStop := context.WithCancel(parent)
 	m.runCtx = runCtx
 	m.runStop = runStop
+	m.runID++
+	runID := m.runID
 	upEvents := make([]transport.Event, 0, len(m.peers))
 	for id, peer := range m.peers {
 		m.lastGeneration[id]++
@@ -186,7 +194,30 @@ func (m *Manager) Start(parent context.Context, _ transport.DeviceConfig) error 
 		}
 	}
 	m.eventMu.Unlock()
+	m.supervisors.Add(1)
+	go m.superviseRun(runCtx, runID)
 	return nil
+}
+
+func (m *Manager) superviseRun(ctx context.Context, runID uint64) {
+	defer m.supervisors.Done()
+	<-ctx.Done()
+
+	m.mu.Lock()
+	shouldStop := !m.terminal && m.running && m.runID == runID
+	m.mu.Unlock()
+	if !shouldStop {
+		return
+	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.mu.Lock()
+	shouldStop = !m.terminal && m.running && m.runID == runID
+	m.mu.Unlock()
+	if shouldStop {
+		_ = m.stopLocked(true)
+	}
 }
 
 func (m *Manager) startPeerLocked(id transport.PeerID, peer *peer, runCtx context.Context) {
@@ -423,6 +454,14 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 	if packet == nil {
 		return transport.SendResult{Status: transport.SendDroppedQueueFull, Err: transport.ErrNilPacket}
 	}
+	if packet.Released() {
+		return transport.SendResult{
+			Status:         transport.SendDroppedReleased,
+			DroppedPackets: 1,
+			DroppedBytes:   packet.Len(),
+			Err:            transport.ErrPacketReleased,
+		}
+	}
 	m.mu.Lock()
 	if m.terminal {
 		m.mu.Unlock()
@@ -444,6 +483,14 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 	m.mu.Unlock()
 	result := queue.Enqueue(packet)
 	if !result.Accepted {
+		if result.Reason == transport.QueueDropAlreadyReleased {
+			return transport.SendResult{
+				Status:         transport.SendDroppedReleased,
+				DroppedPackets: result.DroppedPackets,
+				DroppedBytes:   result.DroppedBytes,
+				Err:            transport.ErrPacketReleased,
+			}
+		}
 		return transport.SendResult{
 			Status:         transport.SendDroppedQueueFull,
 			DroppedPackets: result.DroppedPackets,
@@ -468,15 +515,25 @@ func (m *Manager) SetMark(mark uint32) error {
 }
 
 func (m *Manager) Close() error {
+	m.closeOnce.Do(func() {
+		m.closeErr = m.close()
+		close(m.closeDone)
+	})
+	<-m.closeDone
+	return m.closeErr
+}
+
+func (m *Manager) close() error {
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
 	m.mu.Lock()
 	if m.terminal {
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return nil
 	}
 	m.mu.Unlock()
 	if err := m.stopLocked(false); err != nil {
+		m.opMu.Unlock()
 		return err
 	}
 	m.mu.Lock()
@@ -487,6 +544,9 @@ func (m *Manager) Close() error {
 		peers = append(peers, peer)
 	}
 	m.mu.Unlock()
+	m.opMu.Unlock()
+
+	m.supervisors.Wait()
 	for _, peer := range peers {
 		peer.queue.Close()
 	}

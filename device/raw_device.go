@@ -62,9 +62,10 @@ type RawDevice struct {
 		sync.Mutex
 		value atomic.Uint32
 	}
-	closing  atomic.Bool
-	configMu sync.Mutex
-	peers    map[transport.PeerID]RawPeerConfig
+	writeGate sync.Mutex
+	closing   atomic.Bool
+	configMu  sync.Mutex
+	peers     map[transport.PeerID]RawPeerConfig
 
 	generationMu sync.RWMutex
 	generations  map[transport.PeerID]uint64
@@ -154,13 +155,18 @@ func (d *RawDevice) Up() error {
 	case rawDeviceUp:
 		return nil
 	}
+	d.writeGate.Lock()
 	d.state.value.Store(uint32(rawDeviceUp))
+	d.writeGate.Unlock()
 	err := d.transport.Start(d.ctx, transport.DeviceConfig{
 		MaxInnerPacketSize: d.config.MaxInnerPacketSize,
 		TUNBatchSize:       d.BatchSize(),
 	})
 	if err != nil {
+		d.writeGate.Lock()
 		d.state.value.Store(uint32(rawDeviceDown))
+		d.clearGenerationsLocked()
+		d.writeGate.Unlock()
 		_ = d.transport.Stop()
 		return err
 	}
@@ -176,7 +182,10 @@ func (d *RawDevice) Down() error {
 	if d.deviceState() == rawDeviceDown {
 		return nil
 	}
+	d.writeGate.Lock()
 	d.state.value.Store(uint32(rawDeviceDown))
+	d.clearGenerationsLocked()
+	d.writeGate.Unlock()
 	err := d.transport.Stop()
 	d.inbound.drain()
 	return err
@@ -198,21 +207,14 @@ func (d *RawDevice) AddPeer(id transport.PeerID, config RawPeerConfig) error {
 	if _, exists := d.peers[id]; exists {
 		return ErrRawPeerExists
 	}
-	// Validate both policy directions before the Manager becomes visible.
-	if _, err := newSourcePolicy(config.InboundSources); err != nil {
-		return err
-	}
-	var validation prefixTable[transport.PeerID]
-	if err := validation.ReplaceValue(id, config.OutboundRoutes); err != nil {
+	prepared, err := prepareRawPolicy(config.OutboundRoutes, config.InboundSources)
+	if err != nil {
 		return err
 	}
 	if err := d.transport.AddPeer(id, config.Transport); err != nil {
 		return err
 	}
-	if err := d.policies.setPeer(id, config.OutboundRoutes, config.InboundSources); err != nil {
-		_ = d.transport.RemovePeer(id)
-		return err
-	}
+	d.policies.installPreparedPeer(id, prepared)
 	d.peers[id] = cloneRawPeerConfig(config)
 	return nil
 }
@@ -223,24 +225,18 @@ func (d *RawDevice) UpdatePeer(id transport.PeerID, config RawPeerConfig) error 
 	if d.isClosing() {
 		return ErrRawDeviceClosed
 	}
-	old, exists := d.peers[id]
+	_, exists := d.peers[id]
 	if !exists {
 		return ErrRawUnknownPeer
 	}
-	if _, err := newSourcePolicy(config.InboundSources); err != nil {
-		return err
-	}
-	var validation prefixTable[transport.PeerID]
-	if err := validation.ReplaceValue(id, config.OutboundRoutes); err != nil {
+	prepared, err := prepareRawPolicy(config.OutboundRoutes, config.InboundSources)
+	if err != nil {
 		return err
 	}
 	if err := d.transport.UpdatePeer(id, config.Transport); err != nil {
 		return err
 	}
-	if err := d.policies.setPeer(id, config.OutboundRoutes, config.InboundSources); err != nil {
-		_ = d.transport.UpdatePeer(id, old.Transport)
-		return err
-	}
+	d.policies.installPreparedPeer(id, prepared)
 	d.peers[id] = cloneRawPeerConfig(config)
 	return nil
 }
@@ -258,9 +254,11 @@ func (d *RawDevice) RemovePeer(id transport.PeerID) error {
 		return err
 	}
 	d.policies.removePeer(id)
+	d.writeGate.Lock()
 	d.generationMu.Lock()
 	delete(d.generations, id)
 	d.generationMu.Unlock()
+	d.writeGate.Unlock()
 	delete(d.peers, id)
 	return nil
 }
@@ -394,17 +392,21 @@ func (d *RawDevice) readTransportEvents() {
 	for event := range d.transport.Events() {
 		switch event.Type {
 		case transport.EventSessionUp:
+			d.writeGate.Lock()
 			d.generationMu.Lock()
 			if event.Generation > d.generations[event.PeerID] {
 				d.generations[event.PeerID] = event.Generation
 			}
 			d.generationMu.Unlock()
+			d.writeGate.Unlock()
 		case transport.EventSessionDown:
+			d.writeGate.Lock()
 			d.generationMu.Lock()
 			if d.generations[event.PeerID] == event.Generation {
 				delete(d.generations, event.PeerID)
 			}
 			d.generationMu.Unlock()
+			d.writeGate.Unlock()
 		case transport.EventPacket:
 			d.acceptTransportPacket(event)
 		}
@@ -414,6 +416,9 @@ func (d *RawDevice) readTransportEvents() {
 func (d *RawDevice) acceptTransportPacket(event transport.Event) {
 	packet := event.Packet
 	if packet == nil {
+		return
+	}
+	if packet.Released() {
 		return
 	}
 	if d.isClosing() || d.deviceState() != rawDeviceUp || !d.generationActive(event.PeerID, event.Generation) {
@@ -455,6 +460,14 @@ func (d *RawDevice) generationActive(id transport.PeerID, generation uint64) boo
 	return active
 }
 
+// clearGenerationsLocked invalidates packets already dequeued by the writer.
+// The caller must hold writeGate.
+func (d *RawDevice) clearGenerationsLocked() {
+	d.generationMu.Lock()
+	clear(d.generations)
+	d.generationMu.Unlock()
+}
+
 func (d *RawDevice) writeTUN() {
 	defer d.wg.Done()
 	batchSize := d.BatchSize()
@@ -474,32 +487,8 @@ func (d *RawDevice) writeTUN() {
 			items = append(items, item)
 		}
 
-		// Serialize the final generation check and write against Down/Up and
-		// SessionUp/Down changes. Thus an old packet can finish before a new
-		// generation installs, but can never leak after it installs.
-		d.state.Lock()
-		d.generationMu.RLock()
-		writeItems := items[:0]
-		if !d.closing.Load() && d.deviceState() == rawDeviceUp {
-			for _, item := range items {
-				if d.generations[item.peerID] == item.generation && item.generation != 0 {
-					writeItems = append(writeItems, item)
-				} else {
-					item.packet.Release()
-				}
-			}
-		} else {
-			for _, item := range items {
-				item.packet.Release()
-			}
-		}
-		for _, item := range writeItems {
-			buffer, offset := item.packet.Buffer()
-			if offset != transport.PacketHeadroom {
-				panic("raw packet reached TUN writer without required headroom")
-			}
-			bufs = append(bufs, buffer)
-		}
+		var writeItems []rawInboundPacket
+		writeItems, bufs = d.beginTUNWrite(items, bufs)
 		var err error
 		if len(bufs) != 0 {
 			_, err = d.tun.Write(bufs, transport.PacketHeadroom)
@@ -510,11 +499,42 @@ func (d *RawDevice) writeTUN() {
 		for _, item := range writeItems {
 			item.packet.Release()
 		}
-		d.generationMu.RUnlock()
-		d.state.Unlock()
 		items = items[:0]
 		bufs = bufs[:0]
 	}
+}
+
+// beginTUNWrite is the TUN-write linearization point. Packets returned from
+// this method were committed while the device and generation were current.
+// Down and session replacement prevent later commits, but do not wait for or
+// attempt to revoke a tun.Write that was already committed.
+func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]rawInboundPacket, [][]byte) {
+	d.writeGate.Lock()
+	d.generationMu.RLock()
+	writeItems := items[:0]
+	if !d.closing.Load() && d.deviceState() == rawDeviceUp {
+		for _, item := range items {
+			if d.generations[item.peerID] == item.generation && item.generation != 0 {
+				writeItems = append(writeItems, item)
+			} else {
+				item.packet.Release()
+			}
+		}
+	} else {
+		for _, item := range items {
+			item.packet.Release()
+		}
+	}
+	for _, item := range writeItems {
+		buffer, offset := item.packet.Buffer()
+		if offset != transport.PacketHeadroom {
+			panic("raw packet reached TUN writer without required headroom")
+		}
+		bufs = append(bufs, buffer)
+	}
+	d.generationMu.RUnlock()
+	d.writeGate.Unlock()
+	return writeItems, bufs
 }
 
 func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int, err error) {
@@ -538,7 +558,15 @@ func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int
 		if len(packet) < 40 {
 			return source, destination, 0, ErrMalformedIP
 		}
-		length = 40 + int(binary.BigEndian.Uint16(packet[4:6]))
+		payloadLength := int(binary.BigEndian.Uint16(packet[4:6]))
+		// IPv6 jumbograms use a zero payload length with a Jumbo Payload
+		// option. This transport intentionally supports only regular IPv6
+		// packets, so trailing bytes with a zero length must not be truncated
+		// and accepted as an empty packet.
+		if payloadLength == 0 && len(packet) > 40 {
+			return source, destination, 0, ErrMalformedIP
+		}
+		length = 40 + payloadLength
 		if length < 40 || length > len(packet) {
 			return source, destination, 0, ErrMalformedIP
 		}
@@ -553,9 +581,8 @@ func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int
 func (d *RawDevice) Close() error {
 	var closeErr error
 	d.closeOnce.Do(func() {
-		// TUN Write may block while holding the final write/state gate. Mark
-		// closing first and close TUN before waiting on that gate so Close can
-		// always unblock an in-flight write.
+		// A committed TUN write may still be blocked. Close TUN first so the
+		// writer can return without coupling lifecycle locks to kernel I/O.
 		d.closing.Store(true)
 		if err := d.tun.Close(); err != nil {
 			closeErr = errors.Join(closeErr, err)
@@ -570,7 +597,9 @@ func (d *RawDevice) Close() error {
 		d.inbound.close()
 		d.configMu.Lock()
 		d.state.Lock()
+		d.writeGate.Lock()
 		d.state.value.Store(uint32(rawDeviceClosed))
+		d.writeGate.Unlock()
 		d.state.Unlock()
 		d.configMu.Unlock()
 		d.wg.Wait()

@@ -21,6 +21,7 @@ const (
 	QueueDropOldest
 	QueueDropPacketTooLarge
 	QueueDropClosed
+	QueueDropAlreadyReleased
 )
 
 type EnqueueResult struct {
@@ -30,9 +31,10 @@ type EnqueueResult struct {
 	DroppedBytes   int
 }
 
-// PacketQueue is a single-consumer, byte-bounded FIFO. Enqueue always takes
-// ownership. When capacity is exhausted, old packets are released first so
-// recent interactive traffic is retained.
+// PacketQueue is a single-consumer, byte-bounded FIFO. Enqueue takes ownership
+// of every live packet. Already released packets are rejected without touching
+// their potentially reused backing buffer. When capacity is exhausted, old
+// packets are released first so recent interactive traffic is retained.
 type PacketQueue struct {
 	mu       sync.Mutex
 	items    list.List
@@ -59,6 +61,13 @@ func (q *PacketQueue) signal() {
 func (q *PacketQueue) Enqueue(packet *Packet) EnqueueResult {
 	if packet == nil {
 		return EnqueueResult{Reason: QueueDropPacketTooLarge}
+	}
+	if packet.Released() {
+		return EnqueueResult{
+			Reason:         QueueDropAlreadyReleased,
+			DroppedPackets: 1,
+			DroppedBytes:   packet.Len(),
+		}
 	}
 
 	q.mu.Lock()

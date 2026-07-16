@@ -5,6 +5,7 @@ package device
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"os"
 	"sync"
@@ -31,6 +32,26 @@ type blockingWriteTUN struct {
 	*rawTestTUN
 	writeStarted chan struct{}
 	writeOnce    sync.Once
+}
+
+type faultTransportManager struct {
+	transport.Manager
+	addErr    error
+	updateErr error
+}
+
+func (m *faultTransportManager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
+	if m.addErr != nil {
+		return m.addErr
+	}
+	return m.Manager.AddPeer(id, config)
+}
+
+func (m *faultTransportManager) UpdatePeer(id transport.PeerID, config transport.PeerConfig) error {
+	if m.updateErr != nil {
+		return m.updateErr
+	}
+	return m.Manager.UpdatePeer(id, config)
 }
 
 func (t *blockingWriteTUN) Write(_ [][]byte, _ int) (int, error) {
@@ -253,13 +274,18 @@ func TestRawDeviceRechecksQueuedPacketGenerationBeforeTUNWrite(t *testing.T) {
 	copy(buffer[transport.PacketHeadroom:], packetBytes)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { releases.Add(1) })
 
-	// Hold the final writer gate. The dispatcher accepts generation 1 and
-	// queues it, then generation 2 installs before the TUN write is allowed.
-	devices[1].state.Lock()
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: packet})
+	// Model a packet already dequeued by the writer when a replacement session
+	// becomes active. The final write linearization must reject it.
 	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 2, Type: transport.EventSessionUp})
 	waitGeneration(t, devices[1], ids[0], 2)
-	devices[1].state.Unlock()
+	writeItems, bufs := devices[1].beginTUNWrite([]rawInboundPacket{{
+		peerID:     ids[0],
+		generation: 1,
+		packet:     packet,
+	}}, nil)
+	if len(writeItems) != 0 || len(bufs) != 0 {
+		t.Fatalf("stale dequeued packet was committed: items=%d buffers=%d", len(writeItems), len(bufs))
+	}
 	expectNoRawPacket(t, tuns[1])
 	deadline := time.Now().Add(time.Second)
 	for releases.Load() != 1 && time.Now().Before(deadline) {
@@ -313,6 +339,19 @@ func TestRawDeviceBatchSizeUsesOnlyTUN(t *testing.T) {
 	device.Close()
 }
 
+func TestParseRawIPPacketRejectsUnsupportedIPv6Jumbogram(t *testing.T) {
+	packet := make([]byte, 48)
+	packet[0] = 6 << 4
+	packet[6] = 0 // Hop-by-Hop options, where a Jumbo Payload option would live.
+	packet[7] = 64
+	if _, _, _, err := parseRawIPPacket(packet); !errors.Is(err, ErrMalformedIP) {
+		t.Fatalf("jumbogram parse error = %v, want ErrMalformedIP", err)
+	}
+	if _, _, length, err := parseRawIPPacket(packet[:40]); err != nil || length != 40 {
+		t.Fatalf("empty regular IPv6 packet rejected: length=%d err=%v", length, err)
+	}
+}
+
 func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
 	tunDevice := &blockingWriteTUN{
 		rawTestTUN:   newRawTestTUN(1),
@@ -348,4 +387,146 @@ func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Close deadlocked behind in-flight TUN write")
 	}
+}
+
+func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
+	tunDevice := &blockingWriteTUN{
+		rawTestTUN:   newRawTestTUN(1),
+		writeStarted: make(chan struct{}),
+	}
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := rawPeerID(1)
+	if err := device.AddPeer(id, RawPeerConfig{InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, device, id, 1)
+	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	var inFlightReleases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
+	copy(buffer[transport.PacketHeadroom:], packetBytes)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { inFlightReleases.Add(1) })
+	manager.InjectEvent(transport.Event{PeerID: id, Generation: 1, Type: transport.EventPacket, Packet: packet})
+	select {
+	case <-tunDevice.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("TUN write did not start")
+	}
+
+	down := make(chan error, 1)
+	go func() { down <- device.Down() }()
+	select {
+	case err := <-down:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Down waited for in-flight TUN write")
+	}
+	if device.generationActive(id, 1) {
+		t.Fatal("Down returned with the old generation still active")
+	}
+
+	var postDownReleases atomic.Int32
+	postDownBuffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
+	copy(postDownBuffer[transport.PacketHeadroom:], packetBytes)
+	postDown, _ := transport.NewPacket(postDownBuffer, transport.PacketHeadroom, len(packetBytes), func() { postDownReleases.Add(1) })
+	manager.InjectEvent(transport.Event{PeerID: id, Generation: 1, Type: transport.EventPacket, Packet: postDown})
+	deadline := time.Now().Add(time.Second)
+	for postDownReleases.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := postDownReleases.Load(); got != 1 {
+		t.Fatalf("post-Down packet released %d times, want 1", got)
+	}
+	if got := inFlightReleases.Load(); got != 0 {
+		t.Fatalf("in-flight packet released before blocked Write returned: %d", got)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := inFlightReleases.Load(); got != 1 {
+		t.Fatalf("in-flight packet released %d times after Close, want 1", got)
+	}
+}
+
+func TestRawDeviceManagerFailureDoesNotChangePolicy(t *testing.T) {
+	fault := errors.New("injected manager failure")
+	t.Run("add", func(t *testing.T) {
+		tunDevice := newRawTestTUN(1)
+		manager := &faultTransportManager{
+			Manager: transporttest.NewManager(transporttest.Options{}),
+			addErr:  fault,
+		}
+		device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer device.Close()
+		id := rawPeerID(1)
+		err = device.AddPeer(id, RawPeerConfig{
+			OutboundRoutes: []netip.Prefix{mustPrefix("10.0.0.0/8")},
+			InboundSources: []netip.Prefix{mustPrefix("192.0.2.0/24")},
+		})
+		if !errors.Is(err, fault) {
+			t.Fatalf("AddPeer error = %v, want injected failure", err)
+		}
+		if _, ok := device.peers[id]; ok {
+			t.Fatal("failed AddPeer installed local peer config")
+		}
+		if _, ok := device.policies.route(netip.MustParseAddr("10.1.2.3")); ok {
+			t.Fatal("failed AddPeer installed outbound route")
+		}
+		if device.policies.permitsSource(id, netip.MustParseAddr("192.0.2.1")) {
+			t.Fatal("failed AddPeer installed inbound source policy")
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		tunDevice := newRawTestTUN(1)
+		manager := &faultTransportManager{Manager: transporttest.NewManager(transporttest.Options{})}
+		device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer device.Close()
+		id := rawPeerID(1)
+		oldConfig := RawPeerConfig{
+			OutboundRoutes: []netip.Prefix{mustPrefix("10.0.0.0/8")},
+			InboundSources: []netip.Prefix{mustPrefix("192.0.2.0/24")},
+		}
+		if err := device.AddPeer(id, oldConfig); err != nil {
+			t.Fatal(err)
+		}
+		manager.updateErr = fault
+		err = device.UpdatePeer(id, RawPeerConfig{
+			Transport:      transport.PeerConfig{TxQueueBytes: 1024},
+			OutboundRoutes: []netip.Prefix{mustPrefix("203.0.113.0/24")},
+			InboundSources: []netip.Prefix{mustPrefix("198.51.100.0/24")},
+		})
+		if !errors.Is(err, fault) {
+			t.Fatalf("UpdatePeer error = %v, want injected failure", err)
+		}
+		if got, ok := device.policies.route(netip.MustParseAddr("10.1.2.3")); !ok || got != id {
+			t.Fatalf("old outbound route changed after failed update: peer=%x ok=%v", got[0], ok)
+		}
+		if _, ok := device.policies.route(netip.MustParseAddr("203.0.113.1")); ok {
+			t.Fatal("failed UpdatePeer installed new outbound route")
+		}
+		if !device.policies.permitsSource(id, netip.MustParseAddr("192.0.2.1")) {
+			t.Fatal("failed UpdatePeer removed old source policy")
+		}
+		if device.policies.permitsSource(id, netip.MustParseAddr("198.51.100.1")) {
+			t.Fatal("failed UpdatePeer installed new source policy")
+		}
+		if got := device.peers[id].Transport.TxQueueBytes; got != oldConfig.Transport.TxQueueBytes {
+			t.Fatalf("local peer config changed after failed update: queue=%d", got)
+		}
+	})
 }
