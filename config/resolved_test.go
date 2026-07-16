@@ -537,6 +537,7 @@ MaxUnauthenticatedConnections = 12
 AuthAttemptsPerSecond = 7
 AuthBurst = 9
 ConnectIPPath = "/custom/connect-ip/"
+MetricsListenAddress = "127.0.0.1:9090"
 
 [[Peer]]
 PeerID = %q
@@ -582,8 +583,18 @@ MaxRx = "40 Mbps"
 	transport := resolved.Transport()
 	if !transport.DisableKeepAlive() || transport.KeepAlive() != 0 || !transport.IgnoreClientBandwidth() ||
 		transport.InboundQueueBytes() != 131072 || transport.MaxUnauthenticatedConnections() != 12 ||
-		transport.AuthAttemptsPerSecond() != 7 || transport.AuthBurst() != 9 || transport.ConnectIPPath() != "/custom/connect-ip/" {
+		transport.AuthAttemptsPerSecond() != 7 || transport.AuthBurst() != 9 || transport.ConnectIPPath() != "/custom/connect-ip/" ||
+		transport.MetricsListenAddress() != "127.0.0.1:9090" {
 		t.Fatalf("unexpected resolved transport: %+v", transport)
+	}
+	changed := cloneConfig(roundTrip)
+	changed.Transport.MetricsListenAddress = "127.0.0.1:9091"
+	changedResolved, err := Resolve(&changed, ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changedResolved.Fingerprint() == resolved.Fingerprint() {
+		t.Fatal("metrics listen address did not change the resolved fingerprint")
 	}
 	peer := resolved.Peers()[0]
 	if len(peer.AssignedToPeer()) != 1 || len(peer.AssignedByPeer()) != 1 || len(peer.RoutesToPeer()) != 1 ||

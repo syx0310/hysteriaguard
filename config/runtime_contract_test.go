@@ -147,3 +147,24 @@ func TestRuntimeContractBandwidthBound(t *testing.T) {
 		t.Fatalf("programmatic bandwidth limit error = %v", err)
 	}
 }
+
+func TestMetricsListenAddressValidation(t *testing.T) {
+	for _, value := range []string{"127.0.0.1:9090", "0.0.0.0:9090", "[::1]:9090", "[::]:9090"} {
+		config := twoDialPeerConfig()
+		config.Transport.MetricsListenAddress = value
+		if err := config.NormalizeAndValidate(); err != nil {
+			t.Errorf("numeric metrics address %q rejected: %v", value, err)
+		}
+	}
+	for _, value := range []string{"localhost:9090", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:http", "127.0.0.1"} {
+		config := twoDialPeerConfig()
+		config.Transport.MetricsListenAddress = value
+		if err := config.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "MetricsListenAddress") {
+			t.Errorf("invalid metrics address %q error = %v", value, err)
+		}
+	}
+	unknown := strings.Replace(minimalConfig(), "[[Peer]]", "[Transport]\nMetricsAddress = \"127.0.0.1:9090\"\n\n[[Peer]]", 1)
+	if _, err := Load([]byte(unknown)); err == nil {
+		t.Fatalf("unknown metrics field error = %v", err)
+	}
+}

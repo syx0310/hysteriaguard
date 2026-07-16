@@ -108,6 +108,7 @@ type TransportConfig struct {
 	ConnectIPPath                 string   `toml:"ConnectIPPath,omitempty"`
 	SocketReceiveBytes            int      `toml:"SocketReceiveBytes,omitempty"`
 	SocketSendBytes               int      `toml:"SocketSendBytes,omitempty"`
+	MetricsListenAddress          string   `toml:"MetricsListenAddress,omitempty"`
 	QLogDirectory                 string   `toml:"QLogDirectory,omitempty"`
 }
 
@@ -360,6 +361,11 @@ func (t *TransportConfig) normalizeAndValidate(mtu int) error {
 	if t.SocketReceiveBytes > MaxSocketBufferBytes || t.SocketSendBytes > MaxSocketBufferBytes {
 		return fmt.Errorf("Transport socket buffers must not exceed %d bytes", MaxSocketBufferBytes)
 	}
+	if t.MetricsListenAddress != "" {
+		if err := validateNumericListenAddress(t.MetricsListenAddress); err != nil {
+			return fmt.Errorf("Transport.MetricsListenAddress: %w", err)
+		}
+	}
 	if err := validateConnectIPPath(t.ConnectIPPath); err != nil {
 		return fmt.Errorf("Transport.ConnectIPPath: %w", err)
 	}
@@ -553,6 +559,17 @@ func validateListenAddress(value string) error {
 	_, port, err := net.SplitHostPort(value)
 	if err != nil || port == "" {
 		return errors.New("must be [host]:port")
+	}
+	return validatePort(port)
+}
+
+func validateNumericListenAddress(value string) error {
+	host, port, err := net.SplitHostPort(value)
+	if err != nil || host == "" || port == "" {
+		return errors.New("must be numeric host:port")
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		return errors.New("host must be a numeric IP address")
 	}
 	return validatePort(port)
 }

@@ -244,6 +244,7 @@ type ResolvedTransport struct {
 	connectIPPath                 string
 	socketReceiveBytes            int
 	socketSendBytes               int
+	metricsListenAddress          string
 	qlogDirectory                 string
 }
 
@@ -259,12 +260,13 @@ func (t ResolvedTransport) MaxCapsuleBytes() int            { return t.maxCapsul
 func (t ResolvedTransport) MaxUnauthenticatedConnections() int {
 	return t.maxUnauthenticatedConnections
 }
-func (t ResolvedTransport) AuthAttemptsPerSecond() int { return t.authAttemptsPerSecond }
-func (t ResolvedTransport) AuthBurst() int             { return t.authBurst }
-func (t ResolvedTransport) ConnectIPPath() string      { return t.connectIPPath }
-func (t ResolvedTransport) SocketReceiveBytes() int    { return t.socketReceiveBytes }
-func (t ResolvedTransport) SocketSendBytes() int       { return t.socketSendBytes }
-func (t ResolvedTransport) QLogDirectory() string      { return t.qlogDirectory }
+func (t ResolvedTransport) AuthAttemptsPerSecond() int   { return t.authAttemptsPerSecond }
+func (t ResolvedTransport) AuthBurst() int               { return t.authBurst }
+func (t ResolvedTransport) ConnectIPPath() string        { return t.connectIPPath }
+func (t ResolvedTransport) SocketReceiveBytes() int      { return t.socketReceiveBytes }
+func (t ResolvedTransport) SocketSendBytes() int         { return t.socketSendBytes }
+func (t ResolvedTransport) MetricsListenAddress() string { return t.metricsListenAddress }
+func (t ResolvedTransport) QLogDirectory() string        { return t.qlogDirectory }
 func (t ResolvedTransport) String() string {
 	return fmt.Sprintf("transport queue_bytes=%d inbound_queue_bytes=%d qlog=<redacted>", t.queueBytes, t.inboundQueueBytes)
 }
@@ -756,6 +758,7 @@ func resolvedTransport(config TransportConfig) ResolvedTransport {
 		connectIPPath:                 config.ConnectIPPath,
 		socketReceiveBytes:            config.SocketReceiveBytes,
 		socketSendBytes:               config.SocketSendBytes,
+		metricsListenAddress:          config.MetricsListenAddress,
 		qlogDirectory:                 config.QLogDirectory,
 	}
 }
