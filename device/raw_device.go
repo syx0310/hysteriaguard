@@ -74,6 +74,14 @@ type rawWorker struct {
 	registered bool
 }
 
+type rawOutboundSnapshot struct {
+	peerID            transport.PeerID
+	identity          transport.SendIdentity
+	generation        uint64
+	activeIncarnation uint64
+	innerMTU          int
+}
+
 // RawDevice routes complete IP packets between TUN and a transport.Manager.
 // It starts no Noise, handshake, encryption, or decryption workers.
 type RawDevice struct {
@@ -94,7 +102,7 @@ type RawDevice struct {
 	}
 	writeGate sync.Mutex
 	closing   atomic.Bool
-	configMu  sync.Mutex
+	configMu  sync.RWMutex
 	peers     map[transport.PeerID]RawPeerConfig
 	catalogMu sync.Mutex
 	catalog   map[transport.PeerID]*rawPeerCatalogEntry
@@ -605,6 +613,41 @@ func appendPacketRelease(callbacks *transport.PacketReleaseCallbacks, packet *tr
 	callbacks.Append(deferred)
 }
 
+func (d *RawDevice) captureOutbound(destination netip.Addr, betweenRunReads func()) (rawOutboundSnapshot, bool) {
+	runBefore := d.activeRunGeneration.Load()
+	if runBefore == 0 {
+		return rawOutboundSnapshot{}, false
+	}
+	if betweenRunReads != nil {
+		betweenRunReads()
+	}
+	d.configMu.RLock()
+	defer d.configMu.RUnlock()
+	peerID, ok := d.policies.route(destination)
+	if !ok {
+		return rawOutboundSnapshot{}, false
+	}
+	peerConfig, ok := d.peers[peerID]
+	if !ok {
+		return rawOutboundSnapshot{}, false
+	}
+	generation, activeIncarnation, innerMTU := d.activeSession(peerID)
+	runAfter := d.activeRunGeneration.Load()
+	if runBefore != runAfter {
+		return rawOutboundSnapshot{}, false
+	}
+	return rawOutboundSnapshot{
+		peerID: peerID,
+		identity: transport.SendIdentity{
+			RunGeneration: runBefore,
+			Incarnation:   peerConfig.Transport.Incarnation,
+		},
+		generation:        generation,
+		activeIncarnation: activeIncarnation,
+		innerMTU:          innerMTU,
+	}, true
+}
+
 func (d *RawDevice) readTUN(worker *rawWorker) {
 	defer worker.finish()
 	batchSize := d.BatchSize()
@@ -654,17 +697,23 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 				appendPacketRelease(&callbacks, packet)
 				continue
 			}
-			peerID, ok := d.policies.route(destination)
+			snapshot, ok := d.captureOutbound(destination, nil)
 			if !ok {
 				appendPacketRelease(&callbacks, packet)
 				continue
 			}
-			generation, incarnation, innerMTU := d.activeSession(peerID)
-			if innerMTU > 0 && packet.Len() > innerMTU {
-				callbacks.Append(d.handleOutboundPacketTooLarge(peerID, d.activeRunGeneration.Load(), incarnation, generation, innerMTU, packet))
+			if snapshot.innerMTU > 0 && packet.Len() > snapshot.innerMTU {
+				callbacks.Append(d.handleOutboundPacketTooLarge(
+					snapshot.peerID,
+					snapshot.identity.RunGeneration,
+					snapshot.activeIncarnation,
+					snapshot.generation,
+					snapshot.innerMTU,
+					packet,
+				))
 				continue
 			}
-			d.transport.Send(peerID, packet)
+			d.transport.Send(snapshot.peerID, snapshot.identity, packet)
 		}
 		for i := range packets {
 			if packets[i] != nil {

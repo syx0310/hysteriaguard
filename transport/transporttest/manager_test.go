@@ -18,6 +18,20 @@ func testPeerID(value byte) (id transport.PeerID) {
 	return id
 }
 
+func currentSendIdentity(manager *Manager, id transport.PeerID) transport.SendIdentity {
+	manager.mu.Lock()
+	identity := transport.SendIdentity{RunGeneration: manager.runGeneration}
+	if peer := manager.peers[id]; peer != nil {
+		identity.Incarnation = peer.config.Incarnation
+	}
+	manager.mu.Unlock()
+	return identity
+}
+
+func sendCurrent(manager *Manager, id transport.PeerID, packet *transport.Packet) transport.SendResult {
+	return manager.Send(id, currentSendIdentity(manager, id), packet)
+}
+
 func nextEvent(t *testing.T, manager *Manager) transport.Event {
 	t.Helper()
 	select {
@@ -97,21 +111,21 @@ func TestManagerSendOwnershipOnEveryResult(t *testing.T) {
 		return p
 	}
 
-	result := manager.Send(id, packet())
+	result := sendCurrent(manager, id, packet())
 	if result.Status != transport.SendDroppedNotRunning {
 		t.Fatalf("not-running status = %v", result.Status)
 	}
 	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
 		t.Fatal(err)
 	}
-	result = manager.Send(id, packet())
+	result = sendCurrent(manager, id, packet())
 	if result.Status != transport.SendDroppedUnknownPeer {
 		t.Fatalf("unknown-peer status = %v", result.Status)
 	}
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
 	}
-	result = manager.Send(id, packet())
+	result = sendCurrent(manager, id, packet())
 	if result.Status != transport.SendDroppedClosed {
 		t.Fatalf("closed status = %v", result.Status)
 	}
@@ -132,11 +146,47 @@ func TestManagerRejectsReleasedPacket(t *testing.T) {
 	nextEvent(t, manager)
 	packet := transport.NewPacketCopy([]byte{1})
 	packet.Release()
-	result := manager.Send(id, packet)
+	result := sendCurrent(manager, id, packet)
 	if result.Status != transport.SendDroppedReleased || result.Err != transport.ErrPacketReleased {
 		t.Fatalf("released Send result = %+v", result)
 	}
 	manager.Close()
+}
+
+func TestManagerRejectsStaleSendIdentity(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	const incarnation = 11
+	if err := manager.AddPeer(id, transport.PeerConfig{Incarnation: incarnation}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{RunGeneration: 7}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	var releases atomic.Int32
+	for _, identity := range []transport.SendIdentity{
+		{RunGeneration: 6, Incarnation: incarnation},
+		{RunGeneration: 7, Incarnation: incarnation + 1},
+	} {
+		packet, err := transport.NewPacket(make([]byte, 1), 0, 1, func() { releases.Add(1) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := manager.Send(id, identity, packet)
+		if result.Status != transport.SendDroppedStaleIdentity || !errors.Is(result.Err, transport.ErrStaleIdentity) || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
+			t.Fatalf("stale identity %+v result = %+v", identity, result)
+		}
+		if !packet.Released() {
+			t.Fatal("stale identity packet ownership was not released")
+		}
+	}
+	if releases.Load() != 2 {
+		t.Fatalf("stale identity callbacks = %d, want 2", releases.Load())
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestManagerSessionUpIsImmediatelySendable(t *testing.T) {
@@ -153,7 +203,7 @@ func TestManagerSessionUpIsImmediatelySendable(t *testing.T) {
 	if event.Type != transport.EventSessionUp {
 		t.Fatalf("first event = %v, want SessionUp", event.Type)
 	}
-	result := manager.Send(id, transport.NewPacketCopy([]byte{1}))
+	result := sendCurrent(manager, id, transport.NewPacketCopy([]byte{1}))
 	if !result.Accepted() {
 		t.Fatalf("Send immediately after SessionUp = %+v, want accepted", result)
 	}
@@ -181,7 +231,7 @@ func TestManagerStartEventFailureRollsBackAndReleases(t *testing.T) {
 	var releases atomic.Int32
 	buffer := make([]byte, transport.PacketHeadroom+1)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
-	if result := manager.Send(up.PeerID, packet); !result.Accepted() {
+	if result := sendCurrent(manager, up.PeerID, packet); !result.Accepted() {
 		t.Fatalf("Send after first SessionUp = %+v, want accepted", result)
 	}
 	cancel() // The second unbuffered SessionUp must fail and roll back the run.
@@ -195,7 +245,7 @@ func TestManagerStartEventFailureRollsBackAndReleases(t *testing.T) {
 		t.Fatal("second peer remained active after Start rollback")
 	}
 	packet = transport.NewPacketCopy([]byte{2})
-	if result := manager.Send(first, packet); result.Status != transport.SendDroppedNotRunning {
+	if result := sendCurrent(manager, first, packet); result.Status != transport.SendDroppedNotRunning {
 		t.Fatalf("Send after rollback = %+v, want not running", result)
 	}
 	deadline := time.Now().Add(time.Second)
@@ -241,8 +291,8 @@ func TestManagerSlowPeerDoesNotBlockFastPeer(t *testing.T) {
 	nextEvent(t, destination)
 	nextEvent(t, destination)
 
-	source.Send(slowID, transport.NewPacketCopy([]byte{1}))
-	source.Send(fastID, transport.NewPacketCopy([]byte{2}))
+	sendCurrent(source, slowID, transport.NewPacketCopy([]byte{1}))
+	sendCurrent(source, fastID, transport.NewPacketCopy([]byte{2}))
 	event := nextEvent(t, destination)
 	if event.PeerID != remoteFastID || event.Packet.Bytes()[0] != 2 {
 		t.Fatalf("slow peer blocked fast peer: peer=%x packet=%v", event.PeerID[0], event.Packet.Bytes())
@@ -311,7 +361,7 @@ func TestManagerParentContextCancellationStopsAndDrains(t *testing.T) {
 	var releases atomic.Int32
 	buffer := make([]byte, transport.PacketHeadroom+1)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
-	if result := source.Send(sourcePeer, packet); !result.Accepted() {
+	if result := sendCurrent(source, sourcePeer, packet); !result.Accepted() {
 		t.Fatalf("Send before cancellation = %+v", result)
 	}
 	cancel()
@@ -333,7 +383,7 @@ func TestManagerParentContextCancellationStopsAndDrains(t *testing.T) {
 		t.Fatalf("release callback ran %d times, want 1", got)
 	}
 	packet = transport.NewPacketCopy([]byte{2})
-	if result := source.Send(sourcePeer, packet); result.Status != transport.SendDroppedNotRunning {
+	if result := sendCurrent(source, sourcePeer, packet); result.Status != transport.SendDroppedNotRunning {
 		t.Fatalf("Send after cancellation = %+v, want not running", result)
 	}
 	source.Close()
@@ -427,7 +477,7 @@ func TestManagerStopReleasesQueuedPacketOnce(t *testing.T) {
 	var releases atomic.Int32
 	buffer := make([]byte, transport.PacketHeadroom+1)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
-	manager.Send(id, packet)
+	sendCurrent(manager, id, packet)
 	if err := manager.Stop(); err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +512,7 @@ func TestManagerSendCannotEnqueueAfterStopDrain(t *testing.T) {
 	buffer := make([]byte, transport.PacketHeadroom+1)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
 	sendResult := make(chan transport.SendResult, 1)
-	go func() { sendResult <- manager.Send(id, packet) }()
+	go func() { sendResult <- sendCurrent(manager, id, packet) }()
 	<-reachedEnqueue
 
 	stopped := make(chan error, 1)
@@ -580,7 +630,7 @@ func TestManagerWorkerReleaseCallbackCanClose(t *testing.T) {
 
 	callbackResult := make(chan error, 1)
 	var releases atomic.Int32
-	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+	if result := sendCurrent(manager, id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	select {
@@ -609,7 +659,7 @@ func TestManagerStopWorkerReleaseCallbackCanClose(t *testing.T) {
 	dequeued, resume := holdNextPeerPacket(t, manager)
 	callbackResult := make(chan error, 1)
 	var releases atomic.Int32
-	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+	if result := sendCurrent(manager, id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -656,7 +706,7 @@ func TestManagerStopWorkerReleaseCallbackCanStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -701,7 +751,7 @@ func TestManagerStopAfterSuccessorWaitsForOwnershipNotCallback(t *testing.T) {
 	}
 	nextEvent(t, manager)
 	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-callbackStarted
@@ -739,7 +789,7 @@ func TestManagerConcurrentStopsJoinOwnershipCompletion(t *testing.T) {
 	nextEvent(t, manager)
 	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
 	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -791,7 +841,7 @@ func TestManagerCloseJoinsStructuralStopOwnership(t *testing.T) {
 	nextEvent(t, manager)
 	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
 	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -851,7 +901,7 @@ func TestManagerStartWaitsForPriorReleaseAndSessionDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -906,7 +956,7 @@ func TestManagerRemovePeerWorkerReleaseCallbackCanClose(t *testing.T) {
 	dequeued, resume := holdNextPeerPacket(t, manager)
 	callbackResult := make(chan error, 1)
 	var releases atomic.Int32
-	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+	if result := sendCurrent(manager, id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -956,7 +1006,7 @@ func TestManagerAddPeerRollbackWorkerReleaseCallbackCanClose(t *testing.T) {
 
 	callbackResult := make(chan error, 1)
 	var releases atomic.Int32
-	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+	if result := sendCurrent(manager, id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -997,7 +1047,7 @@ func TestManagerCloseWorkerReleaseCallbackCanClose(t *testing.T) {
 	dequeued, resume := holdNextPeerPacket(t, manager)
 	callbackResult := make(chan error, 1)
 	var releases atomic.Int32
-	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+	if result := sendCurrent(manager, id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -1038,7 +1088,7 @@ func TestManagerConcurrentCloseWaitsForWorkerOwnership(t *testing.T) {
 	nextEvent(t, manager)
 	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
 	packet, callbackStarted, allowCallback := blockingCallbackPacket(t)
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -1100,7 +1150,7 @@ func TestManagerParentCancellationWorkerReleaseCallbackCanOwnClose(t *testing.T)
 	callbackResult := make(chan error, 1)
 	var releases atomic.Int32
 	packet := closeCallbackPacket(t, manager, callbackResult, &releases)
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("Send result = %+v", result)
 	}
 	<-dequeued
@@ -1143,7 +1193,7 @@ func TestManagerOversizeReleaseCallbackCanReenterSetMark(t *testing.T) {
 		callbackResult <- manager.SetMark(7)
 	})
 	sent := make(chan transport.SendResult, 1)
-	go func() { sent <- manager.Send(id, packet) }()
+	go func() { sent <- sendCurrent(manager, id, packet) }()
 	select {
 	case result := <-sent:
 		if result.Accepted() || result.Status != transport.SendDroppedQueueFull {
@@ -1194,12 +1244,12 @@ func TestManagerEvictionReleaseCallbackCanReenterSetMark(t *testing.T) {
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
 		callbackResult <- manager.SetMark(9)
 	})
-	if result := manager.Send(id, packet); !result.Accepted() {
+	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("initial Send result = %+v", result)
 	}
 
 	sent := make(chan transport.SendResult, 1)
-	go func() { sent <- manager.Send(id, transport.NewPacketCopy([]byte{2})) }()
+	go func() { sent <- sendCurrent(manager, id, transport.NewPacketCopy([]byte{2})) }()
 	select {
 	case result := <-sent:
 		if !result.Accepted() || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
@@ -1234,7 +1284,7 @@ func TestManagerOversizeReleaseCallbackCanClose(t *testing.T) {
 		callbackResult <- manager.Close()
 	})
 	sent := make(chan transport.SendResult, 1)
-	go func() { sent <- manager.Send(id, packet) }()
+	go func() { sent <- sendCurrent(manager, id, packet) }()
 	select {
 	case result := <-sent:
 		if result.Accepted() || result.Status != transport.SendDroppedQueueFull {

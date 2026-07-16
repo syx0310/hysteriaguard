@@ -692,7 +692,7 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	return nil
 }
 
-func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.SendResult {
+func (m *Manager) Send(id transport.PeerID, identity transport.SendIdentity, packet *transport.Packet) transport.SendResult {
 	if packet == nil {
 		return transport.SendResult{Status: transport.SendDroppedQueueFull, Err: transport.ErrNilPacket}
 	}
@@ -723,6 +723,18 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 		m.mu.Unlock()
 		callbacks.Run()
 		return transport.SendResult{Status: transport.SendDroppedUnknownPeer, DroppedPackets: 1, DroppedBytes: packet.Len(), Err: transport.ErrUnknownPeer}
+	}
+	if identity.RunGeneration != m.runGeneration || identity.Incarnation != peer.config.Incarnation {
+		droppedBytes := packet.Len()
+		callbacks, _ := packet.ReleaseDeferred()
+		m.mu.Unlock()
+		callbacks.Run()
+		return transport.SendResult{
+			Status:         transport.SendDroppedStaleIdentity,
+			DroppedPackets: 1,
+			DroppedBytes:   droppedBytes,
+			Err:            transport.ErrStaleIdentity,
+		}
 	}
 	queue := peer.queue
 	epoch := m.sendEpoch

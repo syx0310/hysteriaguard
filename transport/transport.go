@@ -36,6 +36,7 @@ var (
 	ErrUnknownPeer    = errors.New("unknown transport peer")
 	ErrNilPacket      = errors.New("nil transport packet")
 	ErrPacketReleased = errors.New("transport packet was already released")
+	ErrStaleIdentity  = errors.New("stale transport send identity")
 )
 
 // PeerID is a stable transport identity. Authentication implementations are
@@ -77,11 +78,21 @@ const (
 	SendDroppedQueueFull
 	SendDroppedClosed
 	SendDroppedReleased
+	SendDroppedStaleIdentity
 )
+
+// SendIdentity binds one outbound packet to the Manager run and peer
+// membership observed by the Device during routing.
+type SendIdentity struct {
+	RunGeneration uint64
+	Incarnation   uint64
+}
 
 // SendResult reports the synchronous queueing decision. Send always transfers
 // ownership of a live packet to the Manager, regardless of this result. An
-// already released packet has no ownership to transfer and is rejected.
+// already released packet has no ownership to transfer and is rejected. A
+// Manager must atomically reject SendIdentity values that do not match its
+// current run and peer membership.
 type SendResult struct {
 	Status         SendStatus
 	DroppedPackets int
@@ -136,7 +147,7 @@ type Manager interface {
 	AddPeer(PeerID, PeerConfig) error
 	UpdatePeer(PeerID, PeerConfig) error
 	RemovePeer(PeerID) error
-	Send(PeerID, *Packet) SendResult
+	Send(PeerID, SendIdentity, *Packet) SendResult
 	Events() <-chan Event
 	SetMark(uint32) error
 	Close() error

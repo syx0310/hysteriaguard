@@ -56,6 +56,22 @@ type immediateInboundManager struct {
 	injected atomic.Bool
 }
 
+type blockedRawSend struct {
+	peerID   transport.PeerID
+	identity transport.SendIdentity
+	packet   *transport.Packet
+}
+
+type blockingSendManager struct {
+	transport.Manager
+	entered  chan blockedRawSend
+	resume   chan struct{}
+	result   chan transport.SendResult
+	observed chan []byte
+	once     sync.Once
+	calls    atomic.Int32
+}
+
 func (m *faultTransportManager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
 	if m.addErr != nil {
 		return m.addErr
@@ -97,6 +113,37 @@ func (m *immediateInboundManager) AddPeer(id transport.PeerID, config transport.
 	case <-time.After(time.Second):
 		return errors.New("immediate inbound event was not processed")
 	}
+}
+
+func newBlockingSendManager(manager transport.Manager) *blockingSendManager {
+	return &blockingSendManager{
+		Manager:  manager,
+		entered:  make(chan blockedRawSend, 1),
+		resume:   make(chan struct{}),
+		result:   make(chan transport.SendResult, 1),
+		observed: make(chan []byte, 16),
+	}
+}
+
+func (m *blockingSendManager) Send(id transport.PeerID, identity transport.SendIdentity, packet *transport.Packet) transport.SendResult {
+	m.calls.Add(1)
+	blocked := false
+	m.once.Do(func() {
+		blocked = true
+		m.entered <- blockedRawSend{peerID: id, identity: identity, packet: packet}
+		<-m.resume
+	})
+	var observed []byte
+	if !blocked {
+		observed = append([]byte(nil), packet.Bytes()...)
+	}
+	result := m.Manager.Send(id, identity, packet)
+	if blocked {
+		m.result <- result
+	} else {
+		m.observed <- observed
+	}
+	return result
 }
 
 func (t *blockingWriteTUN) Write(_ [][]byte, _ int) (int, error) {
@@ -570,6 +617,154 @@ func TestRawDeviceRemoveReaddRejectsPreviousIncarnationEvents(t *testing.T) {
 	generation, incarnation, innerMTU := device.activeSession(peerID)
 	if generation != 2 || incarnation != newIncarnation || innerMTU != 1400 {
 		t.Fatalf("active session = generation %d incarnation %d MTU %d", generation, incarnation, innerMTU)
+	}
+}
+
+func TestRawDeviceOutboundSendRejectsRemovedMembershipSnapshot(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	inner := transporttest.NewManager(transporttest.Options{})
+	manager := newBlockingSendManager(inner)
+	device, peerID, oldConfig := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	var resumeOnce sync.Once
+	resumeSend := func() { resumeOnce.Do(func() { close(manager.resume) }) }
+	t.Cleanup(resumeSend)
+	oldIncarnation := currentIncarnation(t, device, peerID)
+	oldPacket := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), 20)
+	tunDevice.outbound <- oldPacket
+	var blocked blockedRawSend
+	select {
+	case blocked = <-manager.entered:
+	case <-time.After(time.Second):
+		t.Fatal("outbound Send did not reach the blocking manager")
+	}
+	if blocked.peerID != peerID || blocked.identity.RunGeneration != 1 || blocked.identity.Incarnation != oldIncarnation {
+		t.Fatalf("captured send = peer %x identity %+v", blocked.peerID[0], blocked.identity)
+	}
+	if !device.configMu.TryLock() {
+		t.Fatal("RawDevice retained configMu across Manager.Send")
+	}
+	device.configMu.Unlock()
+
+	newConfig := oldConfig
+	newConfig.OutboundRoutes = []netip.Prefix{mustPrefix("198.51.100.1/32")}
+	reloaded := make(chan error, 1)
+	go func() {
+		if err := device.RemovePeer(peerID); err != nil {
+			reloaded <- err
+			return
+		}
+		reloaded <- device.AddPeer(peerID, newConfig)
+	}()
+	select {
+	case err := <-reloaded:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemovePeer/AddPeer waited for the blocked Manager.Send")
+	}
+	waitGeneration(t, device, peerID, 2)
+	newIncarnation := currentIncarnation(t, device, peerID)
+	if newIncarnation == oldIncarnation {
+		t.Fatalf("re-added peer reused incarnation %d", newIncarnation)
+	}
+	resumeSend()
+	select {
+	case result := <-manager.result:
+		if result.Status != transport.SendDroppedStaleIdentity || !errors.Is(result.Err, transport.ErrStaleIdentity) || result.DroppedPackets != 1 || result.DroppedBytes != len(oldPacket) {
+			t.Fatalf("old membership send result = %+v", result)
+		}
+		if !blocked.packet.Released() {
+			t.Fatal("old membership packet ownership was not released")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked old-membership Send did not return")
+	}
+
+	newPacket := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.1"), 20)
+	tunDevice.outbound <- oldPacket
+	tunDevice.outbound <- newPacket
+	select {
+	case observed := <-manager.observed:
+		if !bytes.Equal(observed, newPacket) {
+			t.Fatalf("first post-reload Manager packet = %x, want new-route packet %x", observed, newPacket)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new outbound route did not reach Manager.Send")
+	}
+	if calls := manager.calls.Load(); calls != 2 {
+		t.Fatalf("Manager Send calls = %d, want blocked old snapshot and new-route packet", calls)
+	}
+}
+
+func TestRawDeviceOutboundSendRejectsPreviousRunSnapshot(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	inner := transporttest.NewManager(transporttest.Options{})
+	manager := newBlockingSendManager(inner)
+	device, peerID, _ := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	var resumeOnce sync.Once
+	resumeSend := func() { resumeOnce.Do(func() { close(manager.resume) }) }
+	t.Cleanup(resumeSend)
+	incarnation := currentIncarnation(t, device, peerID)
+	packet := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), 20)
+	tunDevice.outbound <- packet
+	var blocked blockedRawSend
+	select {
+	case blocked = <-manager.entered:
+	case <-time.After(time.Second):
+		t.Fatal("outbound Send did not reach the blocking manager")
+	}
+	if blocked.identity.RunGeneration != 1 || blocked.identity.Incarnation != incarnation {
+		t.Fatalf("captured send identity = %+v", blocked.identity)
+	}
+	if !device.configMu.TryLock() {
+		t.Fatal("RawDevice retained configMu across Manager.Send")
+	}
+	device.configMu.Unlock()
+	if err := device.Down(); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, device, peerID, 2)
+	if runGeneration := device.activeRunGeneration.Load(); runGeneration != 2 {
+		t.Fatalf("active run generation = %d, want 2", runGeneration)
+	}
+	resumeSend()
+	select {
+	case result := <-manager.result:
+		if result.Status != transport.SendDroppedStaleIdentity || !errors.Is(result.Err, transport.ErrStaleIdentity) || result.DroppedPackets != 1 || result.DroppedBytes != len(packet) {
+			t.Fatalf("previous-run send result = %+v", result)
+		}
+		if !blocked.packet.Released() {
+			t.Fatal("previous-run packet ownership was not released")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked previous-run Send did not return")
+	}
+}
+
+func TestRawDeviceOutboundSnapshotRejectsTransitionBetweenRunReads(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, peerID, _ := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	incarnation := currentIncarnation(t, device, peerID)
+	var downErr, upErr error
+	snapshot, ok := device.captureOutbound(netip.MustParseAddr("192.0.2.1"), func() {
+		downErr = device.Down()
+		upErr = device.Up()
+	})
+	if downErr != nil || upErr != nil {
+		t.Fatalf("run transition errors: down=%v up=%v", downErr, upErr)
+	}
+	if ok {
+		t.Fatalf("cross-run outbound snapshot was accepted: %+v", snapshot)
+	}
+	waitGeneration(t, device, peerID, 2)
+	snapshot, ok = device.captureOutbound(netip.MustParseAddr("192.0.2.1"), nil)
+	if !ok || snapshot.peerID != peerID || snapshot.identity.RunGeneration != 2 || snapshot.identity.Incarnation != incarnation {
+		t.Fatalf("current outbound snapshot = %+v ok=%v", snapshot, ok)
 	}
 }
 
