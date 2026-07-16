@@ -13,10 +13,12 @@ import (
 func TestAuthLimiterAppliesGlobalAndSourceBudgets(t *testing.T) {
 	now := time.Unix(100, 0)
 	limiter, err := newAuthLimiter(authLimiterConfig{
-		ratePerSecond: 2,
-		burst:         2,
-		maxSources:    4,
-		clock:         func() time.Time { return now },
+		globalRatePerSecond: 2,
+		globalBurst:         2,
+		sourceRatePerSecond: 2,
+		sourceBurst:         2,
+		maxSources:          4,
+		clock:               func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -35,13 +37,64 @@ func TestAuthLimiterAppliesGlobalAndSourceBudgets(t *testing.T) {
 	}
 }
 
+func TestAuthLimiterUsesIndependentGlobalAndSourceBudgets(t *testing.T) {
+	now := time.Unix(100, 0)
+	limiter, err := newAuthLimiter(authLimiterConfig{
+		globalRatePerSecond: 100,
+		globalBurst:         10,
+		sourceRatePerSecond: 1,
+		sourceBurst:         1,
+		maxSources:          4,
+		clock:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := netip.MustParseAddr("192.0.2.1")
+	second := netip.MustParseAddr("192.0.2.2")
+	if !limiter.allow(first) || limiter.allow(first) {
+		t.Fatal("per-source budget was not enforced independently")
+	}
+	if !limiter.allow(second) {
+		t.Fatal("one exhausted source consumed another source's budget")
+	}
+}
+
+func TestAuthLimiterGlobalDenialDoesNotChurnSourceState(t *testing.T) {
+	now := time.Unix(100, 0)
+	limiter, err := newAuthLimiter(authLimiterConfig{
+		globalRatePerSecond: 1,
+		globalBurst:         1,
+		sourceRatePerSecond: 100,
+		sourceBurst:         100,
+		maxSources:          2,
+		clock:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !limiter.allow(netip.MustParseAddr("192.0.2.1")) {
+		t.Fatal("initial token was unavailable")
+	}
+	for _, address := range []string{"192.0.2.2", "192.0.2.3", "192.0.2.4"} {
+		if limiter.allow(netip.MustParseAddr(address)) {
+			t.Fatalf("globally exhausted limiter allowed %s", address)
+		}
+	}
+	if count := limiter.sourceCount(); count != 1 {
+		t.Fatalf("global denials changed source LRU size: %d", count)
+	}
+}
+
 func TestAuthLimiterSourceStateIsBoundedAndUnmapsAddresses(t *testing.T) {
 	now := time.Unix(100, 0)
 	limiter, err := newAuthLimiter(authLimiterConfig{
-		ratePerSecond: 100,
-		burst:         100,
-		maxSources:    2,
-		clock:         func() time.Time { return now },
+		globalRatePerSecond: 100,
+		globalBurst:         100,
+		sourceRatePerSecond: 100,
+		sourceBurst:         100,
+		maxSources:          2,
+		clock:               func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -60,21 +113,33 @@ func TestAuthLimiterSourceStateIsBoundedAndUnmapsAddresses(t *testing.T) {
 }
 
 func TestAuthLimiterRejectsUnsafeAddressesAndConfiguration(t *testing.T) {
+	valid := authLimiterConfig{
+		globalRatePerSecond: 1,
+		globalBurst:         1,
+		sourceRatePerSecond: 1,
+		sourceBurst:         1,
+		maxSources:          1,
+	}
 	for _, config := range []authLimiterConfig{
 		{},
-		{ratePerSecond: math.NaN(), burst: 1, maxSources: 1},
-		{ratePerSecond: math.Inf(1), burst: 1, maxSources: 1},
-		{ratePerSecond: maximumAuthRate + 1, burst: 1, maxSources: 1},
-		{ratePerSecond: 1, burst: 0, maxSources: 1},
-		{ratePerSecond: 1, burst: maximumAuthBurst + 1, maxSources: 1},
-		{ratePerSecond: 1, burst: 1, maxSources: 0},
-		{ratePerSecond: 1, burst: 1, maxSources: maximumAuthSources + 1},
+		func() authLimiterConfig { c := valid; c.globalRatePerSecond = math.NaN(); return c }(),
+		func() authLimiterConfig { c := valid; c.globalRatePerSecond = math.Inf(1); return c }(),
+		func() authLimiterConfig { c := valid; c.globalRatePerSecond = maximumAuthRate + 1; return c }(),
+		func() authLimiterConfig { c := valid; c.globalBurst = 0; return c }(),
+		func() authLimiterConfig { c := valid; c.globalBurst = maximumAuthBurst + 1; return c }(),
+		func() authLimiterConfig { c := valid; c.sourceRatePerSecond = math.NaN(); return c }(),
+		func() authLimiterConfig { c := valid; c.sourceRatePerSecond = math.Inf(1); return c }(),
+		func() authLimiterConfig { c := valid; c.sourceRatePerSecond = maximumAuthRate + 1; return c }(),
+		func() authLimiterConfig { c := valid; c.sourceBurst = 0; return c }(),
+		func() authLimiterConfig { c := valid; c.sourceBurst = maximumAuthBurst + 1; return c }(),
+		func() authLimiterConfig { c := valid; c.maxSources = 0; return c }(),
+		func() authLimiterConfig { c := valid; c.maxSources = maximumAuthSources + 1; return c }(),
 	} {
 		if _, err := newAuthLimiter(config); err == nil {
 			t.Fatalf("accepted invalid config: %+v", config)
 		}
 	}
-	limiter, err := newAuthLimiter(authLimiterConfig{ratePerSecond: 1, burst: 1, maxSources: 1})
+	limiter, err := newAuthLimiter(valid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,10 +159,12 @@ func TestAuthLimiterRejectsUnsafeAddressesAndConfiguration(t *testing.T) {
 func TestAuthLimiterClockRollbackDoesNotDoubleRefill(t *testing.T) {
 	now := time.Unix(100, 0)
 	limiter, err := newAuthLimiter(authLimiterConfig{
-		ratePerSecond: 1,
-		burst:         1,
-		maxSources:    1,
-		clock:         func() time.Time { return now },
+		globalRatePerSecond: 1,
+		globalBurst:         1,
+		sourceRatePerSecond: 1,
+		sourceBurst:         1,
+		maxSources:          1,
+		clock:               func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -122,10 +189,12 @@ func TestAuthLimiterClockRollbackDoesNotDoubleRefill(t *testing.T) {
 
 func TestAuthLimiterConcurrentSourceBound(t *testing.T) {
 	limiter, err := newAuthLimiter(authLimiterConfig{
-		ratePerSecond: maximumAuthRate,
-		burst:         maximumAuthBurst,
-		maxSources:    16,
-		clock:         func() time.Time { return time.Unix(100, 0) },
+		globalRatePerSecond: maximumAuthRate,
+		globalBurst:         maximumAuthBurst,
+		sourceRatePerSecond: maximumAuthRate,
+		sourceBurst:         maximumAuthBurst,
+		maxSources:          16,
+		clock:               func() time.Time { return time.Unix(100, 0) },
 	})
 	if err != nil {
 		t.Fatal(err)

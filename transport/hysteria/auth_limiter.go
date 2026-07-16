@@ -18,10 +18,12 @@ const (
 )
 
 type authLimiterConfig struct {
-	ratePerSecond float64
-	burst         int
-	maxSources    int
-	clock         func() time.Time
+	globalRatePerSecond float64
+	globalBurst         int
+	sourceRatePerSecond float64
+	sourceBurst         int
+	maxSources          int
+	clock               func() time.Time
 }
 
 type tokenBucket struct {
@@ -38,19 +40,22 @@ type sourceBucket struct {
 // state has a hard LRU bound so spoofed addresses cannot grow memory without
 // limit before QUIC Retry or application authentication rejects them.
 type authLimiter struct {
-	mu            sync.Mutex
-	ratePerSecond float64
-	burst         float64
-	maxSources    int
-	clock         func() time.Time
-	global        tokenBucket
-	sources       map[netip.Addr]*list.Element
-	lru           list.List
+	mu          sync.Mutex
+	globalRate  float64
+	globalBurst float64
+	sourceRate  float64
+	sourceBurst float64
+	maxSources  int
+	clock       func() time.Time
+	global      tokenBucket
+	sources     map[netip.Addr]*list.Element
+	lru         list.List
 }
 
 func newAuthLimiter(config authLimiterConfig) (*authLimiter, error) {
-	if config.ratePerSecond <= 0 || config.ratePerSecond > maximumAuthRate || math.IsNaN(config.ratePerSecond) || math.IsInf(config.ratePerSecond, 0) ||
-		config.burst <= 0 || config.burst > maximumAuthBurst || config.maxSources <= 0 || config.maxSources > maximumAuthSources {
+	if !validAuthBudget(config.globalRatePerSecond, config.globalBurst) ||
+		!validAuthBudget(config.sourceRatePerSecond, config.sourceBurst) ||
+		config.maxSources <= 0 || config.maxSources > maximumAuthSources {
 		return nil, fmt.Errorf("invalid authentication limiter configuration")
 	}
 	if config.clock == nil {
@@ -58,13 +63,20 @@ func newAuthLimiter(config authLimiterConfig) (*authLimiter, error) {
 	}
 	now := config.clock()
 	return &authLimiter{
-		ratePerSecond: config.ratePerSecond,
-		burst:         float64(config.burst),
-		maxSources:    config.maxSources,
-		clock:         config.clock,
-		global:        tokenBucket{tokens: float64(config.burst), last: now},
-		sources:       make(map[netip.Addr]*list.Element, config.maxSources),
+		globalRate:  config.globalRatePerSecond,
+		globalBurst: float64(config.globalBurst),
+		sourceRate:  config.sourceRatePerSecond,
+		sourceBurst: float64(config.sourceBurst),
+		maxSources:  config.maxSources,
+		clock:       config.clock,
+		global:      tokenBucket{tokens: float64(config.globalBurst), last: now},
+		sources:     make(map[netip.Addr]*list.Element, config.maxSources),
 	}, nil
+}
+
+func validAuthBudget(rate float64, burst int) bool {
+	return rate > 0 && rate <= maximumAuthRate && !math.IsNaN(rate) && !math.IsInf(rate, 0) &&
+		burst > 0 && burst <= maximumAuthBurst
 }
 
 func (l *authLimiter) allow(address netip.Addr) bool {
@@ -76,7 +88,11 @@ func (l *authLimiter) allow(address netip.Addr) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.clock()
-	l.refill(&l.global, now)
+	l.refill(&l.global, now, l.globalRate, l.globalBurst)
+	// A process-wide denial must not let spoofed source addresses churn the LRU.
+	if l.global.tokens < 1 {
+		return false
+	}
 	element := l.sources[address]
 	if element == nil {
 		if len(l.sources) == l.maxSources {
@@ -86,15 +102,15 @@ func (l *authLimiter) allow(address netip.Addr) bool {
 		}
 		element = l.lru.PushFront(&sourceBucket{
 			address: address,
-			bucket:  tokenBucket{tokens: l.burst, last: now},
+			bucket:  tokenBucket{tokens: l.sourceBurst, last: now},
 		})
 		l.sources[address] = element
 	} else {
 		l.lru.MoveToFront(element)
 	}
 	source := &element.Value.(*sourceBucket).bucket
-	l.refill(source, now)
-	if l.global.tokens < 1 || source.tokens < 1 {
+	l.refill(source, now, l.sourceRate, l.sourceBurst)
+	if source.tokens < 1 {
 		return false
 	}
 	l.global.tokens--
@@ -102,14 +118,14 @@ func (l *authLimiter) allow(address netip.Addr) bool {
 	return true
 }
 
-func (l *authLimiter) refill(bucket *tokenBucket, now time.Time) {
+func (l *authLimiter) refill(bucket *tokenBucket, now time.Time, rate, burst float64) {
 	if now.Before(bucket.last) {
 		return
 	}
 	if elapsed := now.Sub(bucket.last).Seconds(); elapsed > 0 {
-		bucket.tokens += elapsed * l.ratePerSecond
-		if bucket.tokens > l.burst {
-			bucket.tokens = l.burst
+		bucket.tokens += elapsed * rate
+		if bucket.tokens > burst {
+			bucket.tokens = burst
 		}
 		bucket.last = now
 	}
