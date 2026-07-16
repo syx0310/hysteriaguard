@@ -352,27 +352,30 @@ func TestManagerSessionLimitsTrackDeviceCeiling(t *testing.T) {
 	}
 }
 
-func TestPeerGenerationExhaustionIsPermanent(t *testing.T) {
-	resolved, peerID := managerTestConfig(t, nil)
+func TestSessionGenerationExhaustionIsPermanent(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = manager.Close() })
-	membership := peerMembership{peerID: peerID, incarnation: 7}
-	manager.lastGeneration[membership] = ^uint64(0)
-	for range 2 {
-		generation, err := manager.nextGeneration(membership)
-		if generation != 0 || !errors.Is(err, ErrGenerationExhausted) {
-			t.Fatalf("nextGeneration after exhaustion = %d, %v", generation, err)
-		}
+	manager.lastSessionGeneration = ^uint64(0) - 1
+	if generation, err := manager.nextGeneration(); err != nil || generation != ^uint64(0) {
+		t.Fatalf("last valid generation = %d, %v", generation, err)
 	}
-	if manager.lastGeneration[membership] != ^uint64(0) {
-		t.Fatal("exhausted generation wrapped or was recycled")
+	if generation, err := manager.nextGeneration(); generation != 0 || !errors.Is(err, ErrGenerationExhausted) {
+		t.Fatalf("overflow generation = %d, %v", generation, err)
+	}
+	manager.lastSessionGeneration = 0
+	if generation, err := manager.nextGeneration(); generation != 0 || !errors.Is(err, ErrGenerationExhausted) {
+		t.Fatalf("generation after exhausted counter reset = %d, %v", generation, err)
+	}
+	if !manager.sessionGenerationExhausted {
+		t.Fatal("generation exhaustion was not permanently latched")
 	}
 }
 
-func TestPeerGenerationStateIsReleasedAcrossCatalogChurn(t *testing.T) {
+func TestSessionGenerationUsesConstantStateAcrossCatalogChurn(t *testing.T) {
 	resolved, _ := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{})
 	if err != nil {
@@ -392,16 +395,45 @@ func TestPeerGenerationStateIsReleasedAcrossCatalogChurn(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("AddPeer %d: %v", index, err)
 		}
-		membership := peerMembership{peerID: peerID, incarnation: incarnation}
-		if generation, err := manager.nextGeneration(membership); err != nil || generation != 1 {
+		if generation, err := manager.nextGeneration(); err != nil || generation != uint64(index) {
 			t.Fatalf("generation %d = %d, %v", index, generation, err)
 		}
 		if err := manager.RemovePeer(peerID); err != nil {
 			t.Fatalf("RemovePeer %d: %v", index, err)
 		}
-		if entries := len(manager.lastGeneration); entries != 0 {
-			t.Fatalf("generation state retained %d entries after churn %d", entries, index)
-		}
+	}
+	if manager.lastSessionGeneration != uint64(config.MaxPeers+1) {
+		t.Fatalf("global generation after churn = %d", manager.lastSessionGeneration)
+	}
+}
+
+func TestSessionGenerationIncreasesAcrossPeerRemoveAndAdd(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	queueBytes := resolved.Peers()[0].QueueBytes()
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := manager.nextGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RemovePeer(peerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 2}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.nextGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != 1 || second != 2 {
+		t.Fatalf("remove/add generations = %d then %d", first, second)
 	}
 }
 
@@ -475,6 +507,86 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if snapshot.TxQueuePackets != 1 || snapshot.TxQueueBytes != int64(transport.MaxInnerPacketSize) ||
 		snapshot.RxQueuePackets != 1 || snapshot.RxQueueBytes != int64(transport.MaxInnerPacketSize) {
 		t.Fatalf("manager queue gauges did not report storage charge: %+v", snapshot)
+	}
+	queue.Close()
+}
+
+func TestQueueGaugeSerializesSnapshotBeforeStore(t *testing.T) {
+	queue, err := transport.NewPacketQueue(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { queue.Close() })
+	peer := &managedPeer{queue: queue, metrics: new(PeerMetrics)}
+	packet := transport.NewPacketCopy([]byte{1})
+	if result := queue.Enqueue(packet); !result.Accepted {
+		t.Fatalf("enqueue = %+v", result)
+	}
+	firstObserved := make(chan struct{})
+	resumeFirst := make(chan struct{})
+	firstDone := make(chan struct{})
+	go func() {
+		updatePacketQueueGauge(&peer.queueGaugeMu, queue, &peer.metrics.txQueuePackets, &peer.metrics.txQueueBytes, func() {
+			close(firstObserved)
+			<-resumeFirst
+		})
+		close(firstDone)
+	}()
+	managerAwaitSignal(t, firstObserved, "first queue gauge snapshot")
+	dequeued, ok := queue.TryDequeue()
+	if !ok || dequeued != packet {
+		t.Fatal("queued packet was not dequeued")
+	}
+	secondObserved := make(chan struct{})
+	secondDone := make(chan struct{})
+	go func() {
+		updatePacketQueueGauge(&peer.queueGaugeMu, queue, &peer.metrics.txQueuePackets, &peer.metrics.txQueueBytes, func() {
+			close(secondObserved)
+		})
+		close(secondDone)
+	}()
+	select {
+	case <-secondObserved:
+		t.Fatal("second gauge updater observed Stats before the first Store completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(resumeFirst)
+	managerAwaitSignal(t, firstDone, "first queue gauge store")
+	managerAwaitSignal(t, secondObserved, "second queue gauge snapshot")
+	managerAwaitSignal(t, secondDone, "second queue gauge store")
+	packets, bytes, _, _ := queue.Stats()
+	if packets != 0 || bytes != 0 || peer.metrics.txQueuePackets.Load() != 0 || peer.metrics.txQueueBytes.Load() != 0 {
+		t.Fatalf("idle queue/gauge = queue(%d,%d) gauge(%d,%d)", packets, bytes, peer.metrics.txQueuePackets.Load(), peer.metrics.txQueueBytes.Load())
+	}
+	dequeued.Release()
+}
+
+func TestQueueGaugeConcurrentChurnEndsAtCurrentStats(t *testing.T) {
+	queue, err := transport.NewPacketQueue(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := &managedPeer{queue: queue, metrics: new(PeerMetrics)}
+	manager := new(Manager)
+	var workers sync.WaitGroup
+	for worker := range 16 {
+		workers.Add(1)
+		go func(worker int) {
+			defer workers.Done()
+			for iteration := range 500 {
+				if (worker+iteration)%2 == 0 {
+					queue.Enqueue(transport.NewPacketCopy([]byte{byte(worker)}))
+				} else if packet, ok := queue.TryDequeue(); ok {
+					packet.Release()
+				}
+				manager.updateQueueGauge(peer)
+			}
+		}(worker)
+	}
+	workers.Wait()
+	packets, bytes, _, _ := queue.Stats()
+	if gotPackets, gotBytes := peer.metrics.txQueuePackets.Load(), peer.metrics.txQueueBytes.Load(); gotPackets != int64(packets) || gotBytes != int64(bytes) {
+		t.Fatalf("final queue(%d,%d) gauge(%d,%d)", packets, bytes, gotPackets, gotBytes)
 	}
 	queue.Close()
 }

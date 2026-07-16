@@ -328,7 +328,7 @@ func (m *Manager) installActiveSession(active *activeSession) error {
 		return ErrSessionNoLongerCurrent
 	}
 	active.ctx, active.cancel = context.WithCancel(active.setupCtx)
-	generation, err := m.nextGeneration(peerMembership{peerID: peer.id, incarnation: active.incarnation})
+	generation, err := m.nextGeneration()
 	if err != nil {
 		active.cancel()
 		return err
@@ -404,8 +404,7 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	active.peer.metrics.active.Store(false)
 	active.peer.metrics.innerMTU.Store(0)
 	active.peer.metrics.rttNanos.Store(0)
-	active.peer.metrics.rxQueueBytes.Store(0)
-	active.peer.metrics.rxQueuePackets.Store(0)
+	m.updateRXQueueGauge(active.peer, active.rxQueue)
 	m.emitLifecycle(transport.Event{
 		PeerID:        active.peer.id,
 		RunGeneration: active.run.device.RunGeneration,

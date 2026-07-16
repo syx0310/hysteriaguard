@@ -90,11 +90,6 @@ type pendingLifecycle struct {
 	count    int
 }
 
-type peerMembership struct {
-	peerID      transport.PeerID
-	incarnation uint64
-}
-
 type managerRun struct {
 	id            uint64
 	ctx           context.Context
@@ -151,6 +146,7 @@ type managedPeer struct {
 	markers *connectip.SessionMarkerSet
 
 	installMu        sync.Mutex
+	queueGaugeMu     sync.Mutex
 	mu               sync.Mutex
 	config           transport.PeerConfig
 	spec             config.ResolvedPeer
@@ -233,14 +229,15 @@ type Manager struct {
 	events          chan transport.Event
 	closed          chan struct{}
 
-	spec           *runtimeConfig
-	peers          map[transport.PeerID]*managedPeer
-	lastGeneration map[peerMembership]uint64
-	run            *managerRun
-	nextRunID      uint64
-	running        bool
-	closing        bool
-	terminal       bool
+	spec                       *runtimeConfig
+	peers                      map[transport.PeerID]*managedPeer
+	lastSessionGeneration      uint64
+	sessionGenerationExhausted bool
+	run                        *managerRun
+	nextRunID                  uint64
+	running                    bool
+	closing                    bool
+	terminal                   bool
 
 	socketMu     sync.Mutex
 	sockets      map[net.PacketConn]struct{}
@@ -296,7 +293,6 @@ func NewManager(resolved *config.ResolvedConfig, options Options) (*Manager, err
 		closed:           make(chan struct{}),
 		spec:             spec,
 		peers:            make(map[transport.PeerID]*managedPeer),
-		lastGeneration:   make(map[peerMembership]uint64),
 		sockets:          make(map[net.PacketConn]struct{}),
 		mark:             spec.interface_.FwMark(),
 		closeDone:        make(chan struct{}),
@@ -735,8 +731,7 @@ func (m *Manager) stopLocked() transport.PacketReleaseCallbacks {
 		result, releases := peer.queue.DrainDeferred()
 		callbacks.Append(releases.ReleaseDeferred())
 		m.recordTXQueueDrops(peer.metrics, result)
-		peer.metrics.txQueueBytes.Store(0)
-		peer.metrics.txQueuePackets.Store(0)
+		m.updateQueueGauge(peer)
 	}
 	return callbacks
 }
@@ -893,7 +888,6 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	delete(m.peers, id)
 	peer.mu.Lock()
 	peer.removed = true
-	incarnation := peer.config.Incarnation
 	active := peer.active
 	supervisorCancel := peer.supervisorCancel
 	supervisorDone := peer.supervisorDone
@@ -918,9 +912,6 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	result, releases := peer.queue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXQueueDrops(peer.metrics, result)
-	m.mu.Lock()
-	delete(m.lastGeneration, peerMembership{peerID: id, incarnation: incarnation})
-	m.mu.Unlock()
 	m.metrics.RetirePeer(id)
 	m.opMu.Unlock()
 	m.submitCallbacks(callbacks)
@@ -1003,21 +994,17 @@ func (m *Manager) recordTXQueueDrops(metrics *PeerMetrics, result transport.Enqu
 }
 
 func (m *Manager) updateQueueGauge(peer *managedPeer) {
-	if peer == nil || peer.metrics == nil {
+	if peer == nil || peer.metrics == nil || peer.queue == nil {
 		return
 	}
-	packets, bytes, _, _ := peer.queue.Stats()
-	peer.metrics.txQueueBytes.Store(int64(bytes))
-	peer.metrics.txQueuePackets.Store(int64(packets))
+	updatePacketQueueGauge(&peer.queueGaugeMu, peer.queue, &peer.metrics.txQueuePackets, &peer.metrics.txQueueBytes, nil)
 }
 
 func (m *Manager) updateRXQueueGauge(peer *managedPeer, queue *transport.PacketQueue) {
 	if peer == nil || peer.metrics == nil || queue == nil {
 		return
 	}
-	packets, bytes, _, _ := queue.Stats()
-	peer.metrics.rxQueueBytes.Store(int64(bytes))
-	peer.metrics.rxQueuePackets.Store(int64(packets))
+	updatePacketQueueGauge(&peer.queueGaugeMu, queue, &peer.metrics.rxQueuePackets, &peer.metrics.rxQueueBytes, nil)
 }
 
 func (m *Manager) emitContext(ctx context.Context, event transport.Event) bool {
@@ -1184,14 +1171,18 @@ func (m *Manager) resetLifecycleBacklog() {
 	m.lifecycleMu.Unlock()
 }
 
-func (m *Manager) nextGeneration(membership peerMembership) (uint64, error) {
+func (m *Manager) nextGeneration() (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.lastGeneration[membership] == ^uint64(0) {
+	if m.sessionGenerationExhausted {
 		return 0, ErrGenerationExhausted
 	}
-	m.lastGeneration[membership]++
-	return m.lastGeneration[membership], nil
+	if m.lastSessionGeneration == ^uint64(0) {
+		m.sessionGenerationExhausted = true
+		return 0, ErrGenerationExhausted
+	}
+	m.lastSessionGeneration++
+	return m.lastSessionGeneration, nil
 }
 
 func (m *Manager) Close() error {

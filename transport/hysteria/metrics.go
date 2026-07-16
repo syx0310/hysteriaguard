@@ -264,6 +264,20 @@ func (p *PeerMetrics) retireGauges() {
 	p.active.Store(false)
 }
 
+func updatePacketQueueGauge(lock *sync.Mutex, queue *transport.PacketQueue, packetGauge, byteGauge *atomic.Int64, afterStatsForTest func()) {
+	if lock == nil || queue == nil || packetGauge == nil || byteGauge == nil {
+		return
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	packets, bytes, _, _ := queue.Stats()
+	if afterStatsForTest != nil {
+		afterStatsForTest()
+	}
+	packetGauge.Store(int64(packets))
+	byteGauge.Store(int64(bytes))
+}
+
 // WritePrometheus writes a deterministic text exposition snapshot. Dedicated
 // peer IDs are canonical base64url values; excess peers use the fixed
 // "overflow" label.
