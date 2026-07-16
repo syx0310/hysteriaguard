@@ -84,6 +84,12 @@ func TestRequestMetadataStrict(t *testing.T) {
 		"duplicate auth": func(m *RequestMetadata) {
 			m.Header[http.CanonicalHeaderKey(HeaderAuth)] = []string{"token-a", "token-b"}
 		},
+		"content length":    func(m *RequestMetadata) { m.Header.Set("Content-Length", "0") },
+		"content type":      func(m *RequestMetadata) { m.Header.Set("Content-Type", "application/octet-stream") },
+		"content encoding":  func(m *RequestMetadata) { m.Header.Set("Content-Encoding", "identity") },
+		"transfer encoding": func(m *RequestMetadata) { m.Header.Set("Transfer-Encoding", "chunked") },
+		"trailer":           func(m *RequestMetadata) { m.Header.Set("Trailer", "X-Foo") },
+		"te":                func(m *RequestMetadata) { m.Header.Set("Te", "trailers") },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -111,6 +117,20 @@ func TestRequestMetadataLimits(t *testing.T) {
 		if _, err := BuildRequestHeaders(req, CurrentVersion, limits); !errors.Is(err, ErrLimitExceeded) {
 			t.Fatalf("got %v, want ErrLimitExceeded", err)
 		}
+	}
+}
+
+func TestUnpinnedAuthorityStillRequiresRequestAuthority(t *testing.T) {
+	header, err := BuildRequestHeaders(AuthRequest{PeerID: testPeerID()}, CurrentVersion, DefaultMetadataLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ParseRequestMetadata(RequestMetadata{
+		Method: http.MethodConnect, Protocol: Protocol, Scheme: "https",
+		Path: DefaultPath, Authority: "", Header: header,
+	}, RequestExpectation{Authority: "", Limits: DefaultMetadataLimits()})
+	if !errors.Is(err, ErrMalformed) {
+		t.Fatalf("missing request authority error = %v", err)
 	}
 }
 
@@ -161,6 +181,12 @@ func TestSuccessResponseRequiresEveryPredicate(t *testing.T) {
 			key := http.CanonicalHeaderKey(HeaderSession)
 			h[key] = append(h[key], testMarker(3))
 		},
+		"content length":    func(h http.Header) { h.Set("Content-Length", "0") },
+		"content type":      func(h http.Header) { h.Set("Content-Type", "application/octet-stream") },
+		"content encoding":  func(h http.Header) { h.Set("Content-Encoding", "identity") },
+		"transfer encoding": func(h http.Header) { h.Set("Transfer-Encoding", "chunked") },
+		"trailer":           func(h http.Header) { h.Set("Trailer", "X-Foo") },
+		"te":                func(h http.Header) { h.Set("Te", "trailers") },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {

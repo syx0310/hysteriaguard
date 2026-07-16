@@ -54,10 +54,36 @@ func addrPort(addr net.Addr) netip.AddrPort {
 }
 
 func cloneTLSConnectionState(state tls.ConnectionState) tls.ConnectionState {
-	state.PeerCertificates = append([]*x509.Certificate(nil), state.PeerCertificates...)
-	state.VerifiedChains = append([][]*x509.Certificate(nil), state.VerifiedChains...)
-	for index := range state.VerifiedChains {
-		state.VerifiedChains[index] = append([]*x509.Certificate(nil), state.VerifiedChains[index]...)
+	cloned := make(map[string]*x509.Certificate)
+	cloneCertificate := func(certificate *x509.Certificate) *x509.Certificate {
+		if certificate == nil {
+			return nil
+		}
+		key := string(certificate.Raw)
+		if existing := cloned[key]; existing != nil {
+			return existing
+		}
+		parsed, err := x509.ParseCertificate(append([]byte(nil), certificate.Raw...))
+		if err != nil {
+			// TLS only exposes successfully parsed peer certificates. Preserve a
+			// detached Raw value if a custom TLS implementation violates that contract.
+			parsed = &x509.Certificate{Raw: append([]byte(nil), certificate.Raw...)}
+		}
+		cloned[key] = parsed
+		return parsed
+	}
+	peerCertificates := state.PeerCertificates
+	verifiedChains := state.VerifiedChains
+	state.PeerCertificates = make([]*x509.Certificate, len(peerCertificates))
+	for index, certificate := range peerCertificates {
+		state.PeerCertificates[index] = cloneCertificate(certificate)
+	}
+	state.VerifiedChains = make([][]*x509.Certificate, len(verifiedChains))
+	for chainIndex, chain := range verifiedChains {
+		state.VerifiedChains[chainIndex] = make([]*x509.Certificate, len(chain))
+		for certificateIndex, certificate := range chain {
+			state.VerifiedChains[chainIndex][certificateIndex] = cloneCertificate(certificate)
+		}
 	}
 	state.SignedCertificateTimestamps = append([][]byte(nil), state.SignedCertificateTimestamps...)
 	for index := range state.SignedCertificateTimestamps {

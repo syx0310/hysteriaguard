@@ -22,6 +22,11 @@ const requestCanceledCode = quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
 // these datagrams instead of forwarding their padding as IP packets.
 const probeContextID byte = 1
 
+type datagramSendRequest struct {
+	payload []byte
+	result  chan error
+}
+
 type sessionStream interface {
 	io.ReadWriteCloser
 	CancelRead(quic.StreamErrorCode)
@@ -43,13 +48,17 @@ type StreamInfo struct {
 	RemoteAddr net.Addr
 }
 
-// Session is one active CONNECT-IP request stream.
+// Session is one active CONNECT-IP request stream and exclusively owns its
+// QUIC connection. Close terminates the complete connection, not just the
+// request stream; callers must dial a new Client for a replacement session.
 //
 // SendPacket copies packet before returning. ReceivePacket returns a new buffer
 // owned by the caller and silently discards bounded unknown Context IDs.
 // Datagram operations and capsule operations are serialized independently in
-// each direction. Canceling an in-progress capsule operation aborts the
-// session, because cancellation of a QUIC stream direction is irreversible.
+// each direction. Canceling an in-progress capsule send aborts the session,
+// because cancellation of a QUIC write direction is irreversible. Canceling a
+// ReceiveCapsule call only stops that waiter; the bounded reader pump remains
+// active so it can reliably observe protocol errors and receive-side FIN.
 type Session struct {
 	conn   *quic.Conn
 	stream sessionStream
@@ -62,15 +71,18 @@ type Session struct {
 	decoder *connectip.Decoder
 	encoder *connectip.Encoder
 
-	sendDatagram chan struct{}
-	recvDatagram chan struct{}
-	sendCapsule  chan struct{}
-	recvCapsule  chan struct{}
+	datagramRequests chan datagramSendRequest
+	capsules         chan connectip.Capsule
+	sendDatagram     chan struct{}
+	recvDatagram     chan struct{}
+	sendCapsule      chan struct{}
+	recvCapsule      chan struct{}
 
 	done      chan struct{}
 	closed    atomic.Bool
 	closeOnce sync.Once
 	startOnce sync.Once
+	workers   sync.WaitGroup
 	errMu     sync.Mutex
 	err       error
 	onClose   func(*Session)
@@ -89,20 +101,22 @@ func newSession(conn *quic.Conn, stream sessionStream, limits Limits, peerID con
 	request.Auth = ""
 	request.Padding = ""
 	s := &Session{
-		conn:         conn,
-		stream:       stream,
-		limits:       limits,
-		peerID:       peerID,
-		request:      request,
-		response:     response,
-		decoder:      decoder,
-		encoder:      encoder,
-		sendDatagram: make(chan struct{}, 1),
-		recvDatagram: make(chan struct{}, 1),
-		sendCapsule:  make(chan struct{}, 1),
-		recvCapsule:  make(chan struct{}, 1),
-		done:         make(chan struct{}),
-		onClose:      onClose,
+		conn:             conn,
+		stream:           stream,
+		limits:           limits,
+		peerID:           peerID,
+		request:          request,
+		response:         response,
+		decoder:          decoder,
+		encoder:          encoder,
+		datagramRequests: make(chan datagramSendRequest),
+		capsules:         make(chan connectip.Capsule, limits.MaxPendingCapsules),
+		sendDatagram:     make(chan struct{}, 1),
+		recvDatagram:     make(chan struct{}, 1),
+		sendCapsule:      make(chan struct{}, 1),
+		recvCapsule:      make(chan struct{}, 1),
+		done:             make(chan struct{}),
+		onClose:          onClose,
 	}
 	s.sendDatagram <- struct{}{}
 	s.recvDatagram <- struct{}{}
@@ -112,7 +126,12 @@ func newSession(conn *quic.Conn, stream sessionStream, limits Limits, peerID con
 }
 
 func (s *Session) start() {
-	s.startOnce.Do(func() { go s.watchStream() })
+	s.startOnce.Do(func() {
+		s.workers.Add(3)
+		go s.runWorker(s.watchStream)
+		go s.runWorker(s.readCapsules)
+		go s.runWorker(s.sendDatagrams)
+	})
 }
 
 func (s *Session) PeerID() connectip.PeerID { return s.peerID }
@@ -155,14 +174,7 @@ func (s *Session) SendPacket(ctx context.Context, packet []byte) error {
 	if len(wire) > s.limits.MaxDatagramBytes {
 		return fmt.Errorf("send packet: %w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
 	}
-	if err := s.acquire(ctx, s.sendDatagram); err != nil {
-		return err
-	}
-	defer s.release(s.sendDatagram)
-	if err := s.checkOpen(); err != nil {
-		return err
-	}
-	if err := s.stream.SendDatagram(wire); err != nil {
+	if err := s.sendDatagramPayload(ctx, wire); err != nil {
 		return fmt.Errorf("send packet: %w", err)
 	}
 	return nil
@@ -172,7 +184,10 @@ func (s *Session) SendPacket(ctx context.Context, packet []byte) error {
 // The size includes the one-byte, unregistered Context ID and excludes the
 // HTTP/3 Quarter Stream ID added by the HTTP/3 implementation. The remaining
 // bytes are zero padding. A *quic.DatagramTooLargeError from the transport is
-// returned unchanged so PMTU discovery can inspect it with errors.As.
+// returned unchanged so PMTU discovery can inspect it with errors.As. Its
+// MaxDatagramPayloadSize is the QUIC DATAGRAM payload ceiling and includes the
+// HTTP/3 Quarter Stream ID; use ProbePayloadCeiling to obtain this method's
+// payload ceiling.
 func (s *Session) ProbeDatagram(ctx context.Context, totalPayloadBytes int) error {
 	if ctx == nil {
 		return fmt.Errorf("probe datagram: nil context")
@@ -182,14 +197,55 @@ func (s *Session) ProbeDatagram(ctx context.Context, totalPayloadBytes int) erro
 	}
 	wire := make([]byte, totalPayloadBytes)
 	wire[0] = probeContextID // Values below 64 are canonical one-byte QUIC varints.
-	if err := s.acquire(ctx, s.sendDatagram); err != nil {
-		return err
+	return s.sendDatagramPayload(ctx, wire)
+}
+
+// ProbeInnerPacketSize probes an inner IP packet size without exposing
+// CONNECT-IP or HTTP/3 framing arithmetic to the PMTU discoverer. The Session
+// adds its fixed one-byte probe Context ID, and HTTP/3 adds the Quarter Stream
+// ID. No inner packet bytes are put on the wire; the probe payload is padding.
+// DatagramTooLargeError.MaxDatagramPayloadSize still includes the Quarter
+// Stream ID; ProbeInnerPacketCeiling converts it back to an inner size.
+func (s *Session) ProbeInnerPacketSize(ctx context.Context, innerBytes int) error {
+	if ctx == nil {
+		return fmt.Errorf("probe inner packet size: nil context")
 	}
-	defer s.release(s.sendDatagram)
-	if err := s.checkOpen(); err != nil {
-		return err
+	if innerBytes < 0 || innerBytes > s.limits.MaxPacketBytes {
+		return fmt.Errorf("probe inner packet size: %w: inner packet is %d bytes, limit is %d", connectip.ErrLimitExceeded, innerBytes, s.limits.MaxPacketBytes)
 	}
-	return s.stream.SendDatagram(wire)
+	return s.ProbeDatagram(ctx, innerBytes+1)
+}
+
+// ProbePayloadCeiling converts a QUIC DATAGRAM size error into the maximum
+// totalPayloadBytes accepted by ProbeDatagram for this request stream. The
+// result also respects the configured session allocation limit.
+func (s *Session) ProbePayloadCeiling(sizeError *quic.DatagramTooLargeError) int {
+	if sizeError == nil || sizeError.MaxDatagramPayloadSize <= 0 {
+		return 0
+	}
+	ceiling := sizeError.MaxDatagramPayloadSize - int64(quicVarintLen(uint64(s.StreamID()/4)))
+	if ceiling <= 0 {
+		return 0
+	}
+	if ceiling > int64(s.limits.MaxDatagramBytes) {
+		return s.limits.MaxDatagramBytes
+	}
+	return int(ceiling)
+}
+
+// ProbeInnerPacketCeiling returns the largest innerBytes value implied by a
+// QUIC DATAGRAM size error, after removing both Quarter Stream ID and probe
+// Context ID overhead.
+func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
+	ceiling := s.ProbePayloadCeiling(sizeError)
+	if ceiling <= 1 {
+		return 0
+	}
+	ceiling--
+	if ceiling > s.limits.MaxPacketBytes {
+		return s.limits.MaxPacketBytes
+	}
+	return ceiling
 }
 
 func (s *Session) ReceivePacket(ctx context.Context) ([]byte, error) {
@@ -248,7 +304,9 @@ func (s *Session) SendCapsule(ctx context.Context, capsule connectip.Capsule) er
 		defer s.stream.SetWriteDeadline(time.Time{})
 	}
 	if err := s.encoder.Encode(capsule); err != nil {
-		return fmt.Errorf("send capsule: %w", err)
+		err = fmt.Errorf("send capsule: %w", err)
+		s.finish(err)
+		return err
 	}
 	return nil
 }
@@ -257,31 +315,48 @@ func (s *Session) ReceiveCapsule(ctx context.Context) (connectip.Capsule, error)
 	if ctx == nil {
 		return nil, fmt.Errorf("receive capsule: nil context")
 	}
-	if err := s.acquire(ctx, s.recvCapsule); err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.recvCapsule:
 	}
 	defer s.release(s.recvCapsule)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case capsule := <-s.capsules:
+		return capsule, nil
+	default:
+	}
 	if err := s.checkOpen(); err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
-	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := s.stream.SetReadDeadline(deadline); err != nil {
-			return nil, fmt.Errorf("receive capsule: setting deadline: %w", err)
+	select {
+	case capsule := <-s.capsules:
+		return capsule, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.done:
+		// A decoded capsule is queued before a following FIN is observed.
+		select {
+		case capsule := <-s.capsules:
+			return capsule, nil
+		default:
+			return nil, s.checkOpen()
 		}
-		defer s.stream.SetReadDeadline(time.Time{})
 	}
-	capsule, err := s.decoder.Decode()
-	if err != nil {
-		return nil, fmt.Errorf("receive capsule: %w", err)
-	}
-	return capsule, nil
 }
 
 func (s *Session) Close() error {
 	s.finish(ErrClosed)
+	s.workers.Wait()
 	return nil
+}
+
+func (s *Session) runWorker(worker func()) {
+	defer s.workers.Done()
+	worker()
 }
 
 func (s *Session) watchStream() {
@@ -293,6 +368,72 @@ func (s *Session) watchStream() {
 		}
 		s.finish(err)
 	case <-s.done:
+	}
+}
+
+func (s *Session) readCapsules() {
+	for {
+		capsule, err := s.decoder.Decode()
+		if err != nil {
+			s.finish(fmt.Errorf("receive capsule: %w", err))
+			return
+		}
+		select {
+		case s.capsules <- capsule:
+		case <-s.done:
+			return
+		default:
+			s.finish(fmt.Errorf("receive capsule: %w: pending capsule queue is full", connectip.ErrLimitExceeded))
+			return
+		}
+	}
+}
+
+func (s *Session) sendDatagrams() {
+	for {
+		select {
+		case request := <-s.datagramRequests:
+			request.result <- s.stream.SendDatagram(request.payload)
+		case <-s.done:
+			return
+		}
+	}
+}
+
+func (s *Session) sendDatagramPayload(ctx context.Context, payload []byte) error {
+	if err := s.acquire(ctx, s.sendDatagram); err != nil {
+		return err
+	}
+	defer s.release(s.sendDatagram)
+	if err := s.checkOpen(); err != nil {
+		return err
+	}
+	request := datagramSendRequest{payload: payload, result: make(chan error, 1)}
+	select {
+	case s.datagramRequests <- request:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.done:
+		return s.checkOpen()
+	}
+	select {
+	case err := <-request.result:
+		if s.closed.Load() {
+			return s.checkOpen()
+		}
+		return err
+	case <-ctx.Done():
+		select {
+		case err := <-request.result:
+			return err
+		default:
+		}
+		s.finish(ctx.Err())
+		<-request.result // Never leave a blocked fork SendDatagram behind.
+		return ctx.Err()
+	case <-s.done:
+		<-request.result
+		return s.checkOpen()
 	}
 }
 
@@ -308,6 +449,13 @@ func (s *Session) finish(err error) {
 		s.stream.CancelRead(requestCanceledCode)
 		s.stream.CancelWrite(requestCanceledCode)
 		_ = s.stream.Close()
+		if s.conn != nil {
+			code := quic.ApplicationErrorCode(http3.ErrCodeMessageError)
+			if errors.Is(err, ErrClosed) || errors.Is(err, io.EOF) {
+				code = quic.ApplicationErrorCode(http3.ErrCodeNoError)
+			}
+			_ = s.conn.CloseWithError(code, "CONNECT-IP session closed")
+		}
 		if s.onClose != nil {
 			s.onClose(s)
 		}
@@ -342,3 +490,16 @@ func (s *Session) acquire(ctx context.Context, gate chan struct{}) error {
 }
 
 func (*Session) release(gate chan struct{}) { gate <- struct{}{} }
+
+func quicVarintLen(value uint64) int {
+	switch {
+	case value < 1<<6:
+		return 1
+	case value < 1<<14:
+		return 2
+	case value < 1<<30:
+		return 4
+	default:
+		return 8
+	}
+}

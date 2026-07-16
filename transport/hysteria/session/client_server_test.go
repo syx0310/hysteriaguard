@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -55,7 +56,7 @@ func TestConnectIPEndToEnd(t *testing.T) {
 	if client.ConnectionState().Used0RTT || serverSession.ConnectionState().Used0RTT {
 		t.Fatal("CONNECT-IP session used 0-RTT")
 	}
-	if err := clientSession.ProbeDatagram(testContext(t), 64); err != nil {
+	if err := clientSession.ProbeInnerPacketSize(testContext(t), 63); err != nil {
 		t.Fatalf("small PMTU probe: %v", err)
 	}
 	probeContext, cancelProbe := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -64,7 +65,7 @@ func TestConnectIPEndToEnd(t *testing.T) {
 		t.Fatalf("probe was injected as an IP packet: packet=%x err=%v", packet, err)
 	}
 	var tooLarge *quic.DatagramTooLargeError
-	if err := clientSession.ProbeDatagram(testContext(t), DefaultMaxDatagramBytes); !errors.As(err, &tooLarge) {
+	if err := clientSession.ProbeInnerPacketSize(testContext(t), DefaultMaxDatagramBytes-1); !errors.As(err, &tooLarge) {
 		t.Fatalf("oversized PMTU probe error = %v, want DatagramTooLargeError", err)
 	}
 
@@ -129,9 +130,10 @@ func TestConnectIPEndToEnd(t *testing.T) {
 	}
 	waitDone(t, serverSession.Done())
 
-	// A connection remains bound to its PeerID, but may open a replacement
-	// stream after the previous stream has closed.
-	replacement, err := client.OpenSession(testContext(t), request)
+	// Sessions exclusively own their QUIC connection. Replacement sessions
+	// are established on a freshly dialed connection.
+	replacementClient := stack.dialClient(t)
+	replacement, err := replacementClient.OpenSession(testContext(t), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,6 +170,24 @@ func TestAuthenticationContextExposesMTLSAndRemoteAddress(t *testing.T) {
 	if len(tlsState.PeerCertificates) != 1 || len(tlsState.PeerCertificates[0].RawSubjectPublicKeyInfo) == 0 {
 		t.Fatalf("authentication callback TLS peer certificates = %#v", tlsState.PeerCertificates)
 	}
+	originalRaw := append([]byte(nil), tlsState.PeerCertificates[0].Raw...)
+	originalSPKI := append([]byte(nil), tlsState.PeerCertificates[0].RawSubjectPublicKeyInfo...)
+	originalName := tlsState.PeerCertificates[0].Subject.CommonName
+	tlsState.PeerCertificates[0].Raw[0] ^= 0xff
+	tlsState.PeerCertificates[0].RawSubjectPublicKeyInfo[0] ^= 0xff
+	tlsState.PeerCertificates[0].Subject.CommonName = "mutated"
+	if len(tlsState.VerifiedChains) == 0 || len(tlsState.VerifiedChains[0]) == 0 {
+		t.Fatal("authentication callback did not expose verified client chain")
+	}
+	tlsState.VerifiedChains[0][0].Subject.CommonName = "mutated-chain"
+	secondSnapshot := connection.TLSConnectionState()
+	if !reflect.DeepEqual(secondSnapshot.PeerCertificates[0].Raw, originalRaw) ||
+		!reflect.DeepEqual(secondSnapshot.PeerCertificates[0].RawSubjectPublicKeyInfo, originalSPKI) ||
+		secondSnapshot.PeerCertificates[0].Subject.CommonName != originalName ||
+		secondSnapshot.VerifiedChains[0][0].Subject.CommonName != originalName ||
+		secondSnapshot.PeerCertificates[0] != secondSnapshot.VerifiedChains[0][0] {
+		t.Fatal("AuthenticationContext certificate snapshot aliases caller mutations")
+	}
 	if remote := connection.RemoteAddr(); !remote.IsValid() || !remote.Addr().IsLoopback() || remote.Port() == 0 {
 		t.Fatalf("authentication callback remote address = %v", remote)
 	}
@@ -177,6 +197,94 @@ func TestAuthenticationContextExposesMTLSAndRemoteAddress(t *testing.T) {
 	quicState := connection.ConnectionState()
 	if quicState.Used0RTT || !quicState.SupportsDatagrams.Local || !quicState.SupportsDatagrams.Remote {
 		t.Fatalf("authentication callback QUIC state = %#v", quicState)
+	}
+	_ = clientSession.Close()
+	waitDone(t, serverSession.Done())
+}
+
+func TestMasqueradeRoutesOrdinaryAndInvalidRequests(t *testing.T) {
+	var authCalls atomic.Int32
+	authenticate := func(ctx context.Context, connection AuthenticationContext, request connectip.AuthRequest) (Authentication, error) {
+		authCalls.Add(1)
+		return testAuthenticator(ctx, connection, request)
+	}
+	headers := make(chan http.Header, 5)
+	masquerade := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		headers <- request.Header.Clone()
+		w.WriteHeader(connectip.SuccessStatus)
+	})
+	stack := newTestStack(t, DefaultLimits(), authenticate, masquerade)
+
+	h3transport := &http3.Transport{TLSClientConfig: stack.clientTLS.Clone(), EnableDatagrams: false}
+	t.Cleanup(func() { _ = h3transport.Close() })
+	ordinary, err := http.NewRequestWithContext(testContext(t), http.MethodGet, "https://"+stack.server.Addr().String()+"/ordinary", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addSensitiveTestHeaders(ordinary.Header)
+	response, err := h3transport.RoundTrip(ordinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusNotFound {
+		t.Fatalf("ordinary masquerade status = %d, want %d", response.StatusCode, http.StatusNotFound)
+	}
+	_ = response.Body.Close()
+
+	for _, test := range []struct {
+		name            string
+		enableDatagrams bool
+		path            string
+		protocol        string
+		contentType     bool
+	}{
+		{name: "missing DATAGRAM settings", path: connectip.DefaultPath},
+		{name: "unknown path", enableDatagrams: true, path: "/unknown"},
+		{name: "forbidden request content header", enableDatagrams: true, path: connectip.DefaultPath, contentType: true},
+		{name: "different extended CONNECT protocol", path: connectip.DefaultPath, protocol: "connect-udp"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			status := rawConnectStatus(t, stack, test.enableDatagrams, test.path, test.protocol, test.contentType)
+			if status != http.StatusNotFound {
+				t.Fatalf("masquerade status = %d, want %d", status, http.StatusNotFound)
+			}
+		})
+	}
+	if authCalls.Load() != 0 {
+		t.Fatalf("invalid or ordinary requests invoked authenticator %d times", authCalls.Load())
+	}
+	for range 5 {
+		masqueradeHeaders := <-headers
+		for name := range masqueradeHeaders {
+			if isSensitiveMasqueradeHeader(name) {
+				t.Fatalf("masquerade received sensitive header %q", name)
+			}
+		}
+		for _, name := range []string{
+			connectip.HeaderAuth, connectip.HeaderPeerID, connectip.HeaderCapsuleProtocol,
+			"Authorization", "Proxy-Authorization", "Cookie", "X-API-Key",
+		} {
+			if values := masqueradeHeaders.Values(name); len(values) != 0 {
+				t.Fatalf("masquerade received %s: %q", name, values)
+			}
+		}
+	}
+}
+
+func TestServerAllowsUnpinnedAuthority(t *testing.T) {
+	stack := newTestStackWithAuthority(t, "", DefaultLimits(), testAuthenticator, nil)
+	client := stack.dialClient(t)
+	markers, err := connectip.NewSessionMarkerSet(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSession, err := client.OpenSession(testContext(t), testRequest(testPeerID(10), "good", markers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSession, err := stack.server.Accept(testContext(t))
+	if err != nil {
+		t.Fatal(err)
 	}
 	_ = clientSession.Close()
 	waitDone(t, serverSession.Done())
@@ -209,7 +317,133 @@ func TestServerRejectsDuplicateAndIdentitySwitch(t *testing.T) {
 	_ = first.Close()
 	waitDone(t, serverFirst.Done())
 	_, err = client.OpenSession(testContext(t), secondRequest)
-	assertResponseStatus(t, err, http.StatusForbidden)
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("reusing an exclusively owned connection: %v", err)
+	}
+}
+
+func TestConnectionAttemptReservationPrecedesAuthentication(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	authenticate := func(ctx context.Context, connection AuthenticationContext, request connectip.AuthRequest) (Authentication, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return Authentication{}, ctx.Err()
+			}
+		}
+		return testAuthenticator(ctx, connection, request)
+	}
+	stack := newTestStack(t, DefaultLimits(), authenticate, nil)
+	client := stack.dialClient(t)
+	markers, err := connectip.NewSessionMarkerSet(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := testRequest(testPeerID(12), "good", markers)
+	firstResult := make(chan struct {
+		session *Session
+		err     error
+	}, 1)
+	go func() {
+		session, err := client.OpenSession(testContext(t), request)
+		firstResult <- struct {
+			session *Session
+			err     error
+		}{session: session, err: err}
+	}()
+	waitDone(t, entered)
+	_, err = client.OpenSession(testContext(t), request)
+	assertResponseStatus(t, err, http.StatusConflict)
+	if calls.Load() != 1 {
+		t.Fatalf("duplicate attempt invoked authenticator %d times", calls.Load())
+	}
+	close(release)
+	first := <-firstResult
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	serverSession, err := stack.server.Accept(testContext(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = first.session.Close()
+	waitDone(t, serverSession.Done())
+}
+
+func TestGlobalAuthenticationConcurrencyBound(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxConcurrentAuthentications = 1
+	entered := make(chan int32, 2)
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+	authenticate := func(ctx context.Context, connection AuthenticationContext, request connectip.AuthRequest) (Authentication, error) {
+		call := calls.Add(1)
+		entered <- call
+		if call == 1 {
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return Authentication{}, ctx.Err()
+			}
+		}
+		return testAuthenticator(ctx, connection, request)
+	}
+	stack := newTestStack(t, limits, authenticate, nil)
+	clients := []*Client{stack.dialClient(t), stack.dialClient(t)}
+	type openResult struct {
+		session *Session
+		err     error
+	}
+	results := make(chan openResult, 2)
+	open := func(index int, seed byte) {
+		markers, err := connectip.NewSessionMarkerSet(4)
+		if err != nil {
+			results <- openResult{err: err}
+			return
+		}
+		session, err := clients[index].OpenSession(testContext(t), testRequest(testPeerID(seed), "good", markers))
+		results <- openResult{session: session, err: err}
+	}
+	go open(0, 13)
+	if call := <-entered; call != 1 {
+		t.Fatalf("first auth call = %d", call)
+	}
+	go open(1, 14)
+	select {
+	case call := <-entered:
+		t.Fatalf("auth call %d entered while global slot was occupied", call)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(releaseFirst)
+	if call := <-entered; call != 2 {
+		t.Fatalf("second auth call = %d", call)
+	}
+	opened := make([]*Session, 0, 2)
+	for range 2 {
+		result := <-results
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		opened = append(opened, result.session)
+	}
+	accepted := make([]*Session, 0, 2)
+	for range 2 {
+		session, err := stack.server.Accept(testContext(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted = append(accepted, session)
+	}
+	for _, session := range opened {
+		_ = session.Close()
+	}
+	for _, session := range accepted {
+		waitDone(t, session.Done())
+	}
 }
 
 func TestServerBoundsPendingSessionQueue(t *testing.T) {
@@ -240,6 +474,42 @@ func TestServerBoundsPendingSessionQueue(t *testing.T) {
 	}
 	_ = first.Close()
 	waitDone(t, serverFirst.Done())
+}
+
+func TestAcceptSkipsSessionClosedWhileQueued(t *testing.T) {
+	stack := newTestStack(t, DefaultLimits(), testAuthenticator, nil)
+	client := stack.dialClient(t)
+	markers, err := connectip.NewSessionMarkerSet(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientSession, err := client.OpenSession(testContext(t), testRequest(testPeerID(15), "good", markers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(stack.server.accepted) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(stack.server.accepted) == 0 {
+		t.Fatal("server session was not queued")
+	}
+	stack.server.mu.Lock()
+	var serverSession *Session
+	for session := range stack.server.sessions {
+		serverSession = session
+		break
+	}
+	stack.server.mu.Unlock()
+	_ = clientSession.Close()
+	if serverSession != nil {
+		waitDone(t, serverSession.Done())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if session, err := stack.server.Accept(ctx); session != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Accept returned closed queued session: session=%v err=%v", session, err)
+	}
 }
 
 func TestOpenSessionCancellationAbortsRequestStream(t *testing.T) {
@@ -316,6 +586,16 @@ func TestFailedAuthenticationUsesMasqueradeWithout233(t *testing.T) {
 	if session, err := stack.server.Accept(ctx); !errors.Is(err, context.DeadlineExceeded) || session != nil {
 		t.Fatalf("bad authentication reached accept queue: session=%v err=%v", session, err)
 	}
+	good, err := client.OpenSession(testContext(t), testRequest(testPeerID(4), "good", markers))
+	if err != nil {
+		t.Fatalf("retry after failed authentication: %v", err)
+	}
+	serverGood, err := stack.server.Accept(testContext(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = good.Close()
+	waitDone(t, serverGood.Done())
 }
 
 func TestClientRequiresHTTPDatagramSetting(t *testing.T) {
@@ -356,7 +636,22 @@ func TestClientRequiresHTTPDatagramSetting(t *testing.T) {
 
 func TestClientStrictlyValidatesSuccessMetadata(t *testing.T) {
 	serverTLS, clientTLS := testTLSConfigs(t)
+	marker, err := connectip.NewSessionMarker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validHeaders, err := connectip.BuildSuccessResponseHeaders(connectip.AuthResponse{
+		ReceiveBandwidth: connectip.BandwidthResponse{Auto: true},
+		SessionMarker:    marker,
+	}, connectip.CurrentVersion, connectip.DefaultMetadataLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
 	listener, transport, udp := rawHTTP3Server(t, serverTLS, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for name, values := range validHeaders {
+			w.Header()[name] = append([]string(nil), values...)
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
 		w.WriteHeader(connectip.SuccessStatus)
 	}))
 	defer func() {
@@ -393,13 +688,17 @@ type testStack struct {
 }
 
 func newTestStack(t *testing.T, limits Limits, authenticate AuthenticateFunc, masquerade http.Handler) *testStack {
+	return newTestStackWithAuthority(t, testAuthority, limits, authenticate, masquerade)
+}
+
+func newTestStackWithAuthority(t *testing.T, authority string, limits Limits, authenticate AuthenticateFunc, masquerade http.Handler) *testStack {
 	t.Helper()
 	serverTLS, clientTLS := testTLSConfigs(t)
 	udp := listenUDP(t)
 	transport := &quic.Transport{Conn: udp}
 	server, err := ListenServer(transport, ServerConfig{
 		TLSConfig:    serverTLS,
-		Authority:    testAuthority,
+		Authority:    authority,
 		Limits:       limits,
 		Authenticate: authenticate,
 		Masquerade:   masquerade,
@@ -414,6 +713,77 @@ func newTestStack(t *testing.T, limits Limits, authenticate AuthenticateFunc, ma
 		_ = udp.Close()
 	})
 	return stack
+}
+
+func addSensitiveTestHeaders(header http.Header) {
+	if header.Get(connectip.HeaderAuth) == "" {
+		header.Set(connectip.HeaderAuth, "secret")
+	}
+	if header.Get(connectip.HeaderPeerID) == "" {
+		header.Set(connectip.HeaderPeerID, "secret-peer")
+	}
+	if header.Get(connectip.HeaderCapsuleProtocol) == "" {
+		header.Set(connectip.HeaderCapsuleProtocol, connectip.CapsuleProtocolValue)
+	}
+	header.Set("Authorization", "Bearer secret")
+	header.Set("Proxy-Authorization", "Basic secret")
+	header.Set("Cookie", "session=secret")
+	header.Set("X-API-Key", "secret")
+}
+
+func rawConnectStatus(t *testing.T, stack *testStack, enableDatagrams bool, path, protocol string, contentType bool) int {
+	t.Helper()
+	udp := listenUDP(t)
+	transport := &quic.Transport{Conn: udp}
+	defer func() {
+		_ = transport.Close()
+		_ = udp.Close()
+	}()
+	config := &quic.Config{EnableDatagrams: enableDatagrams, Allow0RTT: false}
+	conn, err := transport.Dial(testContext(t), stack.server.Addr(), http3.ConfigureTLSConfig(stack.clientTLS), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+	h3conn := (&http3.Transport{EnableDatagrams: enableDatagrams}).NewClientConn(conn)
+	select {
+	case <-h3conn.ReceivedSettings():
+	case <-testContext(t).Done():
+		t.Fatal("timed out waiting for HTTP/3 settings")
+	}
+	requestHeaders, err := connectip.BuildRequestHeaders(connectip.AuthRequest{
+		PeerID: testPeerID(11), Auth: "good", ReceiveBandwidth: 1_000_000,
+	}, connectip.CurrentVersion, connectip.DefaultMetadataLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addSensitiveTestHeaders(requestHeaders)
+	if contentType {
+		requestHeaders.Set("Content-Type", "application/octet-stream")
+	}
+	if protocol == "" {
+		protocol = connectip.Protocol
+	}
+	request := (&http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Scheme: "https", Host: testAuthority, Path: path},
+		Host:   testAuthority,
+		Proto:  protocol,
+		Header: requestHeaders,
+	}).WithContext(testContext(t))
+	stream, err := h3conn.OpenRequestStream(request.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.SendRequestHeader(request); err != nil {
+		t.Fatal(err)
+	}
+	response, err := stream.ReadResponse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	return response.StatusCode
 }
 
 func (s *testStack) dialClient(t *testing.T) *Client {

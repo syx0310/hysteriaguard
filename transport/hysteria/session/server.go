@@ -35,7 +35,7 @@ type Authentication struct {
 type ServerConfig struct {
 	TLSConfig    *tls.Config
 	QUICConfig   *quic.Config
-	Authority    string
+	Authority    string // Empty accepts any non-empty request authority.
 	Path         string
 	Version      string
 	Limits       Limits
@@ -52,23 +52,44 @@ type serverConnState struct {
 	mu       sync.Mutex
 	bound    bool
 	peerID   connectip.PeerID
+	attempt  bool
 	reserved bool
 	active   *Session
 }
 
-func (s *serverConnState) reserve(peerID connectip.PeerID) error {
+func (s *serverConnState) beginAttempt(claimedPeerID connectip.PeerID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.bound && s.peerID != peerID {
+	if s.bound && s.peerID != claimedPeerID {
 		return ErrPeerIdentityChanged
 	}
-	if s.reserved || s.active != nil {
+	if s.attempt || s.reserved || s.active != nil {
 		return ErrDuplicateSession
+	}
+	s.attempt = true
+	return nil
+}
+
+func (s *serverConnState) endAttempt() {
+	s.mu.Lock()
+	s.attempt = false
+	s.mu.Unlock()
+}
+
+func (s *serverConnState) bindAttempt(peerID connectip.PeerID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.attempt {
+		return ErrClosed
+	}
+	if s.bound && s.peerID != peerID {
+		return ErrPeerIdentityChanged
 	}
 	if !s.bound {
 		s.bound = true
 		s.peerID = peerID
 	}
+	s.attempt = false
 	s.reserved = true
 	return nil
 }
@@ -106,6 +127,7 @@ type Server struct {
 
 	accepted  chan *Session
 	pending   chan struct{}
+	authSlots chan struct{}
 	stop      chan struct{}
 	serveDone chan struct{}
 
@@ -125,9 +147,6 @@ func ListenServer(transport *quic.Transport, config ServerConfig) (*Server, erro
 	}
 	if config.TLSConfig == nil {
 		return nil, fmt.Errorf("listen CONNECT-IP server: TLS config is required")
-	}
-	if config.Authority == "" {
-		return nil, fmt.Errorf("listen CONNECT-IP server: authority is required")
 	}
 	if config.Authenticate == nil {
 		return nil, fmt.Errorf("listen CONNECT-IP server: authenticator is required")
@@ -156,6 +175,7 @@ func ListenServer(transport *quic.Transport, config ServerConfig) (*Server, erro
 		limits:      limits,
 		accepted:    make(chan *Session, limits.MaxPendingSessions),
 		pending:     make(chan struct{}, limits.MaxPendingSessions),
+		authSlots:   make(chan struct{}, limits.MaxConcurrentAuthentications),
 		stop:        make(chan struct{}),
 		serveDone:   make(chan struct{}),
 		connections: make(map[*serverConnState]struct{}),
@@ -198,6 +218,9 @@ func (s *Server) Accept(ctx context.Context) (*Session, error) {
 			case <-session.Done():
 				continue
 			default:
+			}
+			if err := session.checkOpen(); err != nil {
+				continue
 			}
 			return session, nil
 		case <-ctx.Done():
@@ -268,18 +291,22 @@ func (s *Server) connectionContext(ctx context.Context, conn *quic.Conn) context
 }
 
 func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodConnect || request.Proto != connectip.Protocol {
+		s.serveMasquerade(w, request)
+		return
+	}
 	state, ok := request.Context().Value(connContextKey{}).(*serverConnState)
 	if !ok || state == nil {
-		http.Error(w, "connection context unavailable", http.StatusInternalServerError)
+		s.serveMasquerade(w, request)
 		return
 	}
 	if state.conn.ConnectionState().Used0RTT {
-		http.Error(w, "0-RTT is not accepted", http.StatusTooEarly)
+		s.serveMasquerade(w, request)
 		return
 	}
 	settingser, ok := w.(http3.Settingser)
 	if !ok {
-		http.Error(w, "HTTP/3 settings unavailable", http.StatusInternalServerError)
+		s.serveMasquerade(w, request)
 		return
 	}
 	select {
@@ -292,7 +319,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 	}
 	connectionState := state.conn.ConnectionState()
 	if !settingser.Settings().EnableDatagrams || !connectionState.SupportsDatagrams.Local || !connectionState.SupportsDatagrams.Remote {
-		http.Error(w, "HTTP datagrams required", http.StatusMisdirectedRequest)
+		s.serveMasquerade(w, request)
 		return
 	}
 	authRequest, err := connectip.ParseRequestMetadata(connectip.RequestMetadata{
@@ -309,10 +336,31 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		Limits:    s.limits.Metadata,
 	})
 	if err != nil {
-		http.Error(w, "invalid CONNECT-IP request", http.StatusBadRequest)
+		s.serveMasquerade(w, request)
 		return
 	}
-	authentication, err := s.config.Authenticate(request.Context(), state.authCtx, authRequest)
+	if err := state.beginAttempt(authRequest.PeerID); err != nil {
+		s.writeReservationError(w, err)
+		return
+	}
+	attemptHeld := true
+	defer func() {
+		if attemptHeld {
+			state.endAttempt()
+		}
+	}()
+	select {
+	case s.authSlots <- struct{}{}:
+	case <-request.Context().Done():
+		return
+	case <-s.stop:
+		http.Error(w, "server closing", http.StatusServiceUnavailable)
+		return
+	}
+	authentication, err := func() (Authentication, error) {
+		defer func() { <-s.authSlots }()
+		return s.config.Authenticate(request.Context(), state.authCtx, authRequest)
+	}()
 	if err != nil || authentication.PeerID != authRequest.PeerID {
 		s.serveMasquerade(w, request)
 		return
@@ -350,10 +398,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 			<-s.pending
 		}
 	}()
-	if err := state.reserve(authentication.PeerID); err != nil {
+	if err := state.bindAttempt(authentication.PeerID); err != nil {
 		s.writeReservationError(w, err)
 		return
 	}
+	attemptHeld = false
 	releaseReservation := true
 	defer func() {
 		if releaseReservation {
@@ -397,8 +446,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	s.sessions[session] = struct{}{}
-	s.mu.Unlock()
 	session.start()
+	s.mu.Unlock()
+	if err := session.checkOpen(); err != nil {
+		return
+	}
 	releaseReservation = false
 	select {
 	case s.accepted <- session:
@@ -417,12 +469,36 @@ func (s *Server) removeSession(session *Session) {
 func (s *Server) serveMasquerade(w http.ResponseWriter, request *http.Request) {
 	masqueradeRequest := request.Clone(request.Context())
 	masqueradeRequest.Header = request.Header.Clone()
-	for name := range masqueradeRequest.Header {
-		if strings.HasPrefix(strings.ToLower(name), "hysteriaguard-") || strings.EqualFold(name, connectip.HeaderCapsuleProtocol) {
-			delete(masqueradeRequest.Header, name)
+	masqueradeRequest.Trailer = request.Trailer.Clone()
+	if masqueradeRequest.URL != nil {
+		urlCopy := *masqueradeRequest.URL
+		urlCopy.User = nil
+		masqueradeRequest.URL = &urlCopy
+	}
+	stripSensitiveMasqueradeHeaders(masqueradeRequest.Header)
+	stripSensitiveMasqueradeHeaders(masqueradeRequest.Trailer)
+	s.config.Masquerade.ServeHTTP(&noSuccessResponseWriter{ResponseWriter: w}, masqueradeRequest)
+}
+
+func stripSensitiveMasqueradeHeaders(header http.Header) {
+	for name := range header {
+		if isSensitiveMasqueradeHeader(name) {
+			delete(header, name)
 		}
 	}
-	s.config.Masquerade.ServeHTTP(&noSuccessResponseWriter{ResponseWriter: w}, masqueradeRequest)
+}
+
+func isSensitiveMasqueradeHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "hysteriaguard-") || strings.EqualFold(name, connectip.HeaderCapsuleProtocol) {
+		return true
+	}
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "cookie2", "x-api-key", "x-auth-token":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) writeReservationError(w http.ResponseWriter, err error) {

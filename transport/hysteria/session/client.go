@@ -34,8 +34,10 @@ type RequestConfig struct {
 	SessionMarkers connectip.SessionMarkerClaimer
 }
 
-// Client owns one QUIC connection and its HTTP/3 ClientConn. It does not own
-// the quic.Transport supplied to DialClient.
+// Client owns one QUIC connection and its HTTP/3 ClientConn. A successful
+// session exclusively owns that connection, and closing the session closes the
+// connection so blocked DATAGRAM sends can always be interrupted. Client does
+// not own the quic.Transport supplied to DialClient.
 type Client struct {
 	conn   *quic.Conn
 	h3conn *http3.ClientConn
@@ -202,8 +204,8 @@ func (c *Client) OpenSession(ctx context.Context, config RequestConfig) (*Sessio
 		return nil, ErrClosed
 	}
 	c.sessions[s] = struct{}{}
-	c.mu.Unlock()
 	s.start()
+	c.mu.Unlock()
 	return s, nil
 }
 

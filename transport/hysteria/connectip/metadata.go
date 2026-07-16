@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -101,6 +102,9 @@ func ParseRequestMetadata(m RequestMetadata, expected RequestExpectation) (AuthR
 	if m.Authority == "" || (expected.Authority != "" && m.Authority != expected.Authority) {
 		return AuthRequest{}, fmt.Errorf("%w: unexpected authority %q", ErrMalformed, m.Authority)
 	}
+	if err := rejectCapsuleMessageContentHeaders(m.Header); err != nil {
+		return AuthRequest{}, err
+	}
 	if err := requireExactHeader(m.Header, HeaderCapsuleProtocol, CapsuleProtocolValue); err != nil {
 		return AuthRequest{}, err
 	}
@@ -192,6 +196,9 @@ func ValidateSuccessResponse(m ResponseMetadata, expectedVersion string, limits 
 	if sessions == nil {
 		return AuthResponse{}, fmt.Errorf("%w: session freshness checker is required", ErrMalformed)
 	}
+	if err := rejectCapsuleMessageContentHeaders(m.Header); err != nil {
+		return AuthResponse{}, err
+	}
 	if err := requireExactHeader(m.Header, HeaderCapsuleProtocol, CapsuleProtocolValue); err != nil {
 		return AuthResponse{}, err
 	}
@@ -225,6 +232,19 @@ func ValidateSuccessResponse(m ResponseMetadata, expectedVersion string, limits 
 		return AuthResponse{}, err
 	}
 	return AuthResponse{ReceiveBandwidth: rx, SessionMarker: marker, Padding: padding}, nil
+}
+
+// Capsule streams have no separately delimited HTTP message content. Reject
+// fields that could make an intermediary or endpoint apply HTTP body framing
+// or representation semantics to the capsule byte stream.
+func rejectCapsuleMessageContentHeaders(header http.Header) error {
+	for name := range header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "content-") || lower == "transfer-encoding" || lower == "trailer" || lower == "te" {
+			return fmt.Errorf("%w: forbidden capsule message-content header %q", ErrMalformed, name)
+		}
+	}
+	return nil
 }
 
 func BuildSuccessResponseHeaders(resp AuthResponse, version string, limits MetadataLimits) (http.Header, error) {

@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net/http"
+	"net/netip"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +43,8 @@ func TestLimits(t *testing.T) {
 		{"negative extensions", func(l *Limits) { l.MaxIPv6ExtensionHeaders = -1 }},
 		{"zero headers", func(l *Limits) { l.MaxHeaderBytes = 0 }},
 		{"zero pending", func(l *Limits) { l.MaxPendingSessions = 0 }},
+		{"zero pending capsules", func(l *Limits) { l.MaxPendingCapsules = 0 }},
+		{"zero authentication concurrency", func(l *Limits) { l.MaxConcurrentAuthentications = 0 }},
 		{"invalid metadata", func(l *Limits) { l.Metadata.MaxSessionMarkers = 0 }},
 		{"invalid capsules", func(l *Limits) { l.Capsule.MaxUnknownPayload = l.Capsule.MaxPayloadBytes + 1 }},
 	}
@@ -65,6 +70,17 @@ func TestQUICConfigDisablesZeroRTTWithoutMutatingCaller(t *testing.T) {
 	}
 }
 
+func TestMasqueradeWriterNeverEmits233(t *testing.T) {
+	recorder := &statusRecorder{header: make(http.Header)}
+	writer := &noSuccessResponseWriter{ResponseWriter: recorder}
+	writer.WriteHeader(http.StatusEarlyHints)
+	writer.WriteHeader(connectip.SuccessStatus)
+	writer.WriteHeader(http.StatusOK)
+	if !reflect.DeepEqual(recorder.statuses, []int{http.StatusEarlyHints, http.StatusNotFound}) {
+		t.Fatalf("masquerade statuses = %v", recorder.statuses)
+	}
+}
+
 func TestSessionPacketValidationAndOwnership(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128
@@ -74,6 +90,7 @@ func TestSessionPacketValidationAndOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	session.start()
 
 	packet := testIPv4Packet([]byte{1, 2, 3, 4})
 	original := append([]byte(nil), packet...)
@@ -129,6 +146,7 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	session.start()
 	for _, size := range []int{1, limits.MaxDatagramBytes} {
 		if err := session.ProbeDatagram(context.Background(), size); err != nil {
 			t.Fatalf("ProbeDatagram(%d): %v", size, err)
@@ -143,6 +161,17 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 			}
 		}
 	}
+	if err := session.ProbeInnerPacketSize(context.Background(), limits.MaxPacketBytes); err != nil {
+		t.Fatalf("ProbeInnerPacketSize(max): %v", err)
+	}
+	if wire := <-stream.sent; len(wire) != limits.MaxDatagramBytes || wire[0] != probeContextID {
+		t.Fatalf("inner-size probe wire length = %d, Context ID = %d", len(wire), wire[0])
+	}
+	for _, size := range []int{-1, limits.MaxPacketBytes + 1} {
+		if err := session.ProbeInnerPacketSize(context.Background(), size); !errors.Is(err, connectip.ErrLimitExceeded) {
+			t.Fatalf("ProbeInnerPacketSize(%d) error = %v", size, err)
+		}
+	}
 	for _, size := range []int{-1, 0, limits.MaxDatagramBytes + 1} {
 		if err := session.ProbeDatagram(context.Background(), size); !errors.Is(err, connectip.ErrLimitExceeded) {
 			t.Fatalf("ProbeDatagram(%d) error = %v", size, err)
@@ -155,6 +184,16 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 	if err != tooLarge {
 		t.Fatalf("DatagramTooLargeError not returned unchanged: %v", err)
 	}
+	if ceiling := session.ProbePayloadCeiling(tooLarge); ceiling != 19 {
+		t.Fatalf("ProbePayloadCeiling = %d, want 19 after one-byte Quarter Stream ID", ceiling)
+	}
+	stream.streamID = 256 // Quarter Stream ID 64 uses a two-byte QUIC varint.
+	if ceiling := session.ProbePayloadCeiling(tooLarge); ceiling != 18 {
+		t.Fatalf("ProbePayloadCeiling = %d, want 18 after two-byte Quarter Stream ID", ceiling)
+	}
+	if ceiling := session.ProbeInnerPacketCeiling(tooLarge); ceiling != 17 {
+		t.Fatalf("ProbeInnerPacketCeiling = %d, want 17 after transport framing", ceiling)
+	}
 	stream.sendErr = nil
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -164,6 +203,225 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 	_ = session.Close()
 	if err := session.ProbeDatagram(context.Background(), 1); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed probe error = %v", err)
+	}
+}
+
+func TestCapsuleReaderTerminatesOnProtocolErrorsAndFIN(t *testing.T) {
+	tests := []struct {
+		name string
+		wire []byte
+		want error
+	}{
+		{name: "oversized", wire: []byte{byte(connectip.CapsuleTypeAddressAssign), 5}, want: connectip.ErrLimitExceeded},
+		{name: "truncated", wire: []byte{byte(connectip.CapsuleTypeAddressAssign), 2, 0}, want: connectip.ErrMalformed},
+		{name: "malformed", wire: []byte{byte(connectip.CapsuleTypeAddressAssign), 1, 0xff}, want: connectip.ErrMalformed},
+		{name: "empty FIN", want: io.EOF},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			limits := DefaultLimits()
+			limits.Capsule.MaxPayloadBytes = 4
+			limits.Capsule.MaxUnknownPayload = 4
+			stream := newFakeStream()
+			session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session.start()
+			if len(test.wire) > 0 {
+				if _, err := stream.capsuleWriter.Write(test.wire); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = stream.capsuleWriter.Close()
+			waitDone(t, session.Done())
+			if !errors.Is(session.Err(), test.want) {
+				t.Fatalf("terminal error = %v, want %v", session.Err(), test.want)
+			}
+			if _, err := session.ReceiveCapsule(context.Background()); !errors.Is(err, test.want) {
+				t.Fatalf("ReceiveCapsule error = %v, want %v", err, test.want)
+			}
+			_ = session.Close()
+		})
+	}
+}
+
+func TestCapsuleReaderDeliversQueuedCapsuleBeforeFIN(t *testing.T) {
+	stream := newFakeStream()
+	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	want := &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: netip.MustParsePrefix("192.0.2.0/24")}}}
+	wire, err := connectip.MarshalCapsule(want, connectip.DefaultCapsuleLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.capsuleWriter.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	_ = stream.capsuleWriter.Close()
+	waitDone(t, session.Done())
+	got, err := session.ReceiveCapsule(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("capsule = %#v, want %#v", got, want)
+	}
+	if _, err := session.ReceiveCapsule(context.Background()); !errors.Is(err, io.EOF) {
+		t.Fatalf("post-FIN ReceiveCapsule error = %v", err)
+	}
+	_ = session.Close()
+}
+
+func TestReceiveCapsuleCancellationKeepsReaderAlive(t *testing.T) {
+	stream := newFakeStream()
+	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := session.ReceiveCapsule(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ReceiveCapsule error = %v", err)
+	}
+	want := &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: netip.MustParsePrefix("192.0.2.0/24")}}}
+	wire, err := connectip.MarshalCapsule(want, connectip.DefaultCapsuleLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.capsuleWriter.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	got, err := session.ReceiveCapsule(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("capsule after canceled waiter = %#v", got)
+	}
+	_ = session.Close()
+}
+
+func TestCapsuleReaderTerminatesWhenPendingQueueIsFull(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxPendingCapsules = 1
+	stream := newFakeStream()
+	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	capsule := &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: netip.MustParsePrefix("192.0.2.0/24")}}}
+	wire, err := connectip.MarshalCapsule(capsule, limits.Capsule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.capsuleWriter.Write(append(append([]byte(nil), wire...), wire...)); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, session.Done())
+	if !errors.Is(session.Err(), connectip.ErrLimitExceeded) {
+		t.Fatalf("terminal error = %v", session.Err())
+	}
+	if _, err := session.ReceiveCapsule(context.Background()); err != nil {
+		t.Fatalf("first queued capsule: %v", err)
+	}
+	if _, err := session.ReceiveCapsule(context.Background()); !errors.Is(err, connectip.ErrLimitExceeded) {
+		t.Fatalf("post-overflow ReceiveCapsule error = %v", err)
+	}
+	_ = session.Close()
+}
+
+func TestCapsuleSendErrorTerminatesSession(t *testing.T) {
+	t.Run("framing", func(t *testing.T) {
+		stream := newFakeStream()
+		session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.start()
+		payload := make([]byte, connectip.DefaultCapsuleLimits().MaxUnknownPayload+1)
+		err = session.SendCapsule(context.Background(), &connectip.UnknownCapsule{CapsuleType: 63, Payload: payload})
+		if !errors.Is(err, connectip.ErrLimitExceeded) {
+			t.Fatalf("SendCapsule error = %v", err)
+		}
+		waitDone(t, session.Done())
+		_ = session.Close()
+	})
+	t.Run("write", func(t *testing.T) {
+		stream := newFakeStream()
+		stream.writeErr = io.ErrClosedPipe
+		session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.start()
+		err = session.SendCapsule(context.Background(), &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: netip.MustParsePrefix("192.0.2.0/24")}}})
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("SendCapsule error = %v", err)
+		}
+		waitDone(t, session.Done())
+		_ = session.Close()
+	})
+}
+
+func TestBlockedDatagramSendExitsBeforeCancellationReturns(t *testing.T) {
+	stream := newBlockingFakeStream()
+	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- session.SendPacket(ctx, testIPv4Packet(nil)) }()
+	waitDone(t, stream.sendStarted)
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendPacket error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled SendPacket remained blocked")
+	}
+	select {
+	case <-stream.sendFinished:
+	default:
+		t.Fatal("SendPacket returned with an old sender still blocked")
+	}
+	_ = session.Close()
+}
+
+func TestCloseWaitsForBlockedDatagramSend(t *testing.T) {
+	stream := newBlockingFakeStream()
+	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	result := make(chan error, 1)
+	go func() { result <- session.SendPacket(context.Background(), testIPv4Packet(nil)) }()
+	waitDone(t, stream.sendStarted)
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stream.sendFinished:
+	default:
+		t.Fatal("Close returned with DATAGRAM sender still blocked")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("blocked sender error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked SendPacket caller did not exit")
 	}
 }
 
@@ -222,24 +480,56 @@ func TestSessionCloseUnblocksCapsuleRead(t *testing.T) {
 }
 
 type fakeStream struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
-	received   chan []byte
-	sent       chan []byte
-	sendErr    error
-	closeCalls atomic.Int32
+	ctx           context.Context
+	cancel        context.CancelFunc
+	received      chan []byte
+	sent          chan []byte
+	sendErr       error
+	writeErr      error
+	capsuleReader *io.PipeReader
+	capsuleWriter *io.PipeWriter
+	blockSend     bool
+	streamID      quic.StreamID
+	sendStarted   chan struct{}
+	sendFinished  chan struct{}
+	closeCalls    atomic.Int32
 }
+
+type statusRecorder struct {
+	header   http.Header
+	statuses []int
+}
+
+func (r *statusRecorder) Header() http.Header            { return r.header }
+func (r *statusRecorder) Write(data []byte) (int, error) { return len(data), nil }
+func (r *statusRecorder) WriteHeader(status int)         { r.statuses = append(r.statuses, status) }
 
 func newFakeStream() *fakeStream {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &fakeStream{ctx: ctx, cancel: cancel, received: make(chan []byte, 8), sent: make(chan []byte, 64)}
+	reader, writer := io.Pipe()
+	return &fakeStream{ctx: ctx, cancel: cancel, received: make(chan []byte, 8), sent: make(chan []byte, 64), capsuleReader: reader, capsuleWriter: writer, streamID: 4}
 }
 
-func (s *fakeStream) Read([]byte) (int, error)    { <-s.ctx.Done(); return 0, io.EOF }
-func (s *fakeStream) Write(b []byte) (int, error) { return len(b), nil }
+func newBlockingFakeStream() *fakeStream {
+	stream := newFakeStream()
+	stream.blockSend = true
+	stream.sendStarted = make(chan struct{})
+	stream.sendFinished = make(chan struct{})
+	return stream
+}
+
+func (s *fakeStream) Read(data []byte) (int, error) { return s.capsuleReader.Read(data) }
+func (s *fakeStream) Write(b []byte) (int, error) {
+	if s.writeErr != nil {
+		return 0, s.writeErr
+	}
+	return len(b), nil
+}
 func (s *fakeStream) Close() error {
 	s.closeCalls.Add(1)
 	s.cancel()
+	_ = s.capsuleReader.Close()
+	_ = s.capsuleWriter.Close()
 	return nil
 }
 func (s *fakeStream) CancelRead(quic.StreamErrorCode)  { s.cancel() }
@@ -247,8 +537,14 @@ func (s *fakeStream) CancelWrite(quic.StreamErrorCode) { s.cancel() }
 func (s *fakeStream) Context() context.Context         { return s.ctx }
 func (s *fakeStream) SetReadDeadline(time.Time) error  { return nil }
 func (s *fakeStream) SetWriteDeadline(time.Time) error { return nil }
-func (s *fakeStream) StreamID() quic.StreamID          { return 4 }
+func (s *fakeStream) StreamID() quic.StreamID          { return s.streamID }
 func (s *fakeStream) SendDatagram(data []byte) error {
+	if s.blockSend {
+		close(s.sendStarted)
+		<-s.ctx.Done()
+		close(s.sendFinished)
+		return io.ErrClosedPipe
+	}
 	if s.sendErr != nil {
 		return s.sendErr
 	}
