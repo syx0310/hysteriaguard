@@ -19,7 +19,16 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	first := metrics.peer(firstID)
 	first.txPackets.Add(3)
 	first.txBytes.Add(300)
+	first.outerTXPackets.Add(4)
+	first.outerTXBytes.Add(400)
+	first.outerRXPackets.Add(5)
+	first.outerRXBytes.Add(500)
+	first.txQueuePackets.Store(6)
+	first.txQueueBytes.Store(600)
+	first.rxQueuePackets.Store(7)
+	first.rxQueueBytes.Store(700)
 	first.innerMTU.Store(1280)
+	first.cwndBytes.Store(42_000)
 	first.active.Store(true)
 	metrics.peer(secondID).sessionFailures.Add(2)
 	metrics.authFailures.Add(4)
@@ -32,7 +41,12 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	if snapshot.Peers[0].PeerID != secondID || snapshot.Peers[1].PeerID != firstID {
 		t.Fatalf("peer snapshots are not sorted: %+v", snapshot.Peers)
 	}
-	if snapshot.Peers[1].TxPackets != 3 || snapshot.Peers[1].TxBytes != 300 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active {
+	if snapshot.Peers[1].TxPackets != 3 || snapshot.Peers[1].TxBytes != 300 ||
+		snapshot.Peers[1].OuterTXPackets != 4 || snapshot.Peers[1].OuterTXBytes != 400 ||
+		snapshot.Peers[1].OuterRXPackets != 5 || snapshot.Peers[1].OuterRXBytes != 500 ||
+		snapshot.Peers[1].TxQueuePackets != 6 || snapshot.Peers[1].TxQueueBytes != 600 ||
+		snapshot.Peers[1].RxQueuePackets != 7 || snapshot.Peers[1].RxQueueBytes != 700 ||
+		snapshot.Peers[1].CWNDBytes != 42_000 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active {
 		t.Fatalf("first peer snapshot = %+v", snapshot.Peers[1])
 	}
 
@@ -45,6 +59,11 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		"hysteriaguard_auth_failures_total 4\n",
 		"hysteriaguard_auth_limited_total 5\n",
 		"hysteriaguard_peer_tx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 3\n",
+		"hysteriaguard_peer_outer_tx_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 400\n",
+		"hysteriaguard_peer_outer_rx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 5\n",
+		"hysteriaguard_peer_tx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 6\n",
+		"hysteriaguard_peer_rx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 7\n",
+		"hysteriaguard_peer_cwnd_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 42000\n",
 		"hysteriaguard_peer_inner_mtu_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 1280\n",
 		"hysteriaguard_peer_session_active{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 1\n",
 	} {
@@ -94,7 +113,13 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	third := transport.PeerID{3}
 	firstMetrics := metrics.peer(first)
 	firstMetrics.txPackets.Add(1)
+	firstMetrics.outerTXBytes.Add(10)
+	firstMetrics.outerRXPackets.Add(11)
+	firstMetrics.txQueuePackets.Store(1)
 	firstMetrics.txQueueBytes.Store(100)
+	firstMetrics.rxQueuePackets.Store(2)
+	firstMetrics.rxQueueBytes.Store(200)
+	firstMetrics.cwndBytes.Store(300)
 	firstMetrics.innerMTU.Store(1280)
 	firstMetrics.active.Store(true)
 	metrics.peer(second).txPackets.Add(2)
@@ -117,7 +142,12 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	if len(snapshot.Peers) != 2 || snapshot.Peers[0].PeerID != first || snapshot.Peers[0].TxPackets != 9 {
 		t.Fatalf("retired peer counters were not monotonic: %+v", snapshot.Peers)
 	}
-	if snapshot.Peers[0].TxQueueBytes != 0 || snapshot.Peers[0].InnerMTU != 0 || snapshot.Peers[0].Active {
+	if snapshot.Peers[0].OuterTXBytes != 10 || snapshot.Peers[0].OuterRXPackets != 11 {
+		t.Fatalf("retired peer counters decreased: %+v", snapshot.Peers[0])
+	}
+	if snapshot.Peers[0].TxQueuePackets != 0 || snapshot.Peers[0].TxQueueBytes != 0 ||
+		snapshot.Peers[0].RxQueuePackets != 0 || snapshot.Peers[0].RxQueueBytes != 0 ||
+		snapshot.Peers[0].CWNDBytes != 0 || snapshot.Peers[0].InnerMTU != 0 || snapshot.Peers[0].Active {
 		t.Fatalf("retired peer gauges remained live: %+v", snapshot.Peers[0])
 	}
 	if snapshot.Overflow == nil || snapshot.Overflow.TxPackets != 12 || snapshot.Overflow.TxQueueBytes != 0 {

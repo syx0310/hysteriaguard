@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/bbr"
 	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/brutal"
@@ -133,6 +135,116 @@ type Setter interface {
 	SetCongestionControl(quiccongestion.CongestionControl)
 }
 
+// synchronizedController serializes quic-go callbacks with observability
+// reads. Some custom controllers are otherwise intentionally single-threaded.
+type synchronizedController struct {
+	mu         sync.Mutex
+	controller quiccongestion.CongestionControl
+}
+
+type synchronizedExtendedController struct {
+	*synchronizedController
+	extended quiccongestion.CongestionControlEx
+}
+
+func synchronizeController(controller quiccongestion.CongestionControl) quiccongestion.CongestionControl {
+	base := &synchronizedController{controller: controller}
+	if extended, ok := controller.(quiccongestion.CongestionControlEx); ok {
+		return &synchronizedExtendedController{synchronizedController: base, extended: extended}
+	}
+	return base
+}
+
+func (c *synchronizedController) SetRTTStatsProvider(provider quiccongestion.RTTStatsProvider) {
+	c.mu.Lock()
+	c.controller.SetRTTStatsProvider(provider)
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) TimeUntilSend(bytesInFlight quiccongestion.ByteCount) monotime.Time {
+	c.mu.Lock()
+	result := c.controller.TimeUntilSend(bytesInFlight)
+	c.mu.Unlock()
+	return result
+}
+
+func (c *synchronizedController) HasPacingBudget(now monotime.Time) bool {
+	c.mu.Lock()
+	result := c.controller.HasPacingBudget(now)
+	c.mu.Unlock()
+	return result
+}
+
+func (c *synchronizedController) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
+	c.mu.Lock()
+	c.controller.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) CanSend(bytesInFlight quiccongestion.ByteCount) bool {
+	c.mu.Lock()
+	result := c.controller.CanSend(bytesInFlight)
+	c.mu.Unlock()
+	return result
+}
+
+func (c *synchronizedController) MaybeExitSlowStart() {
+	c.mu.Lock()
+	c.controller.MaybeExitSlowStart()
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) OnPacketAcked(number quiccongestion.PacketNumber, ackedBytes, priorInFlight quiccongestion.ByteCount, eventTime monotime.Time) {
+	c.mu.Lock()
+	c.controller.OnPacketAcked(number, ackedBytes, priorInFlight, eventTime)
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) OnCongestionEvent(number quiccongestion.PacketNumber, lostBytes, priorInFlight quiccongestion.ByteCount) {
+	c.mu.Lock()
+	c.controller.OnCongestionEvent(number, lostBytes, priorInFlight)
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) OnRetransmissionTimeout(packetsRetransmitted bool) {
+	c.mu.Lock()
+	c.controller.OnRetransmissionTimeout(packetsRetransmitted)
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) SetMaxDatagramSize(size quiccongestion.ByteCount) {
+	c.mu.Lock()
+	c.controller.SetMaxDatagramSize(size)
+	c.mu.Unlock()
+}
+
+func (c *synchronizedController) InSlowStart() bool {
+	c.mu.Lock()
+	result := c.controller.InSlowStart()
+	c.mu.Unlock()
+	return result
+}
+
+func (c *synchronizedController) InRecovery() bool {
+	c.mu.Lock()
+	result := c.controller.InRecovery()
+	c.mu.Unlock()
+	return result
+}
+
+func (c *synchronizedController) GetCongestionWindow() quiccongestion.ByteCount {
+	c.mu.Lock()
+	result := c.controller.GetCongestionWindow()
+	c.mu.Unlock()
+	return result
+}
+
+func (c *synchronizedExtendedController) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
+	c.mu.Lock()
+	c.extended.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
+	c.mu.Unlock()
+}
+
 // InstallState describes the controller currently installed on a connection.
 // The fork doesn't expose a Reno constructor, so a custom controller can only
 // return to Reno by replacing the QUIC connection.
@@ -214,19 +326,20 @@ func currentMaxDatagramSize(size quiccongestion.ByteCount) (quiccongestion.ByteC
 
 // Install builds and atomically hands a replacement controller to quic-go.
 // Config must describe the current controller and QUIC packet size. It returns
-// false for Reno on a fresh connection, intentionally retaining the default.
+// nil for Reno on a fresh connection, intentionally retaining the default.
 // Install must only be called after authentication.
-func Install(setter Setter, config ControllerConfig) (bool, error) {
+func Install(setter Setter, config ControllerConfig) (quiccongestion.CongestionControl, error) {
 	if setter == nil {
-		return false, errors.New("nil congestion-control setter")
+		return nil, errors.New("nil congestion-control setter")
 	}
 	controller, keepDefault, err := NewController(config)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if keepDefault {
-		return false, nil
+		return nil, nil
 	}
+	controller = synchronizeController(controller)
 	setter.SetCongestionControl(controller)
-	return true, nil
+	return controller, nil
 }

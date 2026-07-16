@@ -40,6 +40,10 @@ type PeerMetrics struct {
 	txBytes          atomic.Uint64
 	rxPackets        atomic.Uint64
 	rxBytes          atomic.Uint64
+	outerTXPackets   atomic.Uint64
+	outerTXBytes     atomic.Uint64
+	outerRXPackets   atomic.Uint64
+	outerRXBytes     atomic.Uint64
 	txQueueDrops     atomic.Uint64
 	txQueueDropBytes atomic.Uint64 // Visible inner payload, not storage charge.
 	rxQueueDrops     atomic.Uint64
@@ -49,10 +53,13 @@ type PeerMetrics struct {
 	reconnects       atomic.Uint64
 	sessionStarts    atomic.Uint64
 	sessionFailures  atomic.Uint64
+	txQueuePackets   atomic.Int64
 	txQueueBytes     atomic.Int64 // Immutable Packet.AccountedSize charge.
+	rxQueuePackets   atomic.Int64
 	rxQueueBytes     atomic.Int64 // Immutable Packet.AccountedSize charge.
 	innerMTU         atomic.Int64
 	rttNanos         atomic.Int64
+	cwndBytes        atomic.Int64
 	packetsLost      atomic.Uint64
 	bytesLost        atomic.Uint64
 	active           atomic.Bool
@@ -73,6 +80,10 @@ type PeerMetricsSnapshot struct {
 	TxBytes          uint64
 	RxPackets        uint64
 	RxBytes          uint64
+	OuterTXPackets   uint64
+	OuterTXBytes     uint64
+	OuterRXPackets   uint64
+	OuterRXBytes     uint64
 	TxQueueDrops     uint64
 	TxQueueDropBytes uint64 // Visible dropped inner payload bytes.
 	RxQueueDrops     uint64
@@ -82,10 +93,13 @@ type PeerMetricsSnapshot struct {
 	Reconnects       uint64
 	SessionStarts    uint64
 	SessionFailures  uint64
+	TxQueuePackets   int64
 	TxQueueBytes     int64 // Queued payload-storage charge.
+	RxQueuePackets   int64
 	RxQueueBytes     int64 // Queued payload-storage charge.
 	InnerMTU         int64
 	RTTNanos         int64
+	CWNDBytes        int64
 	PacketsLost      uint64
 	BytesLost        uint64
 	Active           bool
@@ -183,6 +197,10 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 		TxBytes:          p.txBytes.Load(),
 		RxPackets:        p.rxPackets.Load(),
 		RxBytes:          p.rxBytes.Load(),
+		OuterTXPackets:   p.outerTXPackets.Load(),
+		OuterTXBytes:     p.outerTXBytes.Load(),
+		OuterRXPackets:   p.outerRXPackets.Load(),
+		OuterRXBytes:     p.outerRXBytes.Load(),
 		TxQueueDrops:     p.txQueueDrops.Load(),
 		TxQueueDropBytes: p.txQueueDropBytes.Load(),
 		RxQueueDrops:     p.rxQueueDrops.Load(),
@@ -192,10 +210,13 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 		Reconnects:       p.reconnects.Load(),
 		SessionStarts:    p.sessionStarts.Load(),
 		SessionFailures:  p.sessionFailures.Load(),
+		TxQueuePackets:   p.txQueuePackets.Load(),
 		TxQueueBytes:     p.txQueueBytes.Load(),
+		RxQueuePackets:   p.rxQueuePackets.Load(),
 		RxQueueBytes:     p.rxQueueBytes.Load(),
 		InnerMTU:         p.innerMTU.Load(),
 		RTTNanos:         p.rttNanos.Load(),
+		CWNDBytes:        p.cwndBytes.Load(),
 		PacketsLost:      p.packetsLost.Load(),
 		BytesLost:        p.bytesLost.Load(),
 		Active:           p.active.Load(),
@@ -211,6 +232,10 @@ func (p *PeerMetrics) counterSnapshot() PeerMetricsSnapshot {
 		TxBytes:          p.txBytes.Load(),
 		RxPackets:        p.rxPackets.Load(),
 		RxBytes:          p.rxBytes.Load(),
+		OuterTXPackets:   p.outerTXPackets.Load(),
+		OuterTXBytes:     p.outerTXBytes.Load(),
+		OuterRXPackets:   p.outerRXPackets.Load(),
+		OuterRXBytes:     p.outerRXBytes.Load(),
 		TxQueueDrops:     p.txQueueDrops.Load(),
 		TxQueueDropBytes: p.txQueueDropBytes.Load(),
 		RxQueueDrops:     p.rxQueueDrops.Load(),
@@ -230,9 +255,12 @@ func (p *PeerMetrics) retireGauges() {
 		return
 	}
 	p.txQueueBytes.Store(0)
+	p.txQueuePackets.Store(0)
 	p.rxQueueBytes.Store(0)
+	p.rxQueuePackets.Store(0)
 	p.innerMTU.Store(0)
 	p.rttNanos.Store(0)
+	p.cwndBytes.Store(0)
 	p.active.Store(false)
 }
 
@@ -270,6 +298,10 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"tx_bytes_total", peer.TxBytes},
 		{"rx_packets_total", peer.RxPackets},
 		{"rx_bytes_total", peer.RxBytes},
+		{"outer_tx_packets_total", peer.OuterTXPackets},
+		{"outer_tx_bytes_total", peer.OuterTXBytes},
+		{"outer_rx_packets_total", peer.OuterRXPackets},
+		{"outer_rx_bytes_total", peer.OuterRXBytes},
 		{"tx_queue_drops_total", peer.TxQueueDrops},
 		{"tx_queue_drop_bytes_total", peer.TxQueueDropBytes},
 		{"rx_queue_drops_total", peer.RxQueueDrops},
@@ -292,9 +324,12 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		value int64
 	}{
 		{"tx_queue_bytes", peer.TxQueueBytes},
+		{"tx_queue_packets", peer.TxQueuePackets},
 		{"rx_queue_bytes", peer.RxQueueBytes},
+		{"rx_queue_packets", peer.RxQueuePackets},
 		{"inner_mtu_bytes", peer.InnerMTU},
 		{"rtt_nanoseconds", peer.RTTNanos},
+		{"cwnd_bytes", peer.CWNDBytes},
 	}
 	for _, gauge := range gauges {
 		if _, err := fmt.Fprintf(writer, "hysteriaguard_peer_%s{peer_id=%q} %d\n", gauge.name, label, gauge.value); err != nil {

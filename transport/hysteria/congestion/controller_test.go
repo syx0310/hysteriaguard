@@ -182,20 +182,28 @@ func TestNewControllerAndInstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !installed || setter.calls != 1 {
+		if installed == nil || installed != setter.controller || setter.calls != 1 {
 			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
 		}
-		brutalController, ok := setter.controller.(*brutal.BrutalSender)
+		wrapped, ok := installed.(*synchronizedExtendedController)
 		if !ok {
-			t.Fatalf("installed %T, want BrutalSender", setter.controller)
+			t.Fatalf("installed %T, want synchronized extended controller", installed)
+		}
+		brutalController, ok := wrapped.controller.(*brutal.BrutalSender)
+		if !ok {
+			t.Fatalf("wrapped %T, want BrutalSender", wrapped.controller)
 		}
 		if got := brutalController.Snapshot().MaxDatagramSize; got != 1400 {
 			t.Fatalf("max datagram size = %d, want 1400", got)
 		}
+		if window := installed.GetCongestionWindow(); window <= 0 {
+			t.Fatalf("installed Brutal congestion window = %d", window)
+		}
 	})
 
 	t.Run("BBR", func(t *testing.T) {
-		controller, keepDefault, err := NewController(ControllerConfig{
+		setter := new(recordingSetter)
+		controller, err := Install(setter, ControllerConfig{
 			Selection:              Selection{Algorithm: AlgorithmBBR},
 			BBRProfile:             bbr.ProfileConservative,
 			InstallState:           InstallStateFreshDefaultReno,
@@ -204,8 +212,8 @@ func TestNewControllerAndInstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if controller == nil || keepDefault {
-			t.Fatalf("controller=%T keepDefault=%v", controller, keepDefault)
+		if controller == nil || controller != setter.controller || setter.calls != 1 {
+			t.Fatalf("controller=%T setter=%T calls=%d", controller, setter.controller, setter.calls)
 		}
 		if got, want := controller.GetCongestionWindow(), quiccongestion.ByteCount(32*1400); got != want {
 			t.Fatalf("initial BBR window = %d, want current-PMTU-derived %d", got, want)
@@ -222,7 +230,7 @@ func TestNewControllerAndInstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if installed || setter.calls != 0 {
+		if installed != nil || setter.calls != 0 {
 			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
 		}
 	})
@@ -237,7 +245,7 @@ func TestNewControllerAndInstall(t *testing.T) {
 		if !errors.Is(err, ErrRenoRequiresFreshConnection) {
 			t.Fatalf("Install error = %v, want ErrRenoRequiresFreshConnection", err)
 		}
-		if installed || setter.calls != 0 {
+		if installed != nil || setter.calls != 0 {
 			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
 		}
 	})
