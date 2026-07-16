@@ -139,6 +139,22 @@ func TestDiscoverAttemptBound(t *testing.T) {
 	}
 }
 
+func TestDiscoverAttemptBoundIncludesBinarySearch(t *testing.T) {
+	result, err := Discover(context.Background(), &fakeProber{ceiling: 2000}, Config{
+		MinimumInnerMTU: 1280,
+		MaximumInnerMTU: 2000,
+		RetryInterval:   time.Millisecond,
+		ProbeTimeout:    time.Second,
+		MaxAttempts:     1,
+	})
+	if !errors.Is(err, ErrProbeBudgetExhausted) {
+		t.Fatalf("error = %v", err)
+	}
+	if result.InnerMTU != 1280 || result.Probes != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	for _, config := range []Config{
 		{},

@@ -73,7 +73,7 @@ func validateLocalSource(version uint8, source netip.Addr) error {
 }
 
 func suppressUnsafeResponse(packet []byte, info connectip.PacketInfo) error {
-	if !connectip.IsValidUnicastSource(info.Source) {
+	if !connectip.IsValidUnicastSource(info.Source) || info.Source.Is4In6() {
 		return fmt.Errorf("%w: invalid original source %s", ErrSuppressed, info.Source)
 	}
 	if info.Version == 4 && !connectip.IsValidUnicastSource(info.Destination) {

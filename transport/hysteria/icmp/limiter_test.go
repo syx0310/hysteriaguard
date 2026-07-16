@@ -93,7 +93,7 @@ func TestLimiterResetAndClockRollback(t *testing.T) {
 	}
 	limiter.ResetPeer(peer)
 	now = now.Add(time.Second)
-	if !limiter.Allow(peer, source) || limiter.Entries() != 2 {
+	if !limiter.Allow(peer, source) || limiter.Entries() != 1 {
 		t.Fatal("ResetPeer did not replace only the selected peer bucket")
 	}
 	limiter.Reset()
@@ -176,11 +176,28 @@ func TestLimiterSourceRotationCannotBypassPeerOrGlobalBudget(t *testing.T) {
 	if limiter.Allow([32]byte{2}, netip.MustParseAddr("198.51.100.1")) {
 		t.Fatal("new peer bypassed the global budget")
 	}
+	limiter.mu.Lock()
+	_, allocatedWhileEmpty := limiter.peers[[32]byte{2}]
+	limiter.mu.Unlock()
+	if allocatedWhileEmpty {
+		t.Fatal("globally limited request allocated peer state")
+	}
 	now = now.Add(time.Second)
 	if !limiter.Allow([32]byte{2}, netip.MustParseAddr("198.51.100.1")) {
 		t.Fatal("global budget did not refill")
 	}
 	if limiter.Allow([32]byte{3}, netip.MustParseAddr("203.0.113.1")) {
-		t.Fatal("peer state exceeded MaxPeers")
+		t.Fatal("new peer bypassed the depleted global budget")
+	}
+	now = now.Add(time.Second)
+	if !limiter.Allow([32]byte{3}, netip.MustParseAddr("203.0.113.1")) {
+		t.Fatal("peer LRU did not admit a new peer after refill")
+	}
+	limiter.mu.Lock()
+	peerCount := len(limiter.peers)
+	_, retainedOldest := limiter.peers[peer]
+	limiter.mu.Unlock()
+	if peerCount != 2 || retainedOldest {
+		t.Fatalf("peer LRU state count=%d retained_oldest=%v", peerCount, retainedOldest)
 	}
 }

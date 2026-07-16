@@ -131,6 +131,14 @@ func TestPacketTooBigAllowsICMPEcho(t *testing.T) {
 	}
 }
 
+func TestPacketTooBigSuppressesMappedIPv6Source(t *testing.T) {
+	packet := ipv6Packet(t, 17, make([]byte, 1280))
+	copy(packet[8:24], netip.MustParseAddr("::ffff:192.0.2.1").AsSlice())
+	if _, err := PacketTooBig(packet, 1280, netip.MustParseAddr("2001:db8:ffff::1")); !errors.Is(err, ErrSuppressed) {
+		t.Fatalf("error = %v, want ErrSuppressed", err)
+	}
+}
+
 func TestPacketTooBigFindsICMPv6AfterExtensionHeader(t *testing.T) {
 	payload := append([]byte{connectip.IPProtocolICMPv6, 0, 0, 0, 0, 0, 0, 0}, []byte{1, 0, 0, 0, 0, 0, 0, 0}...)
 	packet := ipv6Packet(t, 0, payload)

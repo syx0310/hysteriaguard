@@ -28,6 +28,7 @@ const (
 var (
 	ErrInvalidConfig         = errors.New("invalid path MTU discovery configuration")
 	ErrMinimumMTUUnavailable = errors.New("path cannot carry the IPv6 minimum inner MTU")
+	ErrProbeBudgetExhausted  = errors.New("path MTU discovery probe budget exhausted")
 )
 
 // Prober sends an unregistered-context HTTP Datagram whose wire size is
@@ -127,6 +128,10 @@ func Discover(ctx context.Context, prober Prober, config Config) (Result, error)
 	for low < high {
 		if err := probeCtx.Err(); err != nil {
 			return Result{}, err
+		}
+		if result.Probes >= config.MaxAttempts {
+			result.InnerMTU = low
+			return result, fmt.Errorf("%w: lower bound %d bytes after %d attempts", ErrProbeBudgetExhausted, low, result.Probes)
 		}
 		middle := low + (high-low+1)/2
 		result.Probes++
