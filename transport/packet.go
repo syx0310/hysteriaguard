@@ -49,6 +49,9 @@ func (c PacketReleaseCallbacks) Run() {
 // Len reports the number of non-empty callbacks in the batch.
 func (c PacketReleaseCallbacks) Len() int { return len(c.callbacks) }
 
+// NewPacket copies the payload into an exactly sized owned allocation. Bytes
+// before offset are reserved but not copied. release is a trusted notification
+// callback; memory captured by that callback is external to Packet accounting.
 func NewPacket(buffer []byte, offset, size int, release func()) (*Packet, error) {
 	if offset < 0 || offset > PacketHeadroom || size < 0 || offset > len(buffer) || size > len(buffer)-offset {
 		return nil, ErrInvalidPacketBuffer
@@ -114,7 +117,8 @@ func (p *Packet) Len() int {
 // queues. Pool packets are charged at their full reusable payload capacity,
 // preventing tiny packets from hiding a maximum-MTU backing buffer behind a
 // byte limit. PacketHeadroom and queue-node overhead are bounded separately by
-// MaxQueuedPackets.
+// MaxQueuedPackets. Arbitrary objects retained by a trusted release callback
+// are not Packet-owned storage and are outside this accounting contract.
 func (p *Packet) AccountedSize() int {
 	if p == nil {
 		return 0
