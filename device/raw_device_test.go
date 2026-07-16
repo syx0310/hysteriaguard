@@ -50,6 +50,12 @@ type faultTransportManager struct {
 	updateErr error
 }
 
+type immediateInboundManager struct {
+	*transporttest.Manager
+	packet   []byte
+	injected atomic.Bool
+}
+
 func (m *faultTransportManager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
 	if m.addErr != nil {
 		return m.addErr
@@ -62,6 +68,35 @@ func (m *faultTransportManager) UpdatePeer(id transport.PeerID, config transport
 		return m.updateErr
 	}
 	return m.Manager.UpdatePeer(id, config)
+}
+
+func (m *immediateInboundManager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
+	if err := m.Manager.AddPeer(id, config); err != nil {
+		return err
+	}
+	processed := make(chan struct{})
+	packet, err := transport.NewPacket(append([]byte(nil), m.packet...), 0, len(m.packet), func() { close(processed) })
+	if err != nil {
+		return err
+	}
+	emitted := m.Manager.InjectEvent(transport.Event{
+		PeerID:        id,
+		RunGeneration: 1,
+		Incarnation:   config.Incarnation,
+		Generation:    1,
+		Type:          transport.EventPacket,
+		Packet:        packet,
+	})
+	m.injected.Store(emitted)
+	if !emitted {
+		return errors.New("immediate inbound event was not emitted")
+	}
+	select {
+	case <-processed:
+		return nil
+	case <-time.After(time.Second):
+		return errors.New("immediate inbound event was not processed")
+	}
 }
 
 func (t *blockingWriteTUN) Write(_ [][]byte, _ int) (int, error) {
@@ -144,14 +179,33 @@ func waitInnerMTU(t *testing.T, device *RawDevice, id transport.PeerID, want int
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		_, innerMTU := device.activeSession(id)
+		_, _, innerMTU := device.activeSession(id)
 		if innerMTU == want {
 			return
 		}
 		time.Sleep(time.Millisecond)
 	}
-	_, got := device.activeSession(id)
+	_, _, got := device.activeSession(id)
 	t.Fatalf("inner MTU = %d, want %d", got, want)
+}
+
+func currentIncarnation(t *testing.T, device *RawDevice, id transport.PeerID) uint64 {
+	t.Helper()
+	device.catalogMu.Lock()
+	entry := device.catalog[id]
+	device.catalogMu.Unlock()
+	if entry == nil || entry.incarnation == 0 {
+		t.Fatalf("peer %x has no active incarnation", id[0])
+	}
+	return entry.incarnation
+}
+
+func injectRawEvent(t *testing.T, device *RawDevice, manager *transporttest.Manager, event transport.Event) bool {
+	t.Helper()
+	if event.Incarnation == 0 {
+		event.Incarnation = currentIncarnation(t, device, event.PeerID)
+	}
+	return manager.InjectEvent(event)
 }
 
 func receiveRawPacket(t *testing.T, device *rawTestTUN) []byte {
@@ -235,6 +289,86 @@ func newRawDevicePair(t *testing.T) ([2]*RawDevice, [2]*rawTestTUN, [2]*transpor
 	return devices, tuns, managers, ids
 }
 
+func rawTestPeerConfig() RawPeerConfig {
+	return RawPeerConfig{
+		Transport:      transport.PeerConfig{TxQueueBytes: 8192},
+		OutboundRoutes: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+		InboundRoutes:  []RawInboundRoute{{Prefix: mustPrefix("192.0.2.2/32")}},
+	}
+}
+
+func newRunningRawTestDevice(t *testing.T, tunDevice tun.Device, manager transport.Manager, inboundQueueBytes int) (*RawDevice, transport.PeerID, RawPeerConfig) {
+	t.Helper()
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{
+		MaxInnerPacketSize: 1500,
+		InboundQueueBytes:  inboundQueueBytes,
+		InterfaceAddresses: []netip.Prefix{
+			mustPrefix("192.0.2.2/24"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = device.Close() })
+	id := rawPeerID(1)
+	config := rawTestPeerConfig()
+	if err := device.AddPeer(id, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, device, id, 1)
+	return device, id, config
+}
+
+func newRawReleasePacket(t *testing.T, data []byte, headroom int, release func()) *transport.Packet {
+	t.Helper()
+	buffer := make([]byte, headroom+len(data))
+	copy(buffer[headroom:], data)
+	packet, err := transport.NewPacket(buffer, headroom, len(data), release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func waitRawReleaseCount(t *testing.T, count *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for count.Load() != want && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := count.Load(); got != want {
+		t.Fatalf("release callback count = %d, want %d", got, want)
+	}
+}
+
+func waitRawInboundQueueLen(t *testing.T, device *RawDevice, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		device.inbound.mu.Lock()
+		got := device.inbound.items.Len()
+		device.inbound.mu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	device.inbound.mu.Lock()
+	got := device.inbound.items.Len()
+	device.inbound.mu.Unlock()
+	t.Fatalf("inbound queue length = %d, want %d", got, want)
+}
+
+func uniqueRawPeerID(value uint64) transport.PeerID {
+	var id transport.PeerID
+	binary.LittleEndian.PutUint64(id[:8], value)
+	return id
+}
+
 func ipv4UDPPacket(source, destination netip.Addr, size int) []byte {
 	packet := make([]byte, size)
 	packet[0] = 0x45
@@ -250,12 +384,12 @@ func TestRawDevicePathMTUGeneratesICMPAndAllowsIncrease(t *testing.T) {
 	devices, tuns, managers, ids := newRawDevicePair(t)
 	device := devices[0]
 	peerID := ids[1]
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventPathMTUChanged, InnerMTU: 1280,
 	})
 	waitInnerMTU(t, device, peerID, 1280)
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventPathMTUChanged, InnerMTU: 1279,
 	})
@@ -276,7 +410,7 @@ func TestRawDevicePathMTUGeneratesICMPAndAllowsIncrease(t *testing.T) {
 	}
 	expectNoRawPacket(t, tuns[1])
 
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventPathMTUChanged, InnerMTU: 1500,
 	})
@@ -314,7 +448,7 @@ func TestRawDeviceHandlesFirstOversizeRaceAndStaleEvent(t *testing.T) {
 	buffer := make([]byte, transport.PacketHeadroom+len(oversized))
 	copy(buffer[transport.PacketHeadroom:], oversized)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(oversized), func() { releases.Add(1) })
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventOutboundPacketTooLarge, Packet: packet, InnerMTU: 1280,
 	})
@@ -322,13 +456,14 @@ func TestRawDeviceHandlesFirstOversizeRaceAndStaleEvent(t *testing.T) {
 	if response[20] != 3 || response[21] != 4 {
 		t.Fatalf("first-race packet did not generate fragmentation needed: %x", response)
 	}
-	if releases.Load() != 1 {
-		t.Fatalf("first-race packet released %d times", releases.Load())
+	if !packet.Released() {
+		t.Fatal("first-race packet ownership was not released before feedback delivery")
 	}
+	waitRawReleaseCount(t, &releases, 1)
 	waitInnerMTU(t, device, peerID, 1280)
 
 	stale := transport.NewPacketCopy(oversized)
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 2,
 		Type: transport.EventOutboundPacketTooLarge, Packet: stale, InnerMTU: 1280,
 	})
@@ -346,32 +481,152 @@ func TestRawDeviceScopesPathMTUToSessionGeneration(t *testing.T) {
 	devices, _, managers, ids := newRawDevicePair(t)
 	device := devices[0]
 	peerID := ids[1]
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventPathMTUChanged, InnerMTU: 1280,
 	})
 	waitInnerMTU(t, device, peerID, 1280)
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 2,
 		Type: transport.EventSessionUp,
 	})
 	waitGeneration(t, device, peerID, 2)
-	if _, innerMTU := device.activeSession(peerID); innerMTU != 0 {
+	if _, _, innerMTU := device.activeSession(peerID); innerMTU != 0 {
 		t.Fatalf("replacement inherited old inner MTU %d", innerMTU)
 	}
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventPathMTUChanged, InnerMTU: 1400,
 	})
 	time.Sleep(10 * time.Millisecond)
-	if _, innerMTU := device.activeSession(peerID); innerMTU != 0 {
+	if _, _, innerMTU := device.activeSession(peerID); innerMTU != 0 {
 		t.Fatalf("stale generation restored inner MTU %d", innerMTU)
 	}
-	managers[0].InjectEvent(transport.Event{
+	injectRawEvent(t, device, managers[0], transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 2,
 		Type: transport.EventPathMTUChanged, InnerMTU: 1400,
 	})
 	waitInnerMTU(t, device, peerID, 1400)
+}
+
+func TestRawDeviceRemoveReaddRejectsPreviousIncarnationEvents(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, peerID, peerConfig := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	oldIncarnation := currentIncarnation(t, device, peerID)
+
+	if err := device.RemovePeer(peerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, incarnation, innerMTU := device.activeSession(peerID); incarnation != 0 || innerMTU != 0 {
+		t.Fatalf("removed peer retained session state: incarnation=%d inner_mtu=%d", incarnation, innerMTU)
+	}
+	if err := device.AddPeer(peerID, peerConfig); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, device, peerID, 2)
+	newIncarnation := currentIncarnation(t, device, peerID)
+	if newIncarnation == oldIncarnation {
+		t.Fatalf("re-added peer reused incarnation %d", newIncarnation)
+	}
+
+	inbound := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	oversized := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), 1400)
+	var oldPacketReleases atomic.Int32
+	var oldTooLargeReleases atomic.Int32
+	oldPacket := newRawReleasePacket(t, inbound, transport.PacketHeadroom, func() { oldPacketReleases.Add(1) })
+	oldTooLarge := newRawReleasePacket(t, oversized, transport.PacketHeadroom, func() { oldTooLargeReleases.Add(1) })
+
+	for _, event := range []transport.Event{
+		{PeerID: peerID, RunGeneration: 1, Incarnation: oldIncarnation, Generation: 999, Type: transport.EventSessionUp, InnerMTU: 1280},
+		{PeerID: peerID, RunGeneration: 1, Incarnation: oldIncarnation, Generation: 2, Type: transport.EventSessionDown},
+		{PeerID: peerID, RunGeneration: 1, Incarnation: oldIncarnation, Generation: 2, Type: transport.EventPathMTUChanged, InnerMTU: 1280},
+		{PeerID: peerID, RunGeneration: 1, Incarnation: oldIncarnation, Generation: 2, Type: transport.EventPacket, Packet: oldPacket},
+		{PeerID: peerID, RunGeneration: 1, Incarnation: oldIncarnation, Generation: 2, Type: transport.EventOutboundPacketTooLarge, Packet: oldTooLarge, InnerMTU: 1280},
+	} {
+		if !manager.InjectEvent(event) {
+			t.Fatalf("failed to inject old-incarnation event type %d", event.Type)
+		}
+	}
+	if !manager.InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Incarnation: newIncarnation, Generation: 2,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1400,
+	}) {
+		t.Fatal("failed to inject current path MTU event")
+	}
+	if !manager.InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Incarnation: newIncarnation, Generation: 2,
+		Type: transport.EventPacket, Packet: transport.NewPacketCopy(inbound),
+	}) {
+		t.Fatal("failed to inject current packet")
+	}
+
+	if got := receiveRawPacket(t, tunDevice); !bytes.Equal(got, inbound) {
+		t.Fatalf("first delivered packet = %x, want current packet %x", got, inbound)
+	}
+	expectNoRawPacket(t, tunDevice)
+	waitRawReleaseCount(t, &oldPacketReleases, 1)
+	waitRawReleaseCount(t, &oldTooLargeReleases, 1)
+	generation, incarnation, innerMTU := device.activeSession(peerID)
+	if generation != 2 || incarnation != newIncarnation || innerMTU != 1400 {
+		t.Fatalf("active session = generation %d incarnation %d MTU %d", generation, incarnation, innerMTU)
+	}
+}
+
+func TestRawDeviceRunningAddPublishesPolicyBeforeManagerEvents(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	packet := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	manager := &immediateInboundManager{
+		Manager: transporttest.NewManager(transporttest.Options{}),
+		packet:  packet,
+	}
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{
+		MaxInnerPacketSize: 1500,
+		InboundQueueBytes:  8192,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	if err := device.Up(); err != nil {
+		t.Fatal(err)
+	}
+	peerID := rawPeerID(1)
+	if err := device.AddPeer(peerID, rawTestPeerConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.injected.Load() {
+		t.Fatal("manager did not publish its immediate inbound packet")
+	}
+	if got := receiveRawPacket(t, tunDevice); !bytes.Equal(got, packet) {
+		t.Fatalf("immediate inbound packet = %x, want %x", got, packet)
+	}
+}
+
+func TestRawDevicePeerIncarnationExhaustionIsPermanent(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	device.nextPeerIncarnation.Store(^uint64(0))
+	if err := device.AddPeer(rawPeerID(1), RawPeerConfig{}); !errors.Is(err, ErrRawPeerLimit) {
+		t.Fatalf("overflow AddPeer error = %v, want ErrRawPeerLimit", err)
+	}
+	if !device.incarnationExhausted {
+		t.Fatal("incarnation overflow was not latched")
+	}
+	if err := device.AddPeer(rawPeerID(2), RawPeerConfig{}); !errors.Is(err, ErrRawPeerLimit) {
+		t.Fatalf("post-overflow AddPeer error = %v, want ErrRawPeerLimit", err)
+	}
+	device.catalogMu.Lock()
+	catalogSize := len(device.catalog)
+	device.catalogMu.Unlock()
+	if catalogSize != 0 || len(device.peers) != 0 {
+		t.Fatalf("overflow installed state: catalog=%d peers=%d", catalogSize, len(device.peers))
+	}
 }
 
 func TestRawDevicePairIPv4AndIPv6(t *testing.T) {
@@ -388,6 +643,38 @@ func TestRawDevicePairIPv4AndIPv6(t *testing.T) {
 	}
 }
 
+func TestRawDeviceTruncatesTUNPacketsToDeclaredIPLength(t *testing.T) {
+	_, tuns, _, _ := newRawDevicePair(t)
+	tests := []struct {
+		name     string
+		sender   *rawTestTUN
+		receiver *rawTestTUN
+		packet   []byte
+	}{
+		{
+			name:     "ipv4",
+			sender:   tuns[0],
+			receiver: tuns[1],
+			packet:   tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1")),
+		},
+		{
+			name:     "ipv6",
+			sender:   tuns[1],
+			receiver: tuns[0],
+			packet:   ipv6Packet(netip.MustParseAddr("2001:db8::2"), netip.MustParseAddr("2001:db8::1"), []byte("declared-length")),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			withTrailingBytes := append(append([]byte(nil), test.packet...), 0xde, 0xad, 0xbe, 0xef)
+			test.sender.outbound <- withTrailingBytes
+			if got := receiveRawPacket(t, test.receiver); !bytes.Equal(got, test.packet) {
+				t.Fatalf("transported packet = %x, want declared packet %x", got, test.packet)
+			}
+		})
+	}
+}
+
 func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
 	devices, tuns, managers, ids := newRawDevicePair(t)
 	valid := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
@@ -395,11 +682,9 @@ func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
 	var spoofReleases atomic.Int32
 	spoofBuffer := append([]byte(nil), spoofed...)
 	spoofPacket, _ := transport.NewPacket(spoofBuffer, 0, len(spoofBuffer), func() { spoofReleases.Add(1) })
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: spoofPacket})
+	injectRawEvent(t, devices[1], managers[1], transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: spoofPacket})
 	expectNoRawPacket(t, tuns[1])
-	if got := spoofReleases.Load(); got != 1 {
-		t.Fatalf("spoofed packet released %d times, want 1", got)
-	}
+	waitRawReleaseCount(t, &spoofReleases, 1)
 
 	if err := devices[1].Down(); err != nil {
 		t.Fatal(err)
@@ -411,11 +696,9 @@ func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
 	var staleReleases atomic.Int32
 	staleBuffer := append([]byte(nil), valid...)
 	stalePacket, _ := transport.NewPacket(staleBuffer, 0, len(staleBuffer), func() { staleReleases.Add(1) })
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 2, Generation: 1, Type: transport.EventPacket, Packet: stalePacket})
+	injectRawEvent(t, devices[1], managers[1], transport.Event{PeerID: ids[0], RunGeneration: 2, Generation: 1, Type: transport.EventPacket, Packet: stalePacket})
 	expectNoRawPacket(t, tuns[1])
-	if got := staleReleases.Load(); got != 1 {
-		t.Fatalf("stale packet released %d times, want 1", got)
-	}
+	waitRawReleaseCount(t, &staleReleases, 1)
 }
 
 func TestRawDeviceEnforcesInboundDestinationAndProtocol(t *testing.T) {
@@ -434,7 +717,7 @@ func TestRawDeviceEnforcesInboundDestinationAndProtocol(t *testing.T) {
 	inject := func(data []byte) *transport.Packet {
 		t.Helper()
 		packet := transport.NewPacketCopy(data)
-		managers[1].InjectEvent(transport.Event{
+		injectRawEvent(t, device, managers[1], transport.Event{
 			PeerID: peerID, RunGeneration: 1, Generation: 1,
 			Type: transport.EventPacket, Packet: packet,
 		})
@@ -471,18 +754,19 @@ func TestRawDeviceEnforcesInboundDestinationAndProtocol(t *testing.T) {
 }
 
 func TestRawDeviceCopiesExactSliceToHeadroomAndReleasesOnce(t *testing.T) {
-	_, tuns, managers, ids := newRawDevicePair(t)
+	devices, tuns, managers, ids := newRawDevicePair(t)
 	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
 	var releases atomic.Int32
 	buffer := append([]byte(nil), packetBytes...)
 	packet, _ := transport.NewPacket(buffer, 0, len(buffer), func() { releases.Add(1) })
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: packet})
+	injectRawEvent(t, devices[1], managers[1], transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: packet})
 	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, packetBytes) {
 		t.Fatalf("copied packet changed: got %x want %x", got, packetBytes)
 	}
-	if got := releases.Load(); got != 1 {
-		t.Fatalf("source packet released %d times, want 1", got)
+	if !packet.Released() {
+		t.Fatal("source packet ownership was not released before copied delivery")
 	}
+	waitRawReleaseCount(t, &releases, 1)
 	packet.Release()
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("source packet released %d times after stale release, want 1", got)
@@ -499,14 +783,16 @@ func TestRawDeviceRechecksQueuedPacketGenerationBeforeTUNWrite(t *testing.T) {
 
 	// Model a packet already dequeued by the writer when a replacement session
 	// becomes active. The final write linearization must reject it.
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 2, Type: transport.EventSessionUp})
+	injectRawEvent(t, devices[1], managers[1], transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 2, Type: transport.EventSessionUp})
 	waitGeneration(t, devices[1], ids[0], 2)
-	writeItems, bufs := devices[1].beginTUNWrite([]rawInboundPacket{{
+	writeItems, bufs, callbacks := devices[1].beginTUNWrite([]rawInboundPacket{{
 		peerID:        ids[0],
 		runGeneration: 1,
+		incarnation:   currentIncarnation(t, devices[1], ids[0]),
 		generation:    1,
 		packet:        packet,
 	}}, nil)
+	callbacks.Run()
 	if len(writeItems) != 0 || len(bufs) != 0 {
 		t.Fatalf("stale dequeued packet was committed: items=%d buffers=%d", len(writeItems), len(bufs))
 	}
@@ -543,9 +829,9 @@ func TestRawDeviceIgnoresSessionEventsFromPreviousRun(t *testing.T) {
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { releases.Add(1) })
 	// These events are ordered on one manager channel. Waiting for the packet
 	// release proves both stale control events were dispatched first.
-	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 99, Type: transport.EventSessionUp})
-	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionDown})
-	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 99, Type: transport.EventPacket, Packet: packet})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 99, Type: transport.EventSessionUp})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionDown})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 99, Type: transport.EventPacket, Packet: packet})
 	deadline := time.Now().Add(time.Second)
 	for releases.Load() != 1 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -558,7 +844,7 @@ func TestRawDeviceIgnoresSessionEventsFromPreviousRun(t *testing.T) {
 	}
 	expectNoRawPacket(t, tuns[1])
 
-	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 2, Generation: 2, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: peerID, RunGeneration: 2, Generation: 2, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
 	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, packetBytes) {
 		t.Fatalf("current-run packet changed: got %x want %x", got, packetBytes)
 	}
@@ -642,7 +928,7 @@ func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
 	}
 	waitGeneration(t, device, id, 1)
 	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
-	manager.InjectEvent(transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
 	select {
 	case <-tunDevice.writeStarted:
 	case <-time.After(time.Second):
@@ -716,7 +1002,7 @@ func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
 	buffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
 	copy(buffer[transport.PacketHeadroom:], packetBytes)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { inFlightReleases.Add(1) })
-	manager.InjectEvent(transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: packet})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: packet})
 	select {
 	case <-tunDevice.writeStarted:
 	case <-time.After(time.Second):
@@ -741,7 +1027,7 @@ func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
 	postDownBuffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
 	copy(postDownBuffer[transport.PacketHeadroom:], packetBytes)
 	postDown, _ := transport.NewPacket(postDownBuffer, transport.PacketHeadroom, len(packetBytes), func() { postDownReleases.Add(1) })
-	manager.InjectEvent(transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: postDown})
+	injectRawEvent(t, device, manager, transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: postDown})
 	deadline := time.Now().Add(time.Second)
 	for postDownReleases.Load() != 1 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -758,6 +1044,418 @@ func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
 	if got := inFlightReleases.Load(); got != 1 {
 		t.Fatalf("in-flight packet released %d times after Close, want 1", got)
 	}
+}
+
+func TestRawDeviceEventReleaseCallbacksMayClose(t *testing.T) {
+	tests := []struct {
+		name      string
+		data      func() []byte
+		headroom  int
+		eventType transport.EventType
+		innerMTU  int
+	}{
+		{
+			name: "rejected-packet",
+			data: func() []byte {
+				return tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.1"))
+			},
+			headroom:  transport.PacketHeadroom,
+			eventType: transport.EventPacket,
+		},
+		{
+			name: "copied-source-packet",
+			data: func() []byte {
+				return tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+			},
+			headroom:  0,
+			eventType: transport.EventPacket,
+		},
+		{
+			name: "outbound-too-large",
+			data: func() []byte {
+				return ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), 1400)
+			},
+			headroom:  transport.PacketHeadroom,
+			eventType: transport.EventOutboundPacketTooLarge,
+			innerMTU:  1280,
+		},
+		{
+			name:      "path-mtu-control-packet",
+			data:      func() []byte { return []byte{1} },
+			headroom:  0,
+			eventType: transport.EventPathMTUChanged,
+			innerMTU:  1400,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tunDevice := newRawTestTUN(1)
+			manager := transporttest.NewManager(transporttest.Options{})
+			device, peerID, _ := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+			closed := make(chan error, 1)
+			var releases atomic.Int32
+			packet := newRawReleasePacket(t, test.data(), test.headroom, func() {
+				releases.Add(1)
+				closed <- device.Close()
+			})
+			injectRawEvent(t, device, manager, transport.Event{
+				PeerID: peerID, RunGeneration: 1, Generation: 1,
+				Type: test.eventType, Packet: packet, InnerMTU: test.innerMTU,
+			})
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("release callback deadlocked while closing the device")
+			}
+			waitRawReleaseCount(t, &releases, 1)
+			select {
+			case <-device.Wait():
+			case <-time.After(time.Second):
+				t.Fatal("callback-owned Close did not publish completion")
+			}
+		})
+	}
+}
+
+func TestRawDeviceWrittenPacketReleaseCallbackMayClose(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, peerID, _ := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	data := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	closed := make(chan error, 1)
+	var releases atomic.Int32
+	packet := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
+		releases.Add(1)
+		closed <- device.Close()
+	})
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: packet,
+	})
+	if got := receiveRawPacket(t, tunDevice); !bytes.Equal(got, data) {
+		t.Fatalf("written packet = %x, want %x", got, data)
+	}
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("written-packet callback deadlocked while closing the device")
+	}
+	waitRawReleaseCount(t, &releases, 1)
+}
+
+func TestRawDeviceQueueDropReleaseCallbackMayClose(t *testing.T) {
+	tunDevice := &blockingWriteTUN{
+		rawTestTUN:   newRawTestTUN(1),
+		writeStarted: make(chan struct{}),
+	}
+	manager := transporttest.NewManager(transporttest.Options{})
+	data := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	device, peerID, _ := newRunningRawTestDevice(t, tunDevice, manager, len(data))
+	var releases [3]atomic.Int32
+	first := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases[0].Add(1) })
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: first,
+	})
+	select {
+	case <-tunDevice.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first TUN write did not block")
+	}
+
+	closed := make(chan error, 1)
+	second := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
+		releases[1].Add(1)
+		closed <- device.Close()
+	})
+	third := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases[2].Add(1) })
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: second,
+	})
+	waitRawInboundQueueLen(t, device, 1)
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: third,
+	})
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queue-drop callback deadlocked while closing the device")
+	}
+	for i := range releases {
+		waitRawReleaseCount(t, &releases[i], 1)
+	}
+}
+
+func TestRawDeviceTUNDownDrainCallbackMayClose(t *testing.T) {
+	tunDevice := &blockingWriteTUN{
+		rawTestTUN:   newRawTestTUN(1),
+		writeStarted: make(chan struct{}),
+	}
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, peerID, _ := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	data := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	var firstRelease atomic.Int32
+	first := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { firstRelease.Add(1) })
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: first,
+	})
+	select {
+	case <-tunDevice.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first TUN write did not block")
+	}
+
+	closed := make(chan error, 1)
+	var queuedRelease atomic.Int32
+	queued := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
+		queuedRelease.Add(1)
+		closed <- device.Close()
+	})
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: queued,
+	})
+	waitRawInboundQueueLen(t, device, 1)
+	tunDevice.events <- tun.EventDown
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TUN EventDown drain callback deadlocked while closing the device")
+	}
+	waitRawReleaseCount(t, &firstRelease, 1)
+	waitRawReleaseCount(t, &queuedRelease, 1)
+}
+
+func TestRawDeviceReleaseCallbackMayRemoveAndReaddPeer(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{UnbufferedEvents: true})
+	device, peerID, peerConfig := newRunningRawTestDevice(t, tunDevice, manager, 8192)
+	oldIncarnation := currentIncarnation(t, device, peerID)
+	type callbackResult struct {
+		removeErr error
+		addErr    error
+	}
+	result := make(chan callbackResult, 1)
+	var releases atomic.Int32
+	spoofed := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.1"))
+	packet := newRawReleasePacket(t, spoofed, transport.PacketHeadroom, func() {
+		releases.Add(1)
+		removeErr := device.RemovePeer(peerID)
+		addErr := device.AddPeer(peerID, peerConfig)
+		result <- callbackResult{removeErr: removeErr, addErr: addErr}
+	})
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPacket, Packet: packet,
+	})
+	select {
+	case got := <-result:
+		if got.removeErr != nil || got.addErr != nil {
+			t.Fatalf("callback peer reload errors: remove=%v add=%v", got.removeErr, got.addErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("release callback deadlocked while reloading an unbuffered manager peer")
+	}
+	waitRawReleaseCount(t, &releases, 1)
+	waitGeneration(t, device, peerID, 2)
+	if incarnation := currentIncarnation(t, device, peerID); incarnation == oldIncarnation {
+		t.Fatalf("callback peer reload reused incarnation %d", incarnation)
+	}
+
+	valid := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	injectRawEvent(t, device, manager, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 2,
+		Type: transport.EventPacket, Packet: transport.NewPacketCopy(valid),
+	})
+	if got := receiveRawPacket(t, tunDevice); !bytes.Equal(got, valid) {
+		t.Fatalf("packet after callback peer reload = %x, want %x", got, valid)
+	}
+}
+
+func TestRawDeviceCloseDoesNotWaitForRunningCallbackAndAllowsRecursiveClose(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockCallback := func() { unblockOnce.Do(func() { close(unblock) }) }
+	defer func() {
+		unblockCallback()
+		_ = device.Close()
+	}()
+	firstDone := make(chan struct{})
+	first := newRawReleasePacket(t, nil, 0, func() {
+		close(started)
+		<-unblock
+		close(firstDone)
+	})
+	firstCallbacks, _ := first.ReleaseDeferred()
+	if accepted, initiateClose := device.submitCallbacks(firstCallbacks); !accepted || initiateClose {
+		t.Fatalf("first callback submission = accepted %v initiate_close %v", accepted, initiateClose)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("callback executor did not start first callback")
+	}
+
+	recursiveClose := make(chan error, 1)
+	second := newRawReleasePacket(t, nil, 0, func() { recursiveClose <- device.Close() })
+	secondCallbacks, _ := second.ReleaseDeferred()
+	if accepted, initiateClose := device.submitCallbacks(secondCallbacks); !accepted || initiateClose {
+		t.Fatalf("second callback submission = accepted %v initiate_close %v", accepted, initiateClose)
+	}
+	device.callbackMu.Lock()
+	queued := device.callbackQueued
+	device.callbackMu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queued callbacks = %d, want 1", queued)
+	}
+
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- device.Close() }()
+	select {
+	case err := <-closeResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close waited for the running callback")
+	}
+	select {
+	case err := <-recursiveClose:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued callback was lost or recursive Close deadlocked")
+	}
+	unblockCallback()
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("running callback did not finish after it was unblocked")
+	}
+}
+
+func TestRawDeviceRunsCallbacksSubmittedAfterCloseSnapshot(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recursiveClose := make(chan error, 1)
+	var releases atomic.Int32
+	packet := newRawReleasePacket(t, nil, 0, func() {
+		releases.Add(1)
+		recursiveClose <- device.Close()
+	})
+	callbacks, _ := packet.ReleaseDeferred()
+	if accepted, initiateClose := device.submitCallbacks(callbacks); accepted || initiateClose {
+		t.Fatalf("late callback submission = accepted %v initiate_close %v", accepted, initiateClose)
+	}
+	select {
+	case err := <-recursiveClose:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("callback submitted after the Close snapshot was lost")
+	}
+	waitRawReleaseCount(t, &releases, 1)
+}
+
+func TestRawDeviceCallbackQueueIsBoundedAndOverflowCloses(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	unblockCallback := func() { unblockOnce.Do(func() { close(unblock) }) }
+	defer func() {
+		unblockCallback()
+		_ = device.Close()
+	}()
+	var releases atomic.Int32
+	blocking := newRawReleasePacket(t, nil, 0, func() {
+		close(started)
+		<-unblock
+		releases.Add(1)
+	})
+	callbacks, _ := blocking.ReleaseDeferred()
+	if accepted, initiateClose := device.submitCallbacks(callbacks); !accepted || initiateClose {
+		t.Fatalf("blocking callback submission = accepted %v initiate_close %v", accepted, initiateClose)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("callback executor did not block")
+	}
+
+	for i := 0; i < rawCallbackQueueLimit; i++ {
+		packet := newRawReleasePacket(t, nil, 0, func() { releases.Add(1) })
+		packetCallbacks, _ := packet.ReleaseDeferred()
+		if accepted, initiateClose := device.submitCallbacks(packetCallbacks); !accepted || initiateClose {
+			t.Fatalf("callback %d submission = accepted %v initiate_close %v", i, accepted, initiateClose)
+		}
+	}
+	device.callbackMu.Lock()
+	queued := device.callbackQueued
+	queueBatches := len(device.callbackQueue)
+	device.callbackMu.Unlock()
+	if queued != rawCallbackQueueLimit || queueBatches != rawCallbackQueueLimit {
+		t.Fatalf("callback queue = %d callbacks in %d batches, want %d", queued, queueBatches, rawCallbackQueueLimit)
+	}
+
+	overflow := newRawReleasePacket(t, nil, 0, func() { releases.Add(1) })
+	overflowCallbacks, _ := overflow.ReleaseDeferred()
+	worker := rawWorker{device: device}
+	if worker.submitCallbacks(overflowCallbacks) {
+		t.Fatal("overflow callback was accepted without closing the device")
+	}
+	select {
+	case <-device.Wait():
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback queue overflow did not close the device")
+	}
+	waitRawReleaseCount(t, &releases, rawCallbackQueueLimit+1)
+	device.callbackMu.Lock()
+	queued = device.callbackQueued
+	queueBatches = len(device.callbackQueue)
+	closing := device.callbackClosing
+	device.callbackMu.Unlock()
+	if queued != 0 || queueBatches != 0 || !closing {
+		t.Fatalf("overflow queue state = callbacks %d batches %d closing %v", queued, queueBatches, closing)
+	}
+	unblockCallback()
+	waitRawReleaseCount(t, &releases, rawCallbackQueueLimit+2)
 }
 
 func TestRawDeviceManagerFailureDoesNotChangePolicy(t *testing.T) {
@@ -831,6 +1529,62 @@ func TestRawDeviceManagerFailureDoesNotChangePolicy(t *testing.T) {
 		}
 		if got := device.peers[id].Transport.TxQueueBytes; got != oldConfig.Transport.TxQueueBytes {
 			t.Fatalf("local peer config changed after failed update: queue=%d", got)
+		}
+	})
+}
+
+func TestRawDevicePeerCatalogTracksOnlyCurrentMemberships(t *testing.T) {
+	t.Run("sequential-reloads", func(t *testing.T) {
+		tunDevice := newRawTestTUN(1)
+		manager := transporttest.NewManager(transporttest.Options{})
+		device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer device.Close()
+		for value := uint64(1); value <= maxRawPeers+32; value++ {
+			id := uniqueRawPeerID(value)
+			if err := device.AddPeer(id, RawPeerConfig{}); err != nil {
+				t.Fatalf("AddPeer iteration %d: %v", value, err)
+			}
+			if err := device.RemovePeer(id); err != nil {
+				t.Fatalf("RemovePeer iteration %d: %v", value, err)
+			}
+		}
+		device.catalogMu.Lock()
+		catalogSize := len(device.catalog)
+		device.catalogMu.Unlock()
+		if catalogSize != 0 {
+			t.Fatalf("catalog retained %d removed memberships", catalogSize)
+		}
+	})
+
+	t.Run("failed-adds", func(t *testing.T) {
+		fault := errors.New("injected add failure")
+		tunDevice := newRawTestTUN(1)
+		manager := &faultTransportManager{
+			Manager: transporttest.NewManager(transporttest.Options{}),
+			addErr:  fault,
+		}
+		device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer device.Close()
+		for value := uint64(1); value <= maxRawPeers+32; value++ {
+			if err := device.AddPeer(uniqueRawPeerID(value), RawPeerConfig{}); !errors.Is(err, fault) {
+				t.Fatalf("AddPeer iteration %d error = %v, want injected failure", value, err)
+			}
+		}
+		device.catalogMu.Lock()
+		catalogSize := len(device.catalog)
+		device.catalogMu.Unlock()
+		if catalogSize != 0 {
+			t.Fatalf("catalog retained %d failed memberships", catalogSize)
+		}
+		manager.addErr = nil
+		if err := device.AddPeer(uniqueRawPeerID(maxRawPeers+100), RawPeerConfig{}); err != nil {
+			t.Fatalf("successful AddPeer after failures: %v", err)
 		}
 	})
 }

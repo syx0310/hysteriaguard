@@ -27,12 +27,15 @@ const (
 	defaultICMPBurst            = 20
 	defaultICMPMaxPeers         = 4096
 	defaultICMPMaxEntries       = 16_384
+	maxRawPeers                 = 4096
+	rawCallbackQueueLimit       = 4096
 )
 
 var (
 	ErrRawDeviceClosed = errors.New("raw device is closed")
 	ErrRawPeerExists   = errors.New("raw device peer already exists")
 	ErrRawUnknownPeer  = errors.New("unknown raw device peer")
+	ErrRawPeerLimit    = errors.New("raw device peer limit reached")
 	ErrMalformedIP     = errors.New("malformed IP packet")
 )
 
@@ -60,6 +63,16 @@ const (
 	rawDeviceClosed
 )
 
+type rawPeerCatalogEntry struct {
+	incarnation uint64
+	highWater   uint64
+}
+
+type rawWorker struct {
+	device     *RawDevice
+	registered bool
+}
+
 // RawDevice routes complete IP packets between TUN and a transport.Manager.
 // It starts no Noise, handshake, encryption, or decryption workers.
 type RawDevice struct {
@@ -82,19 +95,32 @@ type RawDevice struct {
 	closing   atomic.Bool
 	configMu  sync.Mutex
 	peers     map[transport.PeerID]RawPeerConfig
+	catalogMu sync.Mutex
+	catalog   map[transport.PeerID]*rawPeerCatalogEntry
 
-	generationMu        sync.RWMutex
-	generations         map[transport.PeerID]uint64
-	innerMTUs           map[transport.PeerID]int
-	nextRunGeneration   atomic.Uint64
-	activeRunGeneration atomic.Uint64
+	generationMu         sync.RWMutex
+	generations          map[transport.PeerID]uint64
+	activeIncarnations   map[transport.PeerID]uint64
+	innerMTUs            map[transport.PeerID]int
+	nextPeerIncarnation  atomic.Uint64
+	incarnationExhausted bool
+	nextRunGeneration    atomic.Uint64
+	activeRunGeneration  atomic.Uint64
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	closeErr  error
-	closed    chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	workerMu          sync.Mutex
+	wg                sync.WaitGroup
+	callbackMu        sync.Mutex
+	callbackCond      *sync.Cond
+	callbackQueue     []transport.PacketReleaseCallbacks
+	callbackQueued    int
+	callbackClosing   bool
+	callbackPublished bool
+	closeOnce         sync.Once
+	closeErr          error
+	closeCallbacks    transport.PacketReleaseCallbacks
+	closed            chan struct{}
 }
 
 func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logger, config RawDeviceConfig) (*RawDevice, error) {
@@ -144,30 +170,151 @@ func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	device := &RawDevice{
-		tun:         tunDevice,
-		transport:   manager,
-		log:         logger,
-		config:      config,
-		pool:        pool,
-		inbound:     inbound,
-		icmp:        icmpLimiter,
-		localIPv4:   localIPv4,
-		localIPv6:   localIPv6,
-		peers:       make(map[transport.PeerID]RawPeerConfig),
-		generations: make(map[transport.PeerID]uint64),
-		innerMTUs:   make(map[transport.PeerID]int),
-		ctx:         ctx,
-		cancel:      cancel,
-		closed:      make(chan struct{}),
+		tun:                tunDevice,
+		transport:          manager,
+		log:                logger,
+		config:             config,
+		pool:               pool,
+		inbound:            inbound,
+		icmp:               icmpLimiter,
+		localIPv4:          localIPv4,
+		localIPv6:          localIPv6,
+		peers:              make(map[transport.PeerID]RawPeerConfig),
+		catalog:            make(map[transport.PeerID]*rawPeerCatalogEntry),
+		generations:        make(map[transport.PeerID]uint64),
+		activeIncarnations: make(map[transport.PeerID]uint64),
+		innerMTUs:          make(map[transport.PeerID]int),
+		ctx:                ctx,
+		cancel:             cancel,
+		closed:             make(chan struct{}),
 	}
+	device.callbackCond = sync.NewCond(&device.callbackMu)
 	device.state.value.Store(uint32(rawDeviceDown))
 
 	device.wg.Add(4)
-	go device.readTUN()
-	go device.readTUNEvents()
-	go device.readTransportEvents()
-	go device.writeTUN()
+	go device.readTUN(&rawWorker{device: device, registered: true})
+	go device.readTUNEvents(&rawWorker{device: device, registered: true})
+	go device.readTransportEvents(&rawWorker{device: device, registered: true})
+	go device.writeTUN(&rawWorker{device: device, registered: true})
+	go device.runCallbackExecutor()
 	return device, nil
+}
+
+func (w *rawWorker) unregister() {
+	w.device.workerMu.Lock()
+	if w.registered {
+		w.registered = false
+		w.device.wg.Done()
+	}
+	w.device.workerMu.Unlock()
+}
+
+func (w *rawWorker) registerIfOpen() bool {
+	w.device.workerMu.Lock()
+	if !w.device.closing.Load() && !w.registered {
+		w.device.wg.Add(1)
+		w.registered = true
+	}
+	registered := w.registered
+	w.device.workerMu.Unlock()
+	return registered
+}
+
+func (w *rawWorker) finish() {
+	w.unregister()
+}
+
+func (w *rawWorker) submitCallbacks(callbacks transport.PacketReleaseCallbacks) bool {
+	accepted, initiateClose := w.device.submitCallbacks(callbacks)
+	if initiateClose {
+		w.unregister()
+		_ = w.device.Close()
+		return false
+	}
+	return accepted && !w.device.closing.Load()
+}
+
+func (w *rawWorker) runLifecycle(operation func() error) (error, bool) {
+	w.unregister()
+	err := operation()
+	return err, w.registerIfOpen()
+}
+
+func (d *RawDevice) submitCallbacks(callbacks transport.PacketReleaseCallbacks) (accepted, initiateClose bool) {
+	if callbacks.Len() == 0 {
+		return true, false
+	}
+	d.callbackMu.Lock()
+	if d.callbackClosing {
+		if d.callbackPublished {
+			d.callbackMu.Unlock()
+			callbacks.Run()
+			return false, false
+		}
+		d.closeCallbacks.Append(callbacks)
+		d.callbackMu.Unlock()
+		return false, false
+	}
+	if callbacks.Len() > rawCallbackQueueLimit-d.callbackQueued {
+		d.callbackClosing = true
+		for _, queued := range d.callbackQueue {
+			d.closeCallbacks.Append(queued)
+		}
+		d.closeCallbacks.Append(callbacks)
+		d.callbackQueue = nil
+		d.callbackQueued = 0
+		d.callbackCond.Broadcast()
+		d.callbackMu.Unlock()
+		return false, true
+	}
+	d.callbackQueue = append(d.callbackQueue, callbacks)
+	d.callbackQueued += callbacks.Len()
+	d.callbackCond.Signal()
+	d.callbackMu.Unlock()
+	return true, false
+}
+
+func (d *RawDevice) runCallbackExecutor() {
+	for {
+		d.callbackMu.Lock()
+		for len(d.callbackQueue) == 0 && !d.callbackClosing {
+			d.callbackCond.Wait()
+		}
+		if d.callbackClosing {
+			d.callbackMu.Unlock()
+			return
+		}
+		callbacks := d.callbackQueue[0]
+		copy(d.callbackQueue, d.callbackQueue[1:])
+		d.callbackQueue[len(d.callbackQueue)-1] = transport.PacketReleaseCallbacks{}
+		d.callbackQueue = d.callbackQueue[:len(d.callbackQueue)-1]
+		d.callbackQueued -= callbacks.Len()
+		d.callbackMu.Unlock()
+		callbacks.Run()
+	}
+}
+
+func (d *RawDevice) stopCallbackExecutor() {
+	d.callbackMu.Lock()
+	if !d.callbackClosing {
+		d.callbackClosing = true
+		for _, callbacks := range d.callbackQueue {
+			d.closeCallbacks.Append(callbacks)
+		}
+		d.callbackQueue = nil
+		d.callbackQueued = 0
+		d.callbackCond.Broadcast()
+	}
+	d.callbackMu.Unlock()
+}
+
+func (d *RawDevice) takeCloseCallbacks() transport.PacketReleaseCallbacks {
+	d.callbackMu.Lock()
+	callbacks := d.closeCallbacks
+	d.closeCallbacks = transport.PacketReleaseCallbacks{}
+	d.callbackPublished = true
+	d.callbackMu.Unlock()
+	return callbacks
 }
 
 func rawLocalAddresses(prefixes []netip.Prefix) (netip.Addr, netip.Addr, error) {
@@ -239,13 +386,20 @@ func (d *RawDevice) Up() error {
 }
 
 func (d *RawDevice) Down() error {
+	callbacks, err := d.downDeferred()
+	callbacks.Run()
+	return err
+}
+
+func (d *RawDevice) downDeferred() (transport.PacketReleaseCallbacks, error) {
 	d.state.Lock()
-	defer d.state.Unlock()
 	if d.isClosing() {
-		return nil
+		d.state.Unlock()
+		return transport.PacketReleaseCallbacks{}, nil
 	}
 	if d.deviceState() == rawDeviceDown {
-		return nil
+		d.state.Unlock()
+		return transport.PacketReleaseCallbacks{}, nil
 	}
 	d.writeGate.Lock()
 	d.state.value.Store(uint32(rawDeviceDown))
@@ -253,8 +407,9 @@ func (d *RawDevice) Down() error {
 	d.clearGenerationsLocked()
 	d.writeGate.Unlock()
 	err := d.transport.Stop()
-	d.inbound.drain()
-	return err
+	callbacks := d.inbound.drainDeferred()
+	d.state.Unlock()
+	return callbacks, err
 }
 
 func (d *RawDevice) SetMark(mark uint32) error {
@@ -277,10 +432,46 @@ func (d *RawDevice) AddPeer(id transport.PeerID, config RawPeerConfig) error {
 	if err != nil {
 		return err
 	}
+	if d.incarnationExhausted {
+		return ErrRawPeerLimit
+	}
+	d.catalogMu.Lock()
+	if len(d.catalog) >= maxRawPeers {
+		d.catalogMu.Unlock()
+		return ErrRawPeerLimit
+	}
+	incarnation := d.nextPeerIncarnation.Add(1)
+	if incarnation == 0 {
+		d.incarnationExhausted = true
+		d.catalogMu.Unlock()
+		return ErrRawPeerLimit
+	}
+	config.Transport.Incarnation = incarnation
+	d.catalog[id] = &rawPeerCatalogEntry{incarnation: incarnation}
+	// A running Manager may publish SessionUp and Packet before AddPeer returns.
+	// Publish inbound policy first; outbound sends in this window safely hit an
+	// unknown Manager peer and are dropped with normal ownership transfer.
+	d.policies.installPreparedPeer(id, prepared)
+	d.catalogMu.Unlock()
 	if err := d.transport.AddPeer(id, config.Transport); err != nil {
+		d.catalogMu.Lock()
+		entry := d.catalog[id]
+		if entry != nil && entry.incarnation == incarnation {
+			d.policies.removePeer(id)
+			d.writeGate.Lock()
+			d.generationMu.Lock()
+			if d.activeIncarnations[id] == incarnation {
+				delete(d.generations, id)
+				delete(d.activeIncarnations, id)
+				delete(d.innerMTUs, id)
+			}
+			d.generationMu.Unlock()
+			d.writeGate.Unlock()
+			delete(d.catalog, id)
+		}
+		d.catalogMu.Unlock()
 		return err
 	}
-	d.policies.installPreparedPeer(id, prepared)
 	d.peers[id] = cloneRawPeerConfig(config)
 	return nil
 }
@@ -299,6 +490,14 @@ func (d *RawDevice) UpdatePeer(id transport.PeerID, config RawPeerConfig) error 
 	if err != nil {
 		return err
 	}
+	d.catalogMu.Lock()
+	entry := d.catalog[id]
+	if entry == nil {
+		d.catalogMu.Unlock()
+		return ErrRawUnknownPeer
+	}
+	config.Transport.Incarnation = entry.incarnation
+	d.catalogMu.Unlock()
 	if err := d.transport.UpdatePeer(id, config.Transport); err != nil {
 		return err
 	}
@@ -321,11 +520,16 @@ func (d *RawDevice) RemovePeer(id transport.PeerID) error {
 	}
 	d.policies.removePeer(id)
 	d.icmp.ResetPeer(id)
+	d.catalogMu.Lock()
+	delete(d.catalog, id)
 	d.writeGate.Lock()
 	d.generationMu.Lock()
 	delete(d.generations, id)
+	delete(d.activeIncarnations, id)
+	delete(d.innerMTUs, id)
 	d.generationMu.Unlock()
 	d.writeGate.Unlock()
+	d.catalogMu.Unlock()
 	delete(d.peers, id)
 	return nil
 }
@@ -377,18 +581,30 @@ func cloneRawPeerConfig(config RawPeerConfig) RawPeerConfig {
 	return config
 }
 
-func (d *RawDevice) readTUN() {
-	defer d.wg.Done()
+func appendPacketRelease(callbacks *transport.PacketReleaseCallbacks, packet *transport.Packet) {
+	deferred, _ := packet.ReleaseDeferred()
+	callbacks.Append(deferred)
+}
+
+func (d *RawDevice) readTUN(worker *rawWorker) {
+	defer worker.finish()
 	batchSize := d.BatchSize()
 	packets := make([]*transport.Packet, batchSize)
 	bufs := make([][]byte, batchSize)
 	sizes := make([]int, batchSize)
 
 	for {
+		var callbacks transport.PacketReleaseCallbacks
 		for i := range packets {
 			packet, err := d.pool.Acquire(d.config.MaxInnerPacketSize)
 			if err != nil {
+				for _, allocated := range packets {
+					if allocated != nil {
+						appendPacketRelease(&callbacks, allocated)
+					}
+				}
 				d.log.Errorf("Failed to allocate TUN packet: %v", err)
+				worker.submitCallbacks(callbacks)
 				return
 			}
 			packets[i] = packet
@@ -403,37 +619,44 @@ func (d *RawDevice) readTUN() {
 			packet := packets[i]
 			packets[i] = nil
 			if sizes[i] <= 0 || sizes[i] > d.config.MaxInnerPacketSize {
-				packet.Release()
+				appendPacketRelease(&callbacks, packet)
 				continue
 			}
 			if err := packet.Truncate(sizes[i]); err != nil {
-				packet.Release()
+				appendPacketRelease(&callbacks, packet)
 				continue
 			}
-			_, destination, _, err := parseRawIPPacket(packet.Bytes())
+			_, destination, declaredLength, err := parseRawIPPacket(packet.Bytes())
 			if err != nil {
-				packet.Release()
+				appendPacketRelease(&callbacks, packet)
+				continue
+			}
+			if err := packet.Truncate(declaredLength); err != nil {
+				appendPacketRelease(&callbacks, packet)
 				continue
 			}
 			peerID, ok := d.policies.route(destination)
 			if !ok {
-				packet.Release()
+				appendPacketRelease(&callbacks, packet)
 				continue
 			}
-			generation, innerMTU := d.activeSession(peerID)
+			generation, incarnation, innerMTU := d.activeSession(peerID)
 			if innerMTU > 0 && packet.Len() > innerMTU {
-				d.handleOutboundPacketTooLarge(peerID, d.activeRunGeneration.Load(), generation, innerMTU, packet)
+				callbacks.Append(d.handleOutboundPacketTooLarge(peerID, d.activeRunGeneration.Load(), incarnation, generation, innerMTU, packet))
 				continue
 			}
 			d.transport.Send(peerID, packet)
 		}
 		for i := range packets {
 			if packets[i] != nil {
-				packets[i].Release()
+				appendPacketRelease(&callbacks, packets[i])
 				packets[i] = nil
 			}
 			bufs[i] = nil
 			sizes[i] = 0
+		}
+		if !worker.submitCallbacks(callbacks) {
+			return
 		}
 		if readErr != nil {
 			if errors.Is(readErr, tun.ErrTooManySegments) {
@@ -441,201 +664,258 @@ func (d *RawDevice) readTUN() {
 			}
 			if !d.isClosing() && !errors.Is(readErr, os.ErrClosed) {
 				d.log.Errorf("Failed to read packet from TUN device: %v", readErr)
-				go d.Close()
+				worker.unregister()
+				_ = d.Close()
 			}
 			return
 		}
 	}
 }
 
-func (d *RawDevice) readTUNEvents() {
-	defer d.wg.Done()
+func (d *RawDevice) readTUNEvents(worker *rawWorker) {
+	defer worker.finish()
 	for event := range d.tun.Events() {
 		if event&tun.EventUp != 0 {
-			if err := d.Up(); err != nil && !errors.Is(err, ErrRawDeviceClosed) {
+			err, keepRunning := worker.runLifecycle(d.Up)
+			if err != nil && !errors.Is(err, ErrRawDeviceClosed) {
 				d.log.Errorf("Failed to start raw device: %v", err)
+			}
+			if !keepRunning {
+				return
 			}
 		}
 		if event&tun.EventDown != 0 {
-			if err := d.Down(); err != nil {
+			err, keepRunning := worker.runLifecycle(d.Down)
+			if err != nil {
 				d.log.Errorf("Failed to stop raw device: %v", err)
+			}
+			if !keepRunning {
+				return
 			}
 		}
 	}
 }
 
-func (d *RawDevice) readTransportEvents() {
-	defer d.wg.Done()
+func (d *RawDevice) readTransportEvents(worker *rawWorker) {
+	defer worker.finish()
 	for event := range d.transport.Events() {
-		if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() {
-			if event.Packet != nil {
-				event.Packet.Release()
-			}
-			continue
-		}
-		switch event.Type {
-		case transport.EventSessionUp:
-			if event.Packet != nil {
-				event.Packet.Release()
-			}
-			d.writeGate.Lock()
-			if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
-				d.generationMu.Lock()
-				if event.Generation > d.generations[event.PeerID] {
-					d.generations[event.PeerID] = event.Generation
-					if validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) {
-						d.innerMTUs[event.PeerID] = event.InnerMTU
-					} else {
-						delete(d.innerMTUs, event.PeerID)
-					}
-				}
-				d.generationMu.Unlock()
-			}
-			d.writeGate.Unlock()
-		case transport.EventSessionDown:
-			if event.Packet != nil {
-				event.Packet.Release()
-			}
-			d.writeGate.Lock()
-			if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
-				d.generationMu.Lock()
-				if d.generations[event.PeerID] == event.Generation {
-					delete(d.generations, event.PeerID)
-					delete(d.innerMTUs, event.PeerID)
-				}
-				d.generationMu.Unlock()
-			}
-			d.writeGate.Unlock()
-		case transport.EventPacket:
-			d.acceptTransportPacket(event)
-		case transport.EventPathMTUChanged:
-			d.acceptPathMTU(event)
-		case transport.EventOutboundPacketTooLarge:
-			d.acceptOutboundPacketTooLarge(event)
-		default:
-			if event.Packet != nil {
-				event.Packet.Release()
-			}
+		if !worker.submitCallbacks(d.handleTransportEvent(event)) {
+			return
 		}
 	}
+}
+
+func (d *RawDevice) handleTransportEvent(event transport.Event) transport.PacketReleaseCallbacks {
+	var callbacks transport.PacketReleaseCallbacks
+	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() {
+		appendPacketRelease(&callbacks, event.Packet)
+		return callbacks
+	}
+	switch event.Type {
+	case transport.EventSessionUp:
+		appendPacketRelease(&callbacks, event.Packet)
+		d.acceptSessionUp(event)
+	case transport.EventSessionDown:
+		appendPacketRelease(&callbacks, event.Packet)
+		d.acceptSessionDown(event)
+	case transport.EventPacket:
+		callbacks.Append(d.acceptTransportPacket(event))
+	case transport.EventPathMTUChanged:
+		callbacks.Append(d.acceptPathMTU(event))
+	case transport.EventOutboundPacketTooLarge:
+		callbacks.Append(d.acceptOutboundPacketTooLarge(event))
+	default:
+		appendPacketRelease(&callbacks, event.Packet)
+	}
+	return callbacks
+}
+
+func (d *RawDevice) acceptSessionUp(event transport.Event) {
+	if event.Incarnation == 0 || event.Generation == 0 {
+		return
+	}
+	d.catalogMu.Lock()
+	entry := d.catalog[event.PeerID]
+	if entry == nil || entry.incarnation != event.Incarnation || event.Generation <= entry.highWater {
+		d.catalogMu.Unlock()
+		return
+	}
+	entry.highWater = event.Generation
+	d.writeGate.Lock()
+	if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
+		d.generationMu.Lock()
+		d.generations[event.PeerID] = event.Generation
+		d.activeIncarnations[event.PeerID] = event.Incarnation
+		if validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) {
+			d.innerMTUs[event.PeerID] = event.InnerMTU
+		} else {
+			delete(d.innerMTUs, event.PeerID)
+		}
+		d.generationMu.Unlock()
+	}
+	d.writeGate.Unlock()
+	d.catalogMu.Unlock()
+}
+
+func (d *RawDevice) acceptSessionDown(event transport.Event) {
+	if event.Incarnation == 0 || event.Generation == 0 {
+		return
+	}
+	d.catalogMu.Lock()
+	entry := d.catalog[event.PeerID]
+	if entry == nil || entry.incarnation != event.Incarnation {
+		d.catalogMu.Unlock()
+		return
+	}
+	if event.Generation > entry.highWater {
+		entry.highWater = event.Generation
+	}
+	d.writeGate.Lock()
+	d.generationMu.Lock()
+	if d.activeIncarnations[event.PeerID] == event.Incarnation && d.generations[event.PeerID] == event.Generation {
+		delete(d.generations, event.PeerID)
+		delete(d.activeIncarnations, event.PeerID)
+		delete(d.innerMTUs, event.PeerID)
+	}
+	d.generationMu.Unlock()
+	d.writeGate.Unlock()
+	d.catalogMu.Unlock()
 }
 
 func validInnerMTU(innerMTU, maximum int) bool {
 	return innerMTU >= 1280 && innerMTU <= maximum
 }
 
-func (d *RawDevice) acceptPathMTU(event transport.Event) {
-	if event.Packet != nil {
-		event.Packet.Release()
-	}
+func (d *RawDevice) acceptPathMTU(event transport.Event) transport.PacketReleaseCallbacks {
+	var callbacks transport.PacketReleaseCallbacks
+	appendPacketRelease(&callbacks, event.Packet)
+	d.updatePathMTU(event)
+	return callbacks
+}
+
+func (d *RawDevice) updatePathMTU(event transport.Event) {
 	if !validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) {
 		return
 	}
 	d.generationMu.Lock()
-	if d.generations[event.PeerID] == event.Generation && event.Generation != 0 {
+	if d.activeIncarnations[event.PeerID] == event.Incarnation && event.Incarnation != 0 && d.generations[event.PeerID] == event.Generation && event.Generation != 0 {
 		d.innerMTUs[event.PeerID] = event.InnerMTU
 	}
 	d.generationMu.Unlock()
 }
 
-func (d *RawDevice) acceptOutboundPacketTooLarge(event transport.Event) {
+func (d *RawDevice) acceptOutboundPacketTooLarge(event transport.Event) transport.PacketReleaseCallbacks {
 	packet := event.Packet
 	if packet == nil {
-		return
+		return transport.PacketReleaseCallbacks{}
 	}
-	if !validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) || !d.generationActive(event.PeerID, event.Generation) {
-		packet.Release()
-		return
+	if !validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) || !d.sessionActive(event.PeerID, event.Incarnation, event.Generation) {
+		callbacks, _ := packet.ReleaseDeferred()
+		return callbacks
 	}
-	d.acceptPathMTU(transport.Event{PeerID: event.PeerID, Generation: event.Generation, InnerMTU: event.InnerMTU})
-	d.handleOutboundPacketTooLarge(event.PeerID, event.RunGeneration, event.Generation, event.InnerMTU, packet)
+	d.updatePathMTU(event)
+	return d.handleOutboundPacketTooLarge(event.PeerID, event.RunGeneration, event.Incarnation, event.Generation, event.InnerMTU, packet)
 }
 
-func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGeneration, generation uint64, innerMTU int, packet *transport.Packet) {
-	defer packet.Release()
-	if packet.Released() || runGeneration == 0 || runGeneration != d.activeRunGeneration.Load() || !d.generationActive(id, generation) || packet.Len() <= innerMTU {
-		return
+func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGeneration, incarnation, generation uint64, innerMTU int, packet *transport.Packet) (callbacks transport.PacketReleaseCallbacks) {
+	defer appendPacketRelease(&callbacks, packet)
+	if packet.Released() || runGeneration == 0 || runGeneration != d.activeRunGeneration.Load() || !d.sessionActive(id, incarnation, generation) || packet.Len() <= innerMTU {
+		return callbacks
 	}
 	bytes := packet.Bytes()
 	if len(bytes) == 0 {
-		return
+		return callbacks
 	}
 	localSource := d.localIPv6
 	if bytes[0]>>4 == 4 {
 		localSource = d.localIPv4
 	}
 	if !localSource.IsValid() {
-		return
+		return callbacks
 	}
 	response, err := icmp.LimitedPacketTooBig(d.icmp, id, bytes, innerMTU, localSource)
 	if err != nil {
-		return
+		return callbacks
 	}
 	control, err := d.pool.Copy(response)
 	if err != nil {
-		return
+		return callbacks
 	}
-	d.inbound.enqueue(rawInboundPacket{
+	_, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
 		peerID:        id,
 		runGeneration: runGeneration,
+		incarnation:   incarnation,
 		generation:    generation,
 		packet:        control,
 	})
+	callbacks.Append(queueCallbacks)
+	return callbacks
 }
 
-func (d *RawDevice) acceptTransportPacket(event transport.Event) {
+func (d *RawDevice) acceptTransportPacket(event transport.Event) (callbacks transport.PacketReleaseCallbacks) {
 	packet := event.Packet
 	if packet == nil {
-		return
+		return callbacks
 	}
 	if packet.Released() {
-		return
+		return callbacks
 	}
-	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() || d.isClosing() || d.deviceState() != rawDeviceUp || !d.generationActive(event.PeerID, event.Generation) {
-		packet.Release()
-		return
+	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() || d.isClosing() || d.deviceState() != rawDeviceUp || !d.sessionActive(event.PeerID, event.Incarnation, event.Generation) {
+		appendPacketRelease(&callbacks, packet)
+		return callbacks
 	}
 	info, err := connectip.ParseIPPacket(packet.Bytes(), connectip.IPParseLimits{
 		MaxPacketBytes:      d.config.MaxInnerPacketSize,
 		MaxExtensionHeaders: 16,
 	})
 	if err != nil || !d.policies.permitsPacket(event.PeerID, info) {
-		packet.Release()
-		return
+		appendPacketRelease(&callbacks, packet)
+		return callbacks
 	}
 	if err := packet.Truncate(info.TotalLength); err != nil {
-		packet.Release()
-		return
+		appendPacketRelease(&callbacks, packet)
+		return callbacks
 	}
 	if packet.Headroom() != transport.PacketHeadroom {
 		copyPacket, err := d.pool.Copy(packet.Bytes())
-		packet.Release()
+		appendPacketRelease(&callbacks, packet)
 		if err != nil {
-			return
+			return callbacks
 		}
 		packet = copyPacket
 	}
-	d.inbound.enqueue(rawInboundPacket{
+	_, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
 		peerID:        event.PeerID,
 		runGeneration: event.RunGeneration,
+		incarnation:   event.Incarnation,
 		generation:    event.Generation,
 		packet:        packet,
 	})
+	callbacks.Append(queueCallbacks)
+	return callbacks
 }
 
-func (d *RawDevice) generationActive(id transport.PeerID, generation uint64) bool {
+func (d *RawDevice) sessionActive(id transport.PeerID, incarnation, generation uint64) bool {
 	d.generationMu.RLock()
-	active := d.generations[id] == generation && generation != 0
+	active := d.activeIncarnations[id] == incarnation && incarnation != 0 && d.generations[id] == generation && generation != 0
 	d.generationMu.RUnlock()
 	return active
 }
 
-func (d *RawDevice) activeSession(id transport.PeerID) (uint64, int) {
+func (d *RawDevice) generationActive(id transport.PeerID, generation uint64) bool {
+	d.generationMu.RLock()
+	active := d.activeIncarnations[id] != 0 && d.generations[id] == generation && generation != 0
+	d.generationMu.RUnlock()
+	return active
+}
+
+func (d *RawDevice) activeSession(id transport.PeerID) (uint64, uint64, int) {
 	d.generationMu.RLock()
 	generation := d.generations[id]
+	incarnation := d.activeIncarnations[id]
 	innerMTU := d.innerMTUs[id]
 	d.generationMu.RUnlock()
-	return generation, innerMTU
+	return generation, incarnation, innerMTU
 }
 
 // clearGenerationsLocked invalidates packets already dequeued by the writer.
@@ -643,12 +923,13 @@ func (d *RawDevice) activeSession(id transport.PeerID) (uint64, int) {
 func (d *RawDevice) clearGenerationsLocked() {
 	d.generationMu.Lock()
 	clear(d.generations)
+	clear(d.activeIncarnations)
 	clear(d.innerMTUs)
 	d.generationMu.Unlock()
 }
 
-func (d *RawDevice) writeTUN() {
-	defer d.wg.Done()
+func (d *RawDevice) writeTUN(worker *rawWorker) {
+	defer worker.finish()
 	batchSize := d.BatchSize()
 	items := make([]rawInboundPacket, 0, batchSize)
 	bufs := make([][]byte, 0, batchSize)
@@ -667,7 +948,8 @@ func (d *RawDevice) writeTUN() {
 		}
 
 		var writeItems []rawInboundPacket
-		writeItems, bufs = d.beginTUNWrite(items, bufs)
+		var callbacks transport.PacketReleaseCallbacks
+		writeItems, bufs, callbacks = d.beginTUNWrite(items, bufs)
 		var err error
 		if len(bufs) != 0 {
 			_, err = d.tun.Write(bufs, transport.PacketHeadroom)
@@ -676,10 +958,13 @@ func (d *RawDevice) writeTUN() {
 			d.log.Errorf("Failed to write raw packet to TUN device: %v", err)
 		}
 		for _, item := range writeItems {
-			item.packet.Release()
+			appendPacketRelease(&callbacks, item.packet)
 		}
 		items = items[:0]
 		bufs = bufs[:0]
+		if !worker.submitCallbacks(callbacks) {
+			return
+		}
 	}
 }
 
@@ -687,21 +972,24 @@ func (d *RawDevice) writeTUN() {
 // this method were committed while the device and generation were current.
 // Down and session replacement prevent later commits, but do not wait for or
 // attempt to revoke a tun.Write that was already committed.
-func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]rawInboundPacket, [][]byte) {
+func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]rawInboundPacket, [][]byte, transport.PacketReleaseCallbacks) {
 	d.writeGate.Lock()
 	d.generationMu.RLock()
+	var callbacks transport.PacketReleaseCallbacks
 	writeItems := items[:0]
 	if !d.closing.Load() && d.deviceState() == rawDeviceUp {
 		for _, item := range items {
-			if item.runGeneration == d.activeRunGeneration.Load() && item.runGeneration != 0 && d.generations[item.peerID] == item.generation && item.generation != 0 {
+			if item.runGeneration == d.activeRunGeneration.Load() && item.runGeneration != 0 &&
+				d.activeIncarnations[item.peerID] == item.incarnation && item.incarnation != 0 &&
+				d.generations[item.peerID] == item.generation && item.generation != 0 {
 				writeItems = append(writeItems, item)
 			} else {
-				item.packet.Release()
+				appendPacketRelease(&callbacks, item.packet)
 			}
 		}
 	} else {
 		for _, item := range items {
-			item.packet.Release()
+			appendPacketRelease(&callbacks, item.packet)
 		}
 	}
 	for _, item := range writeItems {
@@ -713,7 +1001,7 @@ func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]ra
 	}
 	d.generationMu.RUnlock()
 	d.writeGate.Unlock()
-	return writeItems, bufs
+	return writeItems, bufs, callbacks
 }
 
 func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int, err error) {
@@ -758,10 +1046,15 @@ func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int
 }
 
 func (d *RawDevice) Close() error {
+	owner := false
 	d.closeOnce.Do(func() {
+		owner = true
 		// A committed TUN write may still be blocked. Close TUN first so the
 		// writer can return without coupling lifecycle locks to kernel I/O.
+		d.workerMu.Lock()
 		d.closing.Store(true)
+		d.workerMu.Unlock()
+		d.stopCallbackExecutor()
 		if err := d.tun.Close(); err != nil {
 			d.closeErr = errors.Join(d.closeErr, err)
 		}
@@ -772,18 +1065,26 @@ func (d *RawDevice) Close() error {
 			d.closeErr = errors.Join(d.closeErr, err)
 		}
 		d.cancel()
-		d.inbound.close()
+		_, _ = d.submitCallbacks(d.inbound.closeDeferred())
 		d.configMu.Lock()
+		d.catalogMu.Lock()
 		d.state.Lock()
 		d.writeGate.Lock()
 		d.activeRunGeneration.Store(0)
+		d.clearGenerationsLocked()
 		d.state.value.Store(uint32(rawDeviceClosed))
 		d.writeGate.Unlock()
 		d.state.Unlock()
+		clear(d.catalog)
+		d.catalogMu.Unlock()
 		d.configMu.Unlock()
 		d.wg.Wait()
 		close(d.closed)
 	})
+	<-d.closed
+	if owner {
+		d.takeCloseCallbacks().Run()
+	}
 	return d.closeErr
 }
 

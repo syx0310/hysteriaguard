@@ -244,6 +244,7 @@ func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) e
 		upEvents = append(upEvents, transport.Event{
 			PeerID:        id,
 			RunGeneration: runGeneration,
+			Incarnation:   peer.config.Incarnation,
 			Generation:    peer.generation,
 			Type:          transport.EventSessionUp,
 		})
@@ -418,12 +419,14 @@ func (m *Manager) deliver(ctx context.Context, id transport.PeerID, packet *tran
 		return false
 	}
 	generation := peer.generation
+	incarnation := peer.config.Incarnation
 	runGeneration := m.runGeneration
 	m.producers.Add(1)
 	m.mu.Unlock()
 	return m.emitAcquiredContext(ctx, transport.Event{
 		PeerID:        id,
 		RunGeneration: runGeneration,
+		Incarnation:   incarnation,
 		Generation:    generation,
 		Type:          transport.EventPacket,
 		Packet:        packet,
@@ -454,6 +457,7 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 	type stoppedPeer struct {
 		id            transport.PeerID
 		runGeneration uint64
+		incarnation   uint64
 		generation    uint64
 		queue         *transport.PacketQueue
 		quiesced      chan struct{}
@@ -465,7 +469,15 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 		if peer.cancel != nil {
 			peer.cancel()
 		}
-		stopped = append(stopped, stoppedPeer{id, m.runGeneration, peer.generation, peer.queue, peer.quiesced, peer.done})
+		stopped = append(stopped, stoppedPeer{
+			id:            id,
+			runGeneration: m.runGeneration,
+			incarnation:   peer.config.Incarnation,
+			generation:    peer.generation,
+			queue:         peer.queue,
+			quiesced:      peer.quiesced,
+			done:          peer.done,
+		})
 	}
 	m.mu.Unlock()
 	if epoch != nil {
@@ -489,6 +501,7 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 			completion.events = append(completion.events, transport.Event{
 				PeerID:        peer.id,
 				RunGeneration: peer.runGeneration,
+				Incarnation:   peer.incarnation,
 				Generation:    peer.generation,
 				Type:          transport.EventSessionDown,
 			})
@@ -580,7 +593,7 @@ func (m *Manager) AddPeer(id transport.PeerID, config transport.PeerConfig) erro
 			completion.append(m.rollbackPeerAdd(id, peer))
 			return transport.ErrClosed
 		}
-		emitted := m.emitAcquiredLocked(m.runCtx, transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: peer.generation, Type: transport.EventSessionUp})
+		emitted := m.emitAcquiredLocked(m.runCtx, transport.Event{PeerID: id, RunGeneration: m.runGeneration, Incarnation: peer.config.Incarnation, Generation: peer.generation, Type: transport.EventSessionUp})
 		m.producers.Done()
 		if !emitted {
 			m.eventMu.Unlock()
@@ -658,6 +671,7 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 		peer.cancel()
 	}
 	generation := peer.generation
+	incarnation := peer.config.Incarnation
 	quiesced := peer.quiesced
 	done := peer.done
 	m.mu.Unlock()
@@ -667,7 +681,7 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	_, releases := peer.queue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	if wasActive {
-		_, eventCallbacks := m.emitBestEffort(transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: generation, Type: transport.EventSessionDown}, true)
+		_, eventCallbacks := m.emitBestEffort(transport.Event{PeerID: id, RunGeneration: m.runGeneration, Incarnation: incarnation, Generation: generation, Type: transport.EventSessionDown}, true)
 		callbacks.Append(eventCallbacks)
 	}
 	m.opMu.Unlock()

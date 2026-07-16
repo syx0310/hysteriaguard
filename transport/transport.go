@@ -56,6 +56,9 @@ type DeviceConfig struct {
 type PeerConfig struct {
 	// TxQueueBytes bounds Packet.AccountedSize storage owned by the peer queue.
 	TxQueueBytes int
+	// Incarnation is assigned by the Device for one AddPeer membership. A
+	// Manager must copy it to every peer-scoped Event for that membership.
+	Incarnation uint64
 }
 
 func (c PeerConfig) QueueBytes() int {
@@ -106,11 +109,18 @@ const (
 type Event struct {
 	PeerID        PeerID
 	RunGeneration uint64
-	Generation    uint64
-	Type          EventType
-	Packet        *Packet
-	InnerMTU      int
-	Err           error
+	// Incarnation identifies one AddPeer membership. It prevents delayed events
+	// from a removed membership from becoming valid after the same PeerID is
+	// added again.
+	Incarnation uint64
+	// Generation is non-zero for peer-scoped events. Every SessionUp for the
+	// same PeerID must strictly increase it for the lifetime of a Manager,
+	// including across Start/Stop runs and RemovePeer/AddPeer cycles.
+	Generation uint64
+	Type       EventType
+	Packet     *Packet
+	InnerMTU   int
+	Err        error
 }
 
 // Manager owns raw packet transport sessions. Start and Stop are reusable;
