@@ -2,9 +2,11 @@ package congestion
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/bbr"
 	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/brutal"
@@ -249,6 +251,62 @@ func TestNewControllerAndInstall(t *testing.T) {
 			t.Fatalf("installed=%v calls=%d", installed, setter.calls)
 		}
 	})
+}
+
+func TestExtendedControllerSnapshotCountsForkLossCallbacksOnce(t *testing.T) {
+	setter := new(recordingSetter)
+	installed, err := Install(setter, ControllerConfig{
+		Selection:               Selection{Algorithm: AlgorithmBrutal, BytesPerSecond: 1_000_000},
+		InstallState:            InstallStateFreshDefaultReno,
+		CurrentMaxDatagramSize:  1400,
+		DisableLossCompensation: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extended, ok := installed.(quiccongestion.CongestionControlEx)
+	if !ok {
+		t.Fatalf("installed %T does not implement CongestionControlEx", installed)
+	}
+	lost := []quiccongestion.LostPacketInfo{
+		{PacketNumber: 1, BytesLost: 1200},
+		{PacketNumber: 2, BytesLost: 800},
+	}
+
+	const iterations = 500
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() {
+		defer workers.Done()
+		for range iterations {
+			// Match the fork: per-packet base callbacks precede one Ex callback.
+			for _, packet := range lost {
+				extended.OnCongestionEvent(packet.PacketNumber, packet.BytesLost, 4000)
+			}
+			extended.OnCongestionEventEx(4000, monotime.Now(), nil, lost)
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		for range iterations {
+			if snapshot, observed := Snapshot(installed); !observed || snapshot.CongestionWindow <= 0 {
+				t.Errorf("Snapshot() = %+v, observed=%v", snapshot, observed)
+				return
+			}
+		}
+	}()
+	workers.Wait()
+
+	snapshot, observed := Snapshot(installed)
+	if !observed {
+		t.Fatal("installed controller is not observable")
+	}
+	if want := uint64(iterations * len(lost)); snapshot.PacketsLost != want {
+		t.Fatalf("lost packets = %d, want %d", snapshot.PacketsLost, want)
+	}
+	if want := uint64(iterations * 2000); snapshot.BytesLost != want {
+		t.Fatalf("lost bytes = %d, want %d", snapshot.BytesLost, want)
+	}
 }
 
 func TestNewControllerRejectsInvalidConfiguration(t *testing.T) {

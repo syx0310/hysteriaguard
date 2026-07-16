@@ -47,21 +47,24 @@ type activeSession struct {
 	spec    config.ResolvedPeer
 	server  bool
 
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	generation  uint64
-	incarnation uint64
-	verifiedMTU int
-	innerMTU    atomic.Int64
-	rxQueue     *transport.PacketQueue
-	policer     *congestion.Policer
-	capsules    *connectip.CapsuleState
-	allocator   *addressAllocator
-	controller  quiccongestion.CongestionControl
-	reprobe     chan struct{}
-	workers     sync.WaitGroup
-	setupCtx    context.Context
+	ctx                context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	generation         uint64
+	incarnation        uint64
+	verifiedMTU        int
+	innerMTU           atomic.Int64
+	rxQueue            *transport.PacketQueue
+	policer            *congestion.Policer
+	capsules           *connectip.CapsuleState
+	allocator          *addressAllocator
+	controller         quiccongestion.CongestionControl
+	observation        *connectionObservation
+	defaultPacketsLost uint64
+	defaultBytesLost   uint64
+	reprobe            chan struct{}
+	workers            sync.WaitGroup
+	setupCtx           context.Context
 }
 
 func (m *Manager) runDialSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session) (bool, error) {
@@ -176,6 +179,16 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	if err != nil {
 		return nil, fmt.Errorf("install congestion controller: %w", err)
 	}
+	observation := connectionObservationFromContext(connected.QUICConn().Context())
+	if controller == nil {
+		if observation == nil {
+			return nil, errors.New("default QUIC congestion control is missing its observation context")
+		}
+		if _, observed := observation.congestionWindow(); !observed {
+			return nil, errors.New("default QUIC congestion window was not observed")
+		}
+	}
+	defaultStats := connected.QUICConn().ConnectionStats()
 	capsules, err := newPeerCapsuleState(run.limits.Capsule, spec)
 	if err != nil {
 		return nil, err
@@ -201,22 +214,25 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		return nil, err
 	}
 	return &activeSession{
-		manager:     m,
-		run:         run,
-		peer:        peer,
-		session:     connected,
-		spec:        spec,
-		server:      server,
-		incarnation: incarnation,
-		done:        make(chan struct{}),
-		rxQueue:     rxQueue,
-		policer:     policer,
-		capsules:    capsules,
-		allocator:   newAddressAllocator(spec.AssignedToPeer()),
-		controller:  controller,
-		verifiedMTU: result.InnerMTU,
-		reprobe:     make(chan struct{}, 1),
-		setupCtx:    ctx,
+		manager:            m,
+		run:                run,
+		peer:               peer,
+		session:            connected,
+		spec:               spec,
+		server:             server,
+		incarnation:        incarnation,
+		done:               make(chan struct{}),
+		rxQueue:            rxQueue,
+		policer:            policer,
+		capsules:           capsules,
+		allocator:          newAddressAllocator(spec.AssignedToPeer()),
+		controller:         controller,
+		observation:        observation,
+		defaultPacketsLost: defaultStats.PacketsLost,
+		defaultBytesLost:   defaultStats.BytesLost,
+		verifiedMTU:        result.InnerMTU,
+		reprobe:            make(chan struct{}, 1),
+		setupCtx:           ctx,
 	}, nil
 }
 
@@ -287,6 +303,10 @@ func selectSessionCongestion(spec config.ResolvedPeer, connected *session.Sessio
 		Auto:  response.Auto,
 		Limit: response.BytesPerSecond,
 	}, fallback)
+}
+
+func peerMayUseDefaultReno(spec config.ResolvedPeer) bool {
+	return spec.FallbackCongestion() == string(congestion.AlgorithmReno)
 }
 
 func newPeerPolicer(rate uint64, queueBytes, innerMTU int, now time.Time) (*congestion.Policer, error) {
@@ -362,6 +382,8 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 		return pmtu.ErrMinimumMTUUnavailable
 	}
 	active.peer.metrics.sessionStarts.Add(1)
+	window, observed := active.currentCongestionWindow()
+	active.updateCongestionWindow(window, observed)
 	active.peer.metrics.active.Store(true)
 	active.peer.metrics.innerMTU.Store(int64(mtu))
 	if !m.emitSessionUp(active.ctx, transport.Event{
@@ -648,7 +670,7 @@ type quicSessionMetricTracker struct {
 	bytesLost      uint64
 }
 
-func (m *quicSessionMetricTracker) observe(stats quic.ConnectionStats, metrics *PeerMetrics) {
+func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, metrics *PeerMetrics) {
 	if metrics == nil {
 		return
 	}
@@ -668,29 +690,51 @@ func (m *quicSessionMetricTracker) observe(stats quic.ConnectionStats, metrics *
 		metrics.outerRXPackets.Add(stats.PacketsReceived - m.outerRXPackets)
 		m.outerRXPackets = stats.PacketsReceived
 	}
-	if stats.PacketsLost > m.packetsLost {
-		metrics.packetsLost.Add(stats.PacketsLost - m.packetsLost)
-		m.packetsLost = stats.PacketsLost
+}
+
+func (m *quicSessionMetricTracker) observeLoss(packetsLost, bytesLost uint64, metrics *PeerMetrics) {
+	if metrics == nil {
+		return
 	}
-	if stats.BytesLost > m.bytesLost {
-		metrics.bytesLost.Add(stats.BytesLost - m.bytesLost)
-		m.bytesLost = stats.BytesLost
+	if packetsLost > m.packetsLost {
+		metrics.packetsLost.Add(packetsLost - m.packetsLost)
+		m.packetsLost = packetsLost
+	}
+	if bytesLost > m.bytesLost {
+		metrics.bytesLost.Add(bytesLost - m.bytesLost)
+		m.bytesLost = bytesLost
 	}
 }
 
-func (a *activeSession) updateCongestionWindow() {
-	if a == nil || a.peer == nil || a.peer.metrics == nil || a.controller == nil {
-		if a != nil && a.peer != nil && a.peer.metrics != nil {
-			a.peer.metrics.cwndBytes.Store(0)
-		}
+func customControllerLoss(defaultPackets, defaultBytes uint64, controllerStats congestion.ControllerStats) (uint64, uint64) {
+	return saturatingMetricAdd(defaultPackets, controllerStats.PacketsLost),
+		saturatingMetricAdd(defaultBytes, controllerStats.BytesLost)
+}
+
+func saturatingMetricAdd(value, delta uint64) uint64 {
+	if ^uint64(0)-value < delta {
+		return ^uint64(0)
+	}
+	return value + delta
+}
+
+func (a *activeSession) updateCongestionWindow(window int64, observed bool) {
+	if a == nil || a.peer == nil || a.peer.metrics == nil || !observed || window <= 0 {
 		return
 	}
-	window := a.controller.GetCongestionWindow()
-	if window <= 0 {
-		a.peer.metrics.cwndBytes.Store(0)
-		return
+	a.peer.metrics.cwndBytes.Store(window)
+}
+
+func (a *activeSession) currentCongestionWindow() (int64, bool) {
+	if a == nil {
+		return 0, false
 	}
-	a.peer.metrics.cwndBytes.Store(int64(window))
+	if a.controller != nil {
+		controllerStats, observed := congestion.Snapshot(a.controller)
+		window := int64(controllerStats.CongestionWindow)
+		return window, observed && window > 0
+	}
+	return a.observation.congestionWindow()
 }
 
 func (a *activeSession) collectQUICStats() {
@@ -699,9 +743,20 @@ func (a *activeSession) collectQUICStats() {
 	var tracker quicSessionMetricTracker
 	sample := func() {
 		stats := a.session.QUICConn().ConnectionStats()
-		tracker.observe(stats, a.peer.metrics)
+		tracker.observeTransport(stats, a.peer.metrics)
 		a.peer.metrics.rttNanos.Store(stats.SmoothedRTT.Nanoseconds())
-		a.updateCongestionWindow()
+		if a.controller != nil {
+			controllerStats, observed := congestion.Snapshot(a.controller)
+			if observed {
+				packetsLost, bytesLost := customControllerLoss(a.defaultPacketsLost, a.defaultBytesLost, controllerStats)
+				tracker.observeLoss(packetsLost, bytesLost, a.peer.metrics)
+				a.updateCongestionWindow(int64(controllerStats.CongestionWindow), controllerStats.CongestionWindow > 0)
+			}
+			return
+		}
+		tracker.observeLoss(stats.PacketsLost, stats.BytesLost, a.peer.metrics)
+		window, observed := a.observation.congestionWindow()
+		a.updateCongestionWindow(window, observed)
 	}
 	sample()
 	defer func() {

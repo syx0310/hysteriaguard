@@ -21,6 +21,7 @@ import (
 
 	"golang.zx2c4.com/wireguard/config"
 	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/congestion"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 	"golang.zx2c4.com/wireguard/transport/hysteria/session"
 )
@@ -650,19 +651,41 @@ func TestSessionCapsuleStateHasCatalogAggregateBound(t *testing.T) {
 func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	metrics := new(PeerMetrics)
 	var tracker quicSessionMetricTracker
-	tracker.observe(quic.ConnectionStats{
+	first := quic.ConnectionStats{
 		BytesSent: 100, PacketsSent: 10, BytesReceived: 200, PacketsReceived: 20,
 		BytesLost: 30, PacketsLost: 3,
-	}, metrics)
-	tracker.observe(quic.ConnectionStats{
+	}
+	tracker.observeTransport(first, metrics)
+	tracker.observeLoss(first.PacketsLost, first.BytesLost, metrics)
+	second := quic.ConnectionStats{
 		BytesSent: 90, PacketsSent: 11, BytesReceived: 210, PacketsReceived: 19,
 		BytesLost: 25, PacketsLost: 4,
-	}, metrics)
+	}
+	tracker.observeTransport(second, metrics)
+	tracker.observeLoss(second.PacketsLost, second.BytesLost, metrics)
 	snapshot := metrics.snapshot(transport.PeerID{})
 	if snapshot.OuterTXBytes != 100 || snapshot.OuterTXPackets != 11 ||
 		snapshot.OuterRXBytes != 210 || snapshot.OuterRXPackets != 20 ||
 		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 {
 		t.Fatalf("online session counters regressed: tracker=%+v snapshot=%+v", tracker, snapshot)
+	}
+}
+
+func TestCustomControllerLossIncludesDefaultRenoBaseline(t *testing.T) {
+	metrics := new(PeerMetrics)
+	var tracker quicSessionMetricTracker
+	packets, bytes := customControllerLoss(3, 300, congestion.ControllerStats{PacketsLost: 2, BytesLost: 200})
+	tracker.observeLoss(packets, bytes, metrics)
+	packets, bytes = customControllerLoss(3, 300, congestion.ControllerStats{PacketsLost: 5, BytesLost: 700})
+	tracker.observeLoss(packets, bytes, metrics)
+	snapshot := metrics.snapshot(transport.PeerID{})
+	if snapshot.PacketsLost != 8 || snapshot.BytesLost != 1000 {
+		t.Fatalf("custom loss totals omitted default Reno baseline: %+v", snapshot)
+	}
+
+	packets, bytes = customControllerLoss(^uint64(0)-1, ^uint64(0)-2, congestion.ControllerStats{PacketsLost: 4, BytesLost: 5})
+	if packets != ^uint64(0) || bytes != ^uint64(0) {
+		t.Fatalf("saturated loss totals = packets %d bytes %d", packets, bytes)
 	}
 }
 

@@ -208,12 +208,16 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 	if !ok {
 		return false, errors.New("dial peer TLS configuration is unavailable")
 	}
+	observeDefaultReno := peerMayUseDefaultReno(spec)
 	handshakeContext, cancelHandshake := context.WithTimeout(ctx, run.spec.transport.HandshakeTimeout())
+	if observeDefaultReno {
+		handshakeContext = withConnectionObservation(handshakeContext)
+	}
 	client, err := session.DialClient(
 		handshakeContext,
 		quicTransport,
 		net.UDPAddrFromAddrPort(remote),
-		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run), Limits: run.limits},
+		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run, observeDefaultReno), Limits: run.limits},
 	)
 	if err != nil {
 		cancelHandshake()

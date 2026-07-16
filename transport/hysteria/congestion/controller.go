@@ -138,13 +138,36 @@ type Setter interface {
 // synchronizedController serializes quic-go callbacks with observability
 // reads. Some custom controllers are otherwise intentionally single-threaded.
 type synchronizedController struct {
-	mu         sync.Mutex
-	controller quiccongestion.CongestionControl
+	mu          sync.Mutex
+	controller  quiccongestion.CongestionControl
+	packetsLost uint64
+	bytesLost   uint64
 }
 
 type synchronizedExtendedController struct {
 	*synchronizedController
 	extended quiccongestion.CongestionControlEx
+}
+
+// ControllerStats is a cumulative, connection-local observation of a custom
+// controller. Loss counters start at zero when the controller is installed.
+type ControllerStats struct {
+	CongestionWindow quiccongestion.ByteCount
+	PacketsLost      uint64
+	BytesLost        uint64
+}
+
+type controllerSnapshotter interface {
+	Snapshot() ControllerStats
+}
+
+// Snapshot returns synchronized metrics for controllers built by Install.
+func Snapshot(controller quiccongestion.CongestionControl) (ControllerStats, bool) {
+	snapshotter, ok := controller.(controllerSnapshotter)
+	if !ok {
+		return ControllerStats{}, false
+	}
+	return snapshotter.Snapshot(), true
 }
 
 func synchronizeController(controller quiccongestion.CongestionControl) quiccongestion.CongestionControl {
@@ -202,6 +225,9 @@ func (c *synchronizedController) OnPacketAcked(number quiccongestion.PacketNumbe
 
 func (c *synchronizedController) OnCongestionEvent(number quiccongestion.PacketNumber, lostBytes, priorInFlight quiccongestion.ByteCount) {
 	c.mu.Lock()
+	if lostBytes > 0 {
+		c.addLossLocked(1, uint64(lostBytes))
+	}
 	c.controller.OnCongestionEvent(number, lostBytes, priorInFlight)
 	c.mu.Unlock()
 }
@@ -239,8 +265,49 @@ func (c *synchronizedController) GetCongestionWindow() quiccongestion.ByteCount 
 	return result
 }
 
+func (c *synchronizedController) Snapshot() ControllerStats {
+	c.mu.Lock()
+	snapshot := ControllerStats{
+		CongestionWindow: c.controller.GetCongestionWindow(),
+		PacketsLost:      c.packetsLost,
+		BytesLost:        c.bytesLost,
+	}
+	c.mu.Unlock()
+	return snapshot
+}
+
+func (c *synchronizedController) addLossLocked(packets, bytes uint64) {
+	c.packetsLost = saturatingAdd(c.packetsLost, packets)
+	c.bytesLost = saturatingAdd(c.bytesLost, bytes)
+}
+
+func saturatingAdd(value, delta uint64) uint64 {
+	if ^uint64(0)-value < delta {
+		return ^uint64(0)
+	}
+	return value + delta
+}
+
+// The fork invokes the base callback for every lost packet before invoking
+// OnCongestionEventEx with the same losses. Extended controllers count only
+// the aggregate callback, while still receiving both callbacks unchanged.
+func (c *synchronizedExtendedController) OnCongestionEvent(number quiccongestion.PacketNumber, lostBytes, priorInFlight quiccongestion.ByteCount) {
+	c.mu.Lock()
+	c.controller.OnCongestionEvent(number, lostBytes, priorInFlight)
+	c.mu.Unlock()
+}
+
 func (c *synchronizedExtendedController) OnCongestionEventEx(priorInFlight quiccongestion.ByteCount, eventTime monotime.Time, ackedPackets []quiccongestion.AckedPacketInfo, lostPackets []quiccongestion.LostPacketInfo) {
 	c.mu.Lock()
+	if len(lostPackets) != 0 {
+		var bytes uint64
+		for _, packet := range lostPackets {
+			if packet.BytesLost > 0 {
+				bytes = saturatingAdd(bytes, uint64(packet.BytesLost))
+			}
+		}
+		c.addLossLocked(uint64(len(lostPackets)), bytes)
+	}
 	c.extended.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
 	c.mu.Unlock()
 }

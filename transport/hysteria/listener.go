@@ -38,14 +38,15 @@ func (l *admissionLease) release() {
 }
 
 type listenerRuntime struct {
-	manager    *Manager
-	run        *managerRun
-	packetConn net.PacketConn
-	transport  *quic.Transport
-	server     *session.Server
-	limiter    *authLimiter
-	admission  chan struct{}
-	closeOnce  sync.Once
+	manager            *Manager
+	run                *managerRun
+	packetConn         net.PacketConn
+	transport          *quic.Transport
+	server             *session.Server
+	limiter            *authLimiter
+	admission          chan struct{}
+	observeDefaultReno bool
+	closeOnce          sync.Once
 }
 
 func (l *listenerRuntime) close() {
@@ -78,10 +79,11 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 		return fmt.Errorf("start QUIC listener: %w", err)
 	}
 	listener := &listenerRuntime{
-		manager:    m,
-		run:        run,
-		packetConn: packetConn,
-		admission:  make(chan struct{}, run.spec.transport.MaxUnauthenticatedConnections()),
+		manager:            m,
+		run:                run,
+		packetConn:         packetConn,
+		admission:          make(chan struct{}, run.spec.transport.MaxUnauthenticatedConnections()),
+		observeDefaultReno: listenerMayUseDefaultReno(run.spec),
 	}
 	limiter, err := m.newRunAuthLimiter(run.spec)
 	if err != nil {
@@ -129,7 +131,7 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 	}
 	server, err := session.ListenServer(quicTransport, session.ServerConfig{
 		TLSConfig:    tlsConfig,
-		QUICConfig:   m.quicConfig(run),
+		QUICConfig:   m.quicConfig(run, listener.observeDefaultReno),
 		Path:         run.spec.transport.ConnectIPPath(),
 		Version:      connectip.CurrentVersion,
 		Limits:       run.limits,
@@ -166,6 +168,18 @@ func runtimeHasAcceptPeers(spec *runtimeConfig) bool {
 	}
 	for _, peer := range spec.peers {
 		if peer.Role() == config.RoleAccept {
+			return true
+		}
+	}
+	return false
+}
+
+func listenerMayUseDefaultReno(spec *runtimeConfig) bool {
+	if spec == nil {
+		return false
+	}
+	for _, peer := range spec.peers {
+		if peer.Role() == config.RoleAccept && peerMayUseDefaultReno(peer) {
 			return true
 		}
 	}
@@ -211,7 +225,11 @@ func (l *listenerRuntime) connectionContext(ctx context.Context, _ *quic.ClientI
 	}
 	lease := &admissionLease{sema: l.admission}
 	context.AfterFunc(ctx, lease.release)
-	return context.WithValue(ctx, admissionLeaseKey{}, lease), nil
+	ctx = context.WithValue(ctx, admissionLeaseKey{}, lease)
+	if l.observeDefaultReno {
+		ctx = withConnectionObservation(ctx)
+	}
+	return ctx, nil
 }
 
 func (l *listenerRuntime) authenticate(ctx context.Context, connection session.AuthenticationContext, request connectip.AuthRequest) (session.Authentication, error) {

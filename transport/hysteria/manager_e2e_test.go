@@ -131,6 +131,30 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	}
 }
 
+func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
+	stack := newManagerLoopbackStackWithFallback(t, "reno")
+	stack.start(t)
+	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+
+	serverActive := managerCurrentActive(t, stack.server, stack.clientPeerID)
+	clientActive := managerCurrentActive(t, stack.client, stack.serverPeerID)
+	for role, active := range map[string]*activeSession{"server": serverActive, "client": clientActive} {
+		if active.controller != nil {
+			t.Fatalf("%s installed %T, want quic-go default Reno", role, active.controller)
+		}
+		if window, observed := active.observation.congestionWindow(); !observed || window <= 0 {
+			t.Fatalf("%s Reno CWND = %d, observed=%v", role, window, observed)
+		}
+	}
+	if snapshot := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID); !snapshot.Active || snapshot.CWNDBytes <= 0 {
+		t.Fatalf("server published Reno SessionUp before CWND: %+v", snapshot)
+	}
+	if snapshot := managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID); !snapshot.Active || snapshot.CWNDBytes <= 0 {
+		t.Fatalf("client published Reno SessionUp before CWND: %+v", snapshot)
+	}
+}
+
 func TestManagerAddressRequestAllocationEndToEnd(t *testing.T) {
 	stack := newManagerLoopbackStackWithDynamicAddress(t)
 	stack.start(t)
@@ -319,6 +343,14 @@ func newManagerLoopbackStackWithDynamicAddress(t *testing.T) *managerLoopbackSta
 }
 
 func newManagerLoopbackStackWithOptions(t *testing.T, dynamicAddress bool) *managerLoopbackStack {
+	return newManagerLoopbackStackConfigured(t, dynamicAddress, "")
+}
+
+func newManagerLoopbackStackWithFallback(t *testing.T, fallback string) *managerLoopbackStack {
+	return newManagerLoopbackStackConfigured(t, false, fallback)
+}
+
+func newManagerLoopbackStackConfigured(t *testing.T, dynamicAddress bool, fallback string) *managerLoopbackStack {
 	t.Helper()
 	packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -328,8 +360,8 @@ func newManagerLoopbackStackWithOptions(t *testing.T, dynamicAddress bool) *mana
 	port := packetConn.LocalAddr().(*net.UDPAddr).Port
 	serverPeerID := transport.PeerID(bytesToID(31))
 	clientPeerID := transport.PeerID(bytesToID(32))
-	serverResolved := managerResolveLoopbackConfig(t, true, port, certificatePath, privateKeyPath, pin, "", dynamicAddress)
-	clientResolved := managerResolveLoopbackConfig(t, false, port, certificatePath, privateKeyPath, pin, "", dynamicAddress)
+	serverResolved := managerResolveLoopbackConfig(t, true, port, certificatePath, privateKeyPath, pin, "", dynamicAddress, fallback)
+	clientResolved := managerResolveLoopbackConfig(t, false, port, certificatePath, privateKeyPath, pin, "", dynamicAddress, fallback)
 	probeConfig := pmtu.Config{
 		MinimumInnerMTU: 1280,
 		MaximumInnerMTU: 1280,
@@ -391,8 +423,12 @@ func (s *managerLoopbackStack) start(t *testing.T) {
 	}
 }
 
-func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool) *config.ResolvedConfig {
+func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) *config.ResolvedConfig {
 	t.Helper()
+	var fallback string
+	if len(fallbacks) != 0 {
+		fallback = fallbacks[0]
+	}
 	var token config.SecretRef
 	if err := token.UnmarshalText([]byte("env:MANAGER_E2E_TOKEN")); err != nil {
 		t.Fatal(err)
@@ -409,7 +445,7 @@ func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certifica
 			PeerID: managerEncodedID(32), Role: config.RoleAccept,
 			AuthProfile: config.ProfileMasqueradeToken, Token: token,
 			AllowedIPs: []string{"10.0.0.0/24"}, SourceIPs: []string{"10.0.0.0/24"},
-			QueueBytes: 1 << 16,
+			QueueBytes: 1 << 16, FallbackCongestion: fallback,
 		}
 		if dynamicAddress {
 			peer.AssignedToPeer = []string{"10.0.0.2/32", "10.0.0.3/32"}
@@ -433,7 +469,7 @@ func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certifica
 			AuthProfile: config.ProfileMasqueradeToken,
 			Endpoint:    fmt.Sprintf("127.0.0.1:%d", port), ServerName: "localhost", SPKIPin: pin, Token: token,
 			AllowedIPs: []string{"10.1.0.0/24"}, SourceIPs: []string{"10.1.0.0/24"},
-			QueueBytes:   1 << 16,
+			QueueBytes: 1 << 16, FallbackCongestion: fallback,
 			ReconnectMin: config.Duration(200 * time.Millisecond), ReconnectMax: config.Duration(300 * time.Millisecond),
 		}
 		if dynamicAddress {
