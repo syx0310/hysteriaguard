@@ -4,15 +4,26 @@ package config
 
 import (
 	"bytes"
+	cryptorand "crypto/rand"
 	"encoding"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	TokenRawBytes     = 32
+	TokenEncodedBytes = 43
+	MinTokenBytes     = TokenEncodedBytes
+	MaxTokenBytes     = TokenEncodedBytes
 )
 
 type Duration time.Duration
@@ -157,11 +168,32 @@ func (r SecretRef) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, r.String())
 }
 
-func (r SecretRef) Resolve() ([]byte, error) {
-	return r.resolve(os.LookupEnv, MaxTokenBytes)
+func (r SecretRef) LogValue() slog.Value { return slog.StringValue(r.String()) }
+func (r SecretRef) MarshalJSON() ([]byte, error) {
+	return json.Marshal(r.String())
 }
 
-func (r SecretRef) resolve(lookupEnv func(string) (string, bool), limit int) ([]byte, error) {
+// GenerateToken reads exactly 32 bytes and returns their canonical unpadded
+// base64url encoding. A nil reader uses crypto/rand.Reader.
+func GenerateToken(random io.Reader) (string, error) {
+	if random == nil {
+		random = cryptorand.Reader
+	}
+	var raw [TokenRawBytes]byte
+	if _, err := io.ReadFull(random, raw[:]); err != nil {
+		return "", errors.New("token randomness cannot be read")
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+}
+
+func (r SecretRef) Resolve() ([]byte, error) {
+	return r.resolve(os.LookupEnv, MaxTokenBytes, newCredentialResolver())
+}
+
+func (r SecretRef) resolve(lookupEnv func(string) (string, bool), limit int, files *credentialResolver) ([]byte, error) {
+	if files == nil {
+		files = newCredentialResolver()
+	}
 	switch r.kind {
 	case "env":
 		value, ok := lookupEnv(r.value)
@@ -171,20 +203,16 @@ func (r SecretRef) resolve(lookupEnv func(string) (string, bool), limit int) ([]
 		if len(value) > limit {
 			return nil, fmt.Errorf("secret exceeds %d bytes", limit)
 		}
+		if err := files.consume(len(value)); err != nil {
+			return nil, err
+		}
 		return []byte(value), nil
 	case "file":
-		file, err := os.Open(r.value)
+		blob, err := files.readFile(r.value, limit+2)
 		if err != nil {
-			return nil, errors.New("secret file cannot be opened")
+			return nil, err
 		}
-		defer file.Close()
-		value, err := io.ReadAll(io.LimitReader(file, int64(limit)+3))
-		if err != nil {
-			return nil, errors.New("secret file cannot be read")
-		}
-		if len(value) > limit+2 {
-			return nil, fmt.Errorf("secret exceeds %d bytes", limit)
-		}
+		value := bytes.Clone(blob.data)
 		value = bytes.TrimRight(value, "\r\n")
 		if len(value) == 0 {
 			return nil, errors.New("secret file is empty")

@@ -9,9 +9,11 @@ package config
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
@@ -33,6 +35,16 @@ const (
 	DefaultAuthAttemptsPerSecond   = 128
 	DefaultAuthBurst               = 256
 	DefaultConnectIPPath           = "/.well-known/masque/ip/*/*/"
+	MaxPeers                       = 4096
+	MaxPrefixesPerPeer             = 4096
+	MaxTotalPolicyPrefixes         = 16_384
+	MaxInterfaceAddresses          = 256
+	MaxQueueBytes                  = 64 << 20
+	MaxConfiguredCapsuleBytes      = 1 << 20
+	MaxUnauthenticatedConnections  = 4096
+	MaxAuthAttemptsPerSecond       = 100_000
+	MaxAuthBurst                   = 100_000
+	MaxSocketBufferBytes           = 64 << 20
 )
 
 type Role string
@@ -189,11 +201,17 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Interface.MTU < 1280 || c.Interface.MTU > 65535 {
 		return errors.New("Interface.MTU must be between 1280 and 65535")
 	}
+	if len(c.Interface.Address) > MaxInterfaceAddresses {
+		return fmt.Errorf("Interface.Address must not contain more than %d entries", MaxInterfaceAddresses)
+	}
 	if err := validateAddresses("Interface.Address", c.Interface.Address); err != nil {
 		return err
 	}
 	if err := c.Transport.normalizeAndValidate(); err != nil {
 		return err
+	}
+	if len(c.Peers) > MaxPeers {
+		return fmt.Errorf("configuration must not contain more than %d peers", MaxPeers)
 	}
 
 	seen := make(map[[32]byte]struct{}, len(c.Peers))
@@ -201,6 +219,7 @@ func (c *Config) NormalizeAndValidate() error {
 	routeToOwners := make(map[netip.Prefix]int)
 	routeByOwners := make(map[netip.Prefix]int)
 	var assignedOwners []assignedPrefixOwner
+	totalPolicyPrefixes := 0
 	acceptProfile := AuthProfile("")
 	for i := range c.Peers {
 		peer := &c.Peers[i]
@@ -214,6 +233,10 @@ func (c *Config) NormalizeAndValidate() error {
 		seen[id] = struct{}{}
 		if err := peer.normalizeAndValidate(i, c.Transport.QueueBytes); err != nil {
 			return err
+		}
+		totalPolicyPrefixes += peer.policyPrefixCount()
+		if totalPolicyPrefixes > MaxTotalPolicyPrefixes {
+			return fmt.Errorf("configuration must not contain more than %d policy prefixes", MaxTotalPolicyPrefixes)
 		}
 		if err := rejectCrossPeerDuplicates("AllowedIPs", i, peer.AllowedIPs, allowedOwners); err != nil {
 			return err
@@ -306,6 +329,21 @@ func (t *TransportConfig) normalizeAndValidate() error {
 		t.SocketReceiveBytes < 0 || t.SocketSendBytes < 0 {
 		return errors.New("Transport queue, capsule, connection, and authentication limits must be positive")
 	}
+	if t.QueueBytes > MaxQueueBytes || t.InboundQueueBytes > MaxQueueBytes {
+		return fmt.Errorf("Transport queue limits must not exceed %d bytes", MaxQueueBytes)
+	}
+	if t.MaxCapsuleBytes > MaxConfiguredCapsuleBytes {
+		return fmt.Errorf("Transport.MaxCapsuleBytes must not exceed %d", MaxConfiguredCapsuleBytes)
+	}
+	if t.MaxUnauthenticatedConnections > MaxUnauthenticatedConnections {
+		return fmt.Errorf("Transport.MaxUnauthenticatedConnections must not exceed %d", MaxUnauthenticatedConnections)
+	}
+	if t.AuthAttemptsPerSecond > MaxAuthAttemptsPerSecond || t.AuthBurst > MaxAuthBurst {
+		return errors.New("Transport authentication rate limits exceed the implementation maximum")
+	}
+	if t.SocketReceiveBytes > MaxSocketBufferBytes || t.SocketSendBytes > MaxSocketBufferBytes {
+		return fmt.Errorf("Transport socket buffers must not exceed %d bytes", MaxSocketBufferBytes)
+	}
 	if err := validateConnectIPPath(t.ConnectIPPath); err != nil {
 		return fmt.Errorf("Transport.ConnectIPPath: %w", err)
 	}
@@ -319,6 +357,10 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 	}
 	if p.AuthProfile != ProfileSecureMTLS && p.AuthProfile != ProfileMasqueradeToken {
 		return fmt.Errorf("%s.AuthProfile is invalid", field)
+	}
+	prefixCount := p.policyPrefixCount()
+	if prefixCount > MaxPrefixesPerPeer {
+		return fmt.Errorf("%s must not contain more than %d policy prefixes", field, MaxPrefixesPerPeer)
 	}
 	if err := validatePrefixes(field+".AllowedIPs", p.AllowedIPs); err != nil {
 		return err
@@ -346,6 +388,9 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 	}
 	if p.QueueBytes <= 0 {
 		return fmt.Errorf("%s.QueueBytes must be positive", field)
+	}
+	if p.QueueBytes > MaxQueueBytes {
+		return fmt.Errorf("%s.QueueBytes must not exceed %d", field, MaxQueueBytes)
 	}
 	if p.FallbackCongestion == "" {
 		p.FallbackCongestion = "bbr"
@@ -379,6 +424,9 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 		if p.ServerName == "" {
 			return fmt.Errorf("%s.ServerName is required for dial peers", field)
 		}
+		if p.CAFile == "" && p.SPKIPin == "" {
+			return fmt.Errorf("%s must configure CAFile or SPKIPin", field)
+		}
 		if p.SPKIPin != "" {
 			if err := validateSPKIPin(p.SPKIPin); err != nil {
 				return fmt.Errorf("%s.SPKIPin: %w", field, err)
@@ -411,6 +459,11 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 		return fmt.Errorf("%s TLSCertificate and TLSPrivateKey must be configured together", field)
 	}
 	return nil
+}
+
+func (p *PeerConfig) policyPrefixCount() int {
+	return len(p.AllowedIPs) + len(p.SourceIPs) + len(p.AssignedToPeer) +
+		len(p.AssignedByPeer) + len(p.RoutesToPeer) + len(p.RoutesByPeer)
 }
 
 func (i *InterfaceConfig) validateListener(profile AuthProfile) error {
@@ -503,11 +556,11 @@ func validatePrefixes(field string, values []string) error {
 		if err != nil {
 			return fmt.Errorf("%s[%d]: %w", field, index, err)
 		}
-		if prefix != prefix.Masked() {
-			return fmt.Errorf("%s[%d] must use a masked network prefix", field, index)
-		}
 		if _, err := canonicalConfigPrefix(prefix); err != nil {
 			return fmt.Errorf("%s[%d]: %w", field, index, err)
+		}
+		if prefix != prefix.Masked() {
+			return fmt.Errorf("%s[%d] must use a masked network prefix", field, index)
 		}
 	}
 	return nil
@@ -515,8 +568,12 @@ func validatePrefixes(field string, values []string) error {
 
 func validateAddresses(field string, values []string) error {
 	for index, value := range values {
-		if _, err := netip.ParsePrefix(value); err != nil {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
 			return fmt.Errorf("%s[%d]: %w", field, index, err)
+		}
+		if prefix.Addr().Is4In6() {
+			return fmt.Errorf("%s[%d] must not use an IPv4-mapped IPv6 address", field, index)
 		}
 	}
 	return nil
@@ -541,15 +598,10 @@ type assignedPrefixOwner struct {
 
 func canonicalConfigPrefix(prefix netip.Prefix) (netip.Prefix, error) {
 	addr := prefix.Addr()
-	bits := prefix.Bits()
 	if addr.Is4In6() {
-		if bits < 96 {
-			return netip.Prefix{}, errors.New("IPv4-mapped prefix must include the 96-bit mapping prefix")
-		}
-		addr = addr.Unmap()
-		bits -= 96
+		return netip.Prefix{}, errors.New("IPv4-mapped IPv6 prefixes are not supported")
 	}
-	return netip.PrefixFrom(addr, bits).Masked(), nil
+	return netip.PrefixFrom(addr, prefix.Bits()).Masked(), nil
 }
 
 func prefixesOverlap(first, second netip.Prefix) bool {
@@ -584,6 +636,10 @@ func (c Config) String() string { return RedactedSummary(&c) }
 func (c Config) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, c.String())
 }
+func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }
+func (c Config) MarshalJSON() ([]byte, error) {
+	return json.Marshal(c.String())
+}
 
 func (i InterfaceConfig) String() string {
 	return fmt.Sprintf("interface=%s peer_id=%s tls=<redacted>", i.Name, i.PeerID)
@@ -591,10 +647,18 @@ func (i InterfaceConfig) String() string {
 func (i InterfaceConfig) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, i.String())
 }
+func (i InterfaceConfig) LogValue() slog.Value { return slog.StringValue(i.String()) }
+func (i InterfaceConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(i.String())
+}
 
 func (p PeerConfig) String() string {
 	return fmt.Sprintf("peer_id=%s role=%s credentials=<redacted>", p.PeerID, p.Role)
 }
 func (p PeerConfig) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, p.String())
+}
+func (p PeerConfig) LogValue() slog.Value { return slog.StringValue(p.String()) }
+func (p PeerConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(p.String())
 }

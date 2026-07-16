@@ -44,6 +44,7 @@ Role = "dial"
 AuthProfile = "masquerade-token"
 Endpoint = "server.example:443"
 ServerName = "server.example"
+SPKIPin = "` + testSPKIPin(2) + `"
 Token = "file:/run/secrets/hg"
 AllowedIPs = ["fd00::/64"]
 SourceIPs = []
@@ -165,6 +166,7 @@ Role = "dial"
 AuthProfile = "secure-mtls"
 Endpoint = "server.example:443"
 ServerName = "server.example"
+SPKIPin = "` + testSPKIPin(1) + `"
 TLSCertificate = "/client.crt"
 TLSPrivateKey = "/client.key"
 AllowedIPs = ["0.0.0.0/0"]
@@ -214,4 +216,12 @@ func peerID(value byte) string {
 		b[index] = value
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func testSPKIPin(value byte) string {
+	b := make([]byte, 32)
+	for index := range b {
+		b[index] = value
+	}
+	return "sha256:" + base64.RawStdEncoding.EncodeToString(b)
 }
