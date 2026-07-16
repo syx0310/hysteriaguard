@@ -3,9 +3,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"strconv"
@@ -151,22 +153,44 @@ func (r SecretRef) String() string {
 	return r.kind + ":<redacted>"
 }
 
+func (r SecretRef) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, r.String())
+}
+
 func (r SecretRef) Resolve() ([]byte, error) {
+	return r.resolve(os.LookupEnv, MaxTokenBytes)
+}
+
+func (r SecretRef) resolve(lookupEnv func(string) (string, bool), limit int) ([]byte, error) {
 	switch r.kind {
 	case "env":
-		value, ok := os.LookupEnv(r.value)
+		value, ok := lookupEnv(r.value)
 		if !ok || value == "" {
-			return nil, fmt.Errorf("secret environment variable %q is unset or empty", r.value)
+			return nil, errors.New("secret environment variable is unset or empty")
+		}
+		if len(value) > limit {
+			return nil, fmt.Errorf("secret exceeds %d bytes", limit)
 		}
 		return []byte(value), nil
 	case "file":
-		value, err := os.ReadFile(r.value)
+		file, err := os.Open(r.value)
 		if err != nil {
-			return nil, err
+			return nil, errors.New("secret file cannot be opened")
 		}
-		value = []byte(strings.TrimRight(string(value), "\r\n"))
+		defer file.Close()
+		value, err := io.ReadAll(io.LimitReader(file, int64(limit)+3))
+		if err != nil {
+			return nil, errors.New("secret file cannot be read")
+		}
+		if len(value) > limit+2 {
+			return nil, fmt.Errorf("secret exceeds %d bytes", limit)
+		}
+		value = bytes.TrimRight(value, "\r\n")
 		if len(value) == 0 {
 			return nil, errors.New("secret file is empty")
+		}
+		if len(value) > limit {
+			return nil, fmt.Errorf("secret exceeds %d bytes", limit)
 		}
 		return value, nil
 	default:

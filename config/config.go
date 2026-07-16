@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,9 +24,15 @@ import (
 )
 
 const (
-	CurrentVersion = 1
-	DefaultMTU     = 1280
-	MaxConfigSize  = 1 << 20
+	CurrentVersion                 = 1
+	DefaultMTU                     = 1280
+	MaxConfigSize                  = 1 << 20
+	DefaultQueueBytes              = 4 << 20
+	DefaultMaxCapsuleBytes         = 64 << 10
+	DefaultMaxUnauthenticatedConns = 256
+	DefaultAuthAttemptsPerSecond   = 128
+	DefaultAuthBurst               = 256
+	DefaultConnectIPPath           = "/.well-known/masque/ip/*/*/"
 )
 
 type Role string
@@ -67,43 +74,60 @@ type InterfaceConfig struct {
 }
 
 type TransportConfig struct {
-	HandshakeTimeout   Duration `toml:"HandshakeTimeout"`
-	IdleTimeout        Duration `toml:"IdleTimeout"`
-	KeepAlive          Duration `toml:"KeepAlive"`
-	DisablePMTUD       bool     `toml:"DisablePMTUD,omitempty"`
-	QueueBytes         int      `toml:"QueueBytes,omitempty"`
-	MaxCapsuleBytes    int      `toml:"MaxCapsuleBytes,omitempty"`
-	SocketReceiveBytes int      `toml:"SocketReceiveBytes,omitempty"`
-	SocketSendBytes    int      `toml:"SocketSendBytes,omitempty"`
-	QLogDirectory      string   `toml:"QLogDirectory,omitempty"`
+	HandshakeTimeout              Duration `toml:"HandshakeTimeout"`
+	IdleTimeout                   Duration `toml:"IdleTimeout"`
+	KeepAlive                     Duration `toml:"KeepAlive"`
+	DisableKeepAlive              bool     `toml:"DisableKeepAlive,omitempty"`
+	DisablePMTUD                  bool     `toml:"DisablePMTUD,omitempty"`
+	IgnoreClientBandwidth         bool     `toml:"IgnoreClientBandwidth,omitempty"`
+	QueueBytes                    int      `toml:"QueueBytes,omitempty"`
+	InboundQueueBytes             int      `toml:"InboundQueueBytes,omitempty"`
+	MaxCapsuleBytes               int      `toml:"MaxCapsuleBytes,omitempty"`
+	MaxUnauthenticatedConnections int      `toml:"MaxUnauthenticatedConnections,omitempty"`
+	AuthAttemptsPerSecond         int      `toml:"AuthAttemptsPerSecond,omitempty"`
+	AuthBurst                     int      `toml:"AuthBurst,omitempty"`
+	ConnectIPPath                 string   `toml:"ConnectIPPath,omitempty"`
+	SocketReceiveBytes            int      `toml:"SocketReceiveBytes,omitempty"`
+	SocketSendBytes               int      `toml:"SocketSendBytes,omitempty"`
+	QLogDirectory                 string   `toml:"QLogDirectory,omitempty"`
 }
 
 // PeerConfig is a repeated [[Peer]] table. AllowedIPs has the same routing
 // meaning users expect from WireGuard. SourceIPs is a separate authorization
 // boundary and must never be inferred from AllowedIPs.
 type PeerConfig struct {
-	PeerID                  string      `toml:"PeerID"`
-	Role                    Role        `toml:"Role"`
-	AuthProfile             AuthProfile `toml:"AuthProfile"`
-	Endpoint                string      `toml:"Endpoint,omitempty"`
-	ServerName              string      `toml:"ServerName,omitempty"`
-	CAFile                  string      `toml:"CAFile,omitempty"`
-	SPKIPin                 string      `toml:"SPKIPin,omitempty"`
-	TLSCertificate          string      `toml:"TLSCertificate,omitempty"`
-	TLSPrivateKey           string      `toml:"TLSPrivateKey,omitempty"`
-	Token                   SecretRef   `toml:"Token,omitempty"`
-	AllowedIPs              []string    `toml:"AllowedIPs"`
-	SourceIPs               []string    `toml:"SourceIPs"`
-	AssignedIPs             []string    `toml:"AssignedIPs,omitempty"`
-	MaxTx                   Bandwidth   `toml:"MaxTx,omitempty"`
-	MaxRx                   Bandwidth   `toml:"MaxRx,omitempty"`
-	FallbackCongestion      string      `toml:"FallbackCongestion,omitempty"`
-	BBRProfile              string      `toml:"BBRProfile,omitempty"`
-	DisableLossCompensation bool        `toml:"DisableLossCompensation,omitempty"`
-	QueueBytes              int         `toml:"QueueBytes,omitempty"`
-	ReconnectMin            Duration    `toml:"ReconnectMin,omitempty"`
-	ReconnectMax            Duration    `toml:"ReconnectMax,omitempty"`
-	DuplicateSessionPolicy  string      `toml:"DuplicateSessionPolicy,omitempty"`
+	PeerID         string      `toml:"PeerID"`
+	Role           Role        `toml:"Role"`
+	AuthProfile    AuthProfile `toml:"AuthProfile"`
+	Endpoint       string      `toml:"Endpoint,omitempty"`
+	ServerName     string      `toml:"ServerName,omitempty"`
+	CAFile         string      `toml:"CAFile,omitempty"`
+	SPKIPin        string      `toml:"SPKIPin,omitempty"`
+	TLSCertificate string      `toml:"TLSCertificate,omitempty"`
+	TLSPrivateKey  string      `toml:"TLSPrivateKey,omitempty"`
+	Token          SecretRef   `toml:"Token,omitempty"`
+	AllowedIPs     []string    `toml:"AllowedIPs"`
+	SourceIPs      []string    `toml:"SourceIPs"`
+	// AssignedToPeer and RoutesToPeer are static values this endpoint sends.
+	// AssignedByPeer and RoutesByPeer are the maximum static ceilings accepted
+	// from the peer. Dynamic capsules may only narrow these ceilings.
+	AssignedToPeer []string `toml:"AssignedToPeer,omitempty"`
+	AssignedByPeer []string `toml:"AssignedByPeer,omitempty"`
+	RoutesToPeer   []string `toml:"RoutesToPeer,omitempty"`
+	RoutesByPeer   []string `toml:"RoutesByPeer,omitempty"`
+	// These flags permit incoming capsules; they never authorize expansion
+	// beyond AssignedByPeer or RoutesByPeer.
+	AcceptDynamicAddressCapsules bool      `toml:"AcceptDynamicAddressCapsules,omitempty"`
+	AcceptDynamicRouteCapsules   bool      `toml:"AcceptDynamicRouteCapsules,omitempty"`
+	MaxTx                        Bandwidth `toml:"MaxTx,omitempty"`
+	MaxRx                        Bandwidth `toml:"MaxRx,omitempty"`
+	FallbackCongestion           string    `toml:"FallbackCongestion,omitempty"`
+	BBRProfile                   string    `toml:"BBRProfile,omitempty"`
+	DisableLossCompensation      bool      `toml:"DisableLossCompensation,omitempty"`
+	QueueBytes                   int       `toml:"QueueBytes,omitempty"`
+	ReconnectMin                 Duration  `toml:"ReconnectMin,omitempty"`
+	ReconnectMax                 Duration  `toml:"ReconnectMax,omitempty"`
+	DuplicateSessionPolicy       string    `toml:"DuplicateSessionPolicy,omitempty"`
 }
 
 func Load(data []byte) (*Config, error) {
@@ -173,6 +197,10 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 
 	seen := make(map[[32]byte]struct{}, len(c.Peers))
+	allowedOwners := make(map[netip.Prefix]int)
+	routeToOwners := make(map[netip.Prefix]int)
+	routeByOwners := make(map[netip.Prefix]int)
+	var assignedOwners []assignedPrefixOwner
 	acceptProfile := AuthProfile("")
 	for i := range c.Peers {
 		peer := &c.Peers[i]
@@ -186,6 +214,36 @@ func (c *Config) NormalizeAndValidate() error {
 		seen[id] = struct{}{}
 		if err := peer.normalizeAndValidate(i, c.Transport.QueueBytes); err != nil {
 			return err
+		}
+		if err := rejectCrossPeerDuplicates("AllowedIPs", i, peer.AllowedIPs, allowedOwners); err != nil {
+			return err
+		}
+		if err := rejectCrossPeerDuplicates("RoutesToPeer", i, peer.RoutesToPeer, routeToOwners); err != nil {
+			return err
+		}
+		if err := rejectCrossPeerDuplicates("RoutesByPeer", i, peer.RoutesByPeer, routeByOwners); err != nil {
+			return err
+		}
+		for _, direction := range []struct {
+			name   string
+			values []string
+		}{
+			{name: "AssignedToPeer", values: peer.AssignedToPeer},
+			{name: "AssignedByPeer", values: peer.AssignedByPeer},
+		} {
+			for _, value := range direction.values {
+				prefix, _ := netip.ParsePrefix(value)
+				prefix, _ = canonicalConfigPrefix(prefix)
+				for _, existing := range assignedOwners {
+					if prefixesOverlap(prefix, existing.prefix) {
+						return fmt.Errorf("Peer[%d].%s overlaps assigned address %s from %s", i, direction.name, prefix, existing.owner)
+					}
+				}
+				assignedOwners = append(assignedOwners, assignedPrefixOwner{
+					prefix: prefix,
+					owner:  fmt.Sprintf("Peer[%d].%s", i, direction.name),
+				})
+			}
 		}
 		if peer.Role == RoleAccept {
 			if acceptProfile == "" {
@@ -213,19 +271,43 @@ func (t *TransportConfig) normalizeAndValidate() error {
 		t.IdleTimeout = Duration(30 * time.Second)
 	}
 	if t.KeepAlive == 0 {
-		t.KeepAlive = Duration(10 * time.Second)
+		if !t.DisableKeepAlive {
+			t.KeepAlive = Duration(10 * time.Second)
+		}
+	} else if t.DisableKeepAlive {
+		return errors.New("Transport.DisableKeepAlive and Transport.KeepAlive are mutually exclusive")
 	}
 	if t.HandshakeTimeout < 0 || t.IdleTimeout < 0 || t.KeepAlive < 0 {
 		return errors.New("Transport durations must not be negative")
 	}
 	if t.QueueBytes == 0 {
-		t.QueueBytes = 4 << 20
+		t.QueueBytes = DefaultQueueBytes
+	}
+	if t.InboundQueueBytes == 0 {
+		t.InboundQueueBytes = DefaultQueueBytes
 	}
 	if t.MaxCapsuleBytes == 0 {
-		t.MaxCapsuleBytes = 64 << 10
+		t.MaxCapsuleBytes = DefaultMaxCapsuleBytes
 	}
-	if t.QueueBytes <= 0 || t.MaxCapsuleBytes <= 0 || t.SocketReceiveBytes < 0 || t.SocketSendBytes < 0 {
-		return errors.New("Transport byte limits must not be negative and queue/capsule limits must be positive")
+	if t.MaxUnauthenticatedConnections == 0 {
+		t.MaxUnauthenticatedConnections = DefaultMaxUnauthenticatedConns
+	}
+	if t.AuthAttemptsPerSecond == 0 {
+		t.AuthAttemptsPerSecond = DefaultAuthAttemptsPerSecond
+	}
+	if t.AuthBurst == 0 {
+		t.AuthBurst = DefaultAuthBurst
+	}
+	if t.ConnectIPPath == "" {
+		t.ConnectIPPath = DefaultConnectIPPath
+	}
+	if t.QueueBytes <= 0 || t.InboundQueueBytes <= 0 || t.MaxCapsuleBytes <= 0 ||
+		t.MaxUnauthenticatedConnections <= 0 || t.AuthAttemptsPerSecond <= 0 || t.AuthBurst <= 0 ||
+		t.SocketReceiveBytes < 0 || t.SocketSendBytes < 0 {
+		return errors.New("Transport queue, capsule, connection, and authentication limits must be positive")
+	}
+	if err := validateConnectIPPath(t.ConnectIPPath); err != nil {
+		return fmt.Errorf("Transport.ConnectIPPath: %w", err)
 	}
 	return nil
 }
@@ -244,7 +326,16 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 	if err := validatePrefixes(field+".SourceIPs", p.SourceIPs); err != nil {
 		return err
 	}
-	if err := validatePrefixes(field+".AssignedIPs", p.AssignedIPs); err != nil {
+	if err := validatePrefixes(field+".AssignedToPeer", p.AssignedToPeer); err != nil {
+		return err
+	}
+	if err := validatePrefixes(field+".AssignedByPeer", p.AssignedByPeer); err != nil {
+		return err
+	}
+	if err := validatePrefixes(field+".RoutesToPeer", p.RoutesToPeer); err != nil {
+		return err
+	}
+	if err := validatePrefixes(field+".RoutesByPeer", p.RoutesByPeer); err != nil {
 		return err
 	}
 	if len(p.AllowedIPs) == 0 && len(p.SourceIPs) == 0 {
@@ -371,13 +462,37 @@ func validateDialAddress(value string) error {
 	if err != nil || host == "" || port == "" {
 		return errors.New("must be host:port")
 	}
-	return nil
+	return validatePort(port)
 }
 
 func validateListenAddress(value string) error {
 	_, port, err := net.SplitHostPort(value)
 	if err != nil || port == "" {
 		return errors.New("must be [host]:port")
+	}
+	return validatePort(port)
+}
+
+func validatePort(value string) error {
+	port, err := strconv.ParseUint(value, 10, 16)
+	if err != nil || port == 0 {
+		return errors.New("port must be a number between 1 and 65535")
+	}
+	return nil
+}
+
+func validateConnectIPPath(value string) error {
+	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, "?#") {
+		return errors.New("must be an absolute path without query or fragment")
+	}
+	for _, r := range value {
+		if r < 0x21 || r == 0x7f {
+			return errors.New("contains a non-header-safe character")
+		}
+	}
+	u, err := url.ParseRequestURI(value)
+	if err != nil || u.IsAbs() || u.Host != "" {
+		return errors.New("must be a valid absolute request path")
 	}
 	return nil
 }
@@ -391,6 +506,9 @@ func validatePrefixes(field string, values []string) error {
 		if prefix != prefix.Masked() {
 			return fmt.Errorf("%s[%d] must use a masked network prefix", field, index)
 		}
+		if _, err := canonicalConfigPrefix(prefix); err != nil {
+			return fmt.Errorf("%s[%d]: %w", field, index, err)
+		}
 	}
 	return nil
 }
@@ -402,6 +520,41 @@ func validateAddresses(field string, values []string) error {
 		}
 	}
 	return nil
+}
+
+func rejectCrossPeerDuplicates(field string, peerIndex int, values []string, owners map[netip.Prefix]int) error {
+	for _, value := range values {
+		prefix, _ := netip.ParsePrefix(value)
+		prefix, _ = canonicalConfigPrefix(prefix)
+		if owner, exists := owners[prefix]; exists {
+			return fmt.Errorf("Peer[%d].%s duplicates %s from Peer[%d]", peerIndex, field, prefix, owner)
+		}
+		owners[prefix] = peerIndex
+	}
+	return nil
+}
+
+type assignedPrefixOwner struct {
+	prefix netip.Prefix
+	owner  string
+}
+
+func canonicalConfigPrefix(prefix netip.Prefix) (netip.Prefix, error) {
+	addr := prefix.Addr()
+	bits := prefix.Bits()
+	if addr.Is4In6() {
+		if bits < 96 {
+			return netip.Prefix{}, errors.New("IPv4-mapped prefix must include the 96-bit mapping prefix")
+		}
+		addr = addr.Unmap()
+		bits -= 96
+	}
+	return netip.PrefixFrom(addr, bits).Masked(), nil
+}
+
+func prefixesOverlap(first, second netip.Prefix) bool {
+	return first.Addr().BitLen() == second.Addr().BitLen() &&
+		(first.Contains(second.Addr()) || second.Contains(first.Addr()))
 }
 
 func validateSPKIPin(value string) error {
@@ -425,4 +578,23 @@ func RedactedSummary(c *Config) string {
 		peers = append(peers, fmt.Sprintf("%s:%s", peer.PeerID, peer.Role))
 	}
 	return fmt.Sprintf("interface=%s mtu=%d peers=[%s]", c.Interface.Name, c.Interface.MTU, strings.Join(peers, ","))
+}
+
+func (c Config) String() string { return RedactedSummary(&c) }
+func (c Config) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, c.String())
+}
+
+func (i InterfaceConfig) String() string {
+	return fmt.Sprintf("interface=%s peer_id=%s tls=<redacted>", i.Name, i.PeerID)
+}
+func (i InterfaceConfig) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, i.String())
+}
+
+func (p PeerConfig) String() string {
+	return fmt.Sprintf("peer_id=%s role=%s credentials=<redacted>", p.PeerID, p.Role)
+}
+func (p PeerConfig) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, p.String())
 }
