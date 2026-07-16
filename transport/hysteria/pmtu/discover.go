@@ -82,6 +82,8 @@ type Result struct {
 // binary search for the largest currently accepted inner packet. An error
 // other than quic.DatagramTooLargeError is terminal. The caller should close
 // the CONNECT-IP request stream when ErrMinimumMTUUnavailable is returned.
+// When ErrProbeBudgetExhausted is returned, Result.InnerMTU is the largest
+// lower bound already verified by a successful probe and is safe to retain.
 func Discover(ctx context.Context, prober Prober, config Config) (Result, error) {
 	if ctx == nil {
 		return Result{}, fmt.Errorf("discover path MTU: nil context")
