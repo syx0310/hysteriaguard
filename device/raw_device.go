@@ -17,10 +17,17 @@ import (
 
 	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/icmp"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-const DefaultRawInboundQueueBytes = 4 << 20
+const (
+	DefaultRawInboundQueueBytes = 4 << 20
+	defaultICMPRatePerSecond    = 10
+	defaultICMPBurst            = 20
+	defaultICMPMaxPeers         = 4096
+	defaultICMPMaxEntries       = 16_384
+)
 
 var (
 	ErrRawDeviceClosed = errors.New("raw device is closed")
@@ -32,6 +39,8 @@ var (
 type RawDeviceConfig struct {
 	MaxInnerPacketSize int
 	InboundQueueBytes  int
+	InterfaceAddresses []netip.Prefix
+	ICMPLimiter        icmp.LimiterConfig
 }
 
 type RawPeerConfig struct {
@@ -60,6 +69,9 @@ type RawDevice struct {
 	config    RawDeviceConfig
 	pool      *transport.PacketPool
 	inbound   *rawInboundQueue
+	icmp      *icmp.Limiter
+	localIPv4 netip.Addr
+	localIPv6 netip.Addr
 	policies  rawPolicies
 
 	state struct {
@@ -73,6 +85,7 @@ type RawDevice struct {
 
 	generationMu        sync.RWMutex
 	generations         map[transport.PeerID]uint64
+	innerMTUs           map[transport.PeerID]int
 	nextRunGeneration   atomic.Uint64
 	activeRunGeneration atomic.Uint64
 
@@ -97,14 +110,35 @@ func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 	if config.MaxInnerPacketSize == 0 {
 		config.MaxInnerPacketSize = transport.MaxInnerPacketSize
 	}
+	if config.MaxInnerPacketSize < 1280 {
+		return nil, fmt.Errorf("raw device maximum inner packet size must be at least 1280")
+	}
 	if config.InboundQueueBytes == 0 {
 		config.InboundQueueBytes = DefaultRawInboundQueueBytes
 	}
+	config.InterfaceAddresses = append([]netip.Prefix(nil), config.InterfaceAddresses...)
 	pool, err := transport.NewPacketPool(config.MaxInnerPacketSize)
 	if err != nil {
 		return nil, err
 	}
 	inbound, err := newRawInboundQueue(config.InboundQueueBytes)
+	if err != nil {
+		return nil, err
+	}
+	localIPv4, localIPv6, err := rawLocalAddresses(config.InterfaceAddresses)
+	if err != nil {
+		return nil, err
+	}
+	limiterConfig := config.ICMPLimiter
+	if limiterConfig.RatePerSecond == 0 && limiterConfig.Burst == 0 && limiterConfig.MaxPeers == 0 && limiterConfig.MaxEntries == 0 && limiterConfig.Clock == nil {
+		limiterConfig = icmp.LimiterConfig{
+			RatePerSecond: defaultICMPRatePerSecond,
+			Burst:         defaultICMPBurst,
+			MaxPeers:      defaultICMPMaxPeers,
+			MaxEntries:    defaultICMPMaxEntries,
+		}
+	}
+	icmpLimiter, err := icmp.NewLimiter(limiterConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -116,8 +150,12 @@ func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 		config:      config,
 		pool:        pool,
 		inbound:     inbound,
+		icmp:        icmpLimiter,
+		localIPv4:   localIPv4,
+		localIPv6:   localIPv6,
 		peers:       make(map[transport.PeerID]RawPeerConfig),
 		generations: make(map[transport.PeerID]uint64),
+		innerMTUs:   make(map[transport.PeerID]int),
 		ctx:         ctx,
 		cancel:      cancel,
 		closed:      make(chan struct{}),
@@ -130,6 +168,22 @@ func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 	go device.readTransportEvents()
 	go device.writeTUN()
 	return device, nil
+}
+
+func rawLocalAddresses(prefixes []netip.Prefix) (netip.Addr, netip.Addr, error) {
+	var ipv4, ipv6 netip.Addr
+	for _, prefix := range prefixes {
+		if !prefix.IsValid() || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() || !connectip.IsValidUnicastSource(prefix.Addr()) {
+			return netip.Addr{}, netip.Addr{}, fmt.Errorf("invalid raw interface address %s", prefix)
+		}
+		if prefix.Addr().Is4() && !ipv4.IsValid() {
+			ipv4 = prefix.Addr()
+		}
+		if prefix.Addr().Is6() && !ipv6.IsValid() {
+			ipv6 = prefix.Addr()
+		}
+	}
+	return ipv4, ipv6, nil
 }
 
 // BatchSize is deliberately a TUN-only capability. Raw packets never pass
@@ -266,6 +320,7 @@ func (d *RawDevice) RemovePeer(id transport.PeerID) error {
 		return err
 	}
 	d.policies.removePeer(id)
+	d.icmp.ResetPeer(id)
 	d.writeGate.Lock()
 	d.generationMu.Lock()
 	delete(d.generations, id)
@@ -365,6 +420,11 @@ func (d *RawDevice) readTUN() {
 				packet.Release()
 				continue
 			}
+			generation, innerMTU := d.activeSession(peerID)
+			if innerMTU > 0 && packet.Len() > innerMTU {
+				d.handleOutboundPacketTooLarge(peerID, d.activeRunGeneration.Load(), generation, innerMTU, packet)
+				continue
+			}
 			d.transport.Send(peerID, packet)
 		}
 		for i := range packets {
@@ -415,29 +475,112 @@ func (d *RawDevice) readTransportEvents() {
 		}
 		switch event.Type {
 		case transport.EventSessionUp:
+			if event.Packet != nil {
+				event.Packet.Release()
+			}
 			d.writeGate.Lock()
 			if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
 				d.generationMu.Lock()
 				if event.Generation > d.generations[event.PeerID] {
 					d.generations[event.PeerID] = event.Generation
+					if validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) {
+						d.innerMTUs[event.PeerID] = event.InnerMTU
+					} else {
+						delete(d.innerMTUs, event.PeerID)
+					}
 				}
 				d.generationMu.Unlock()
 			}
 			d.writeGate.Unlock()
 		case transport.EventSessionDown:
+			if event.Packet != nil {
+				event.Packet.Release()
+			}
 			d.writeGate.Lock()
 			if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
 				d.generationMu.Lock()
 				if d.generations[event.PeerID] == event.Generation {
 					delete(d.generations, event.PeerID)
+					delete(d.innerMTUs, event.PeerID)
 				}
 				d.generationMu.Unlock()
 			}
 			d.writeGate.Unlock()
 		case transport.EventPacket:
 			d.acceptTransportPacket(event)
+		case transport.EventPathMTUChanged:
+			d.acceptPathMTU(event)
+		case transport.EventOutboundPacketTooLarge:
+			d.acceptOutboundPacketTooLarge(event)
+		default:
+			if event.Packet != nil {
+				event.Packet.Release()
+			}
 		}
 	}
+}
+
+func validInnerMTU(innerMTU, maximum int) bool {
+	return innerMTU >= 1280 && innerMTU <= maximum
+}
+
+func (d *RawDevice) acceptPathMTU(event transport.Event) {
+	if event.Packet != nil {
+		event.Packet.Release()
+	}
+	if !validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) {
+		return
+	}
+	d.generationMu.Lock()
+	if d.generations[event.PeerID] == event.Generation && event.Generation != 0 {
+		d.innerMTUs[event.PeerID] = event.InnerMTU
+	}
+	d.generationMu.Unlock()
+}
+
+func (d *RawDevice) acceptOutboundPacketTooLarge(event transport.Event) {
+	packet := event.Packet
+	if packet == nil {
+		return
+	}
+	if !validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) || !d.generationActive(event.PeerID, event.Generation) {
+		packet.Release()
+		return
+	}
+	d.acceptPathMTU(transport.Event{PeerID: event.PeerID, Generation: event.Generation, InnerMTU: event.InnerMTU})
+	d.handleOutboundPacketTooLarge(event.PeerID, event.RunGeneration, event.Generation, event.InnerMTU, packet)
+}
+
+func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGeneration, generation uint64, innerMTU int, packet *transport.Packet) {
+	defer packet.Release()
+	if packet.Released() || runGeneration == 0 || runGeneration != d.activeRunGeneration.Load() || !d.generationActive(id, generation) || packet.Len() <= innerMTU {
+		return
+	}
+	bytes := packet.Bytes()
+	if len(bytes) == 0 {
+		return
+	}
+	localSource := d.localIPv6
+	if bytes[0]>>4 == 4 {
+		localSource = d.localIPv4
+	}
+	if !localSource.IsValid() {
+		return
+	}
+	response, err := icmp.LimitedPacketTooBig(d.icmp, id, bytes, innerMTU, localSource)
+	if err != nil {
+		return
+	}
+	control, err := d.pool.Copy(response)
+	if err != nil {
+		return
+	}
+	d.inbound.enqueue(rawInboundPacket{
+		peerID:        id,
+		runGeneration: runGeneration,
+		generation:    generation,
+		packet:        control,
+	})
 }
 
 func (d *RawDevice) acceptTransportPacket(event transport.Event) {
@@ -487,11 +630,20 @@ func (d *RawDevice) generationActive(id transport.PeerID, generation uint64) boo
 	return active
 }
 
+func (d *RawDevice) activeSession(id transport.PeerID) (uint64, int) {
+	d.generationMu.RLock()
+	generation := d.generations[id]
+	innerMTU := d.innerMTUs[id]
+	d.generationMu.RUnlock()
+	return generation, innerMTU
+}
+
 // clearGenerationsLocked invalidates packets already dequeued by the writer.
 // The caller must hold writeGate.
 func (d *RawDevice) clearGenerationsLocked() {
 	d.generationMu.Lock()
 	clear(d.generations)
+	clear(d.innerMTUs)
 	d.generationMu.Unlock()
 }
 

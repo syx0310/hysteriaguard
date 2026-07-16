@@ -23,6 +23,7 @@ const (
 var (
 	ErrInvalidMTU         = errors.New("invalid advertised inner MTU")
 	ErrInvalidLocalSource = errors.New("invalid local ICMP source address")
+	ErrRateLimited        = errors.New("ICMP error response rate limited")
 	ErrSuppressed         = errors.New("ICMP error response suppressed")
 )
 
@@ -31,6 +32,19 @@ var (
 // The returned packet is newly allocated. ErrSuppressed means that replying
 // would violate ICMP error suppression rules or create an unsafe reflection.
 func PacketTooBig(packet []byte, innerMTU int, localSource netip.Addr) ([]byte, error) {
+	return packetTooBig(packet, innerMTU, localSource, nil, [32]byte{})
+}
+
+// LimitedPacketTooBig applies suppression before consuming a limiter token,
+// then allocates the response only after admission succeeds.
+func LimitedPacketTooBig(limiter *Limiter, peer [32]byte, packet []byte, innerMTU int, localSource netip.Addr) ([]byte, error) {
+	if limiter == nil {
+		return nil, ErrRateLimited
+	}
+	return packetTooBig(packet, innerMTU, localSource, limiter, peer)
+}
+
+func packetTooBig(packet []byte, innerMTU int, localSource netip.Addr, limiter *Limiter, peer [32]byte) ([]byte, error) {
 	limits := connectip.IPParseLimits{
 		MaxPacketBytes:      maximumInnerPacket,
 		MaxExtensionHeaders: maximumExtensionCount,
@@ -45,21 +59,32 @@ func PacketTooBig(packet []byte, innerMTU int, localSource netip.Addr) ([]byte, 
 	if err := suppressUnsafeResponse(packet, info); err != nil {
 		return nil, err
 	}
+	if err := validateInnerMTU(info.Version, innerMTU); err != nil {
+		return nil, err
+	}
+	if limiter != nil && !limiter.Allow(peer, info.Source) {
+		return nil, ErrRateLimited
+	}
 
 	switch info.Version {
 	case 4:
-		if innerMTU < minimumIPv4MTU || innerMTU > maximumInnerPacket {
-			return nil, fmt.Errorf("%w: IPv4 MTU %d is outside [%d, %d]", ErrInvalidMTU, innerMTU, minimumIPv4MTU, maximumInnerPacket)
-		}
 		return buildIPv4FragmentationNeeded(packet, info, localSource, uint16(innerMTU)), nil
 	case 6:
-		if innerMTU < minimumIPv6MTU || innerMTU > maximumInnerPacket {
-			return nil, fmt.Errorf("%w: IPv6 MTU %d is outside [%d, %d]", ErrInvalidMTU, innerMTU, minimumIPv6MTU, maximumInnerPacket)
-		}
 		return buildIPv6PacketTooBig(packet, info, localSource, uint32(innerMTU)), nil
 	default:
 		panic("connectip parser returned an unsupported IP version")
 	}
+}
+
+func validateInnerMTU(version uint8, innerMTU int) error {
+	minimum := minimumIPv6MTU
+	if version == 4 {
+		minimum = minimumIPv4MTU
+	}
+	if innerMTU < minimum || innerMTU > maximumInnerPacket {
+		return fmt.Errorf("%w: IPv%d MTU %d is outside [%d, %d]", ErrInvalidMTU, version, innerMTU, minimum, maximumInnerPacket)
+	}
+	return nil
 }
 
 func validateLocalSource(version uint8, source netip.Addr) error {

@@ -140,6 +140,20 @@ func waitGeneration(t *testing.T, device *RawDevice, id transport.PeerID, want u
 	t.Fatalf("generation %d did not become active", want)
 }
 
+func waitInnerMTU(t *testing.T, device *RawDevice, id transport.PeerID, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		_, innerMTU := device.activeSession(id)
+		if innerMTU == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	_, got := device.activeSession(id)
+	t.Fatalf("inner MTU = %d, want %d", got, want)
+}
+
 func receiveRawPacket(t *testing.T, device *rawTestTUN) []byte {
 	t.Helper()
 	select {
@@ -175,6 +189,10 @@ func newRawDevicePair(t *testing.T) ([2]*RawDevice, [2]*rawTestTUN, [2]*transpor
 		devices[i], err = NewRawDevice(tuns[i], managers[i], NewLogger(LogLevelSilent, ""), RawDeviceConfig{
 			MaxInnerPacketSize: 1500,
 			InboundQueueBytes:  8192,
+			InterfaceAddresses: []netip.Prefix{
+				netip.PrefixFrom(ipv4[i], 24),
+				netip.PrefixFrom(ipv6[i], 64),
+			},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -215,6 +233,145 @@ func newRawDevicePair(t *testing.T) ([2]*RawDevice, [2]*rawTestTUN, [2]*transpor
 		devices[1].Close()
 	})
 	return devices, tuns, managers, ids
+}
+
+func ipv4UDPPacket(source, destination netip.Addr, size int) []byte {
+	packet := make([]byte, size)
+	packet[0] = 0x45
+	binary.BigEndian.PutUint16(packet[2:4], uint16(size))
+	packet[8] = 64
+	packet[9] = 17
+	copy(packet[12:16], source.AsSlice())
+	copy(packet[16:20], destination.AsSlice())
+	return packet
+}
+
+func TestRawDevicePathMTUGeneratesICMPAndAllowsIncrease(t *testing.T) {
+	devices, tuns, managers, ids := newRawDevicePair(t)
+	device := devices[0]
+	peerID := ids[1]
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1280,
+	})
+	waitInnerMTU(t, device, peerID, 1280)
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1279,
+	})
+	time.Sleep(10 * time.Millisecond)
+	waitInnerMTU(t, device, peerID, 1280)
+
+	oversized := ipv4UDPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 1400)
+	tuns[0].outbound <- oversized
+	response := receiveRawPacket(t, tuns[0])
+	if len(response) < 28 || response[0]>>4 != 4 || response[9] != 1 || response[20] != 3 || response[21] != 4 {
+		t.Fatalf("unexpected IPv4 PTB response: %x", response)
+	}
+	if got := binary.BigEndian.Uint16(response[26:28]); got != 1280 {
+		t.Fatalf("advertised MTU = %d", got)
+	}
+	if got := netip.AddrFrom4([4]byte(response[12:16])); got.String() != "192.0.2.1" {
+		t.Fatalf("ICMP source = %s", got)
+	}
+	expectNoRawPacket(t, tuns[1])
+
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1500,
+	})
+	waitInnerMTU(t, device, peerID, 1500)
+	tuns[0].outbound <- oversized
+	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, oversized) {
+		t.Fatalf("packet below increased ceiling changed: got %x want %x", got, oversized)
+	}
+}
+
+func TestRawLocalAddressesPreserveHostsAndRejectUnsafeValues(t *testing.T) {
+	ipv4, ipv6, err := rawLocalAddresses([]netip.Prefix{
+		netip.MustParsePrefix("192.0.2.9/24"),
+		netip.MustParsePrefix("2001:db8::9/64"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ipv4.String() != "192.0.2.9" || ipv6.String() != "2001:db8::9" {
+		t.Fatalf("local addresses = %s, %s", ipv4, ipv6)
+	}
+	for _, value := range []string{"0.0.0.0/0", "224.0.0.1/32", "::/0", "ff02::1/128", "::ffff:192.0.2.1/128"} {
+		if _, _, err := rawLocalAddresses([]netip.Prefix{netip.MustParsePrefix(value)}); err == nil {
+			t.Fatalf("unsafe interface address %s accepted", value)
+		}
+	}
+}
+
+func TestRawDeviceHandlesFirstOversizeRaceAndStaleEvent(t *testing.T) {
+	devices, tuns, managers, ids := newRawDevicePair(t)
+	device := devices[0]
+	peerID := ids[1]
+	oversized := ipv4UDPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 1400)
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+len(oversized))
+	copy(buffer[transport.PacketHeadroom:], oversized)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(oversized), func() { releases.Add(1) })
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventOutboundPacketTooLarge, Packet: packet, InnerMTU: 1280,
+	})
+	response := receiveRawPacket(t, tuns[0])
+	if response[20] != 3 || response[21] != 4 {
+		t.Fatalf("first-race packet did not generate fragmentation needed: %x", response)
+	}
+	if releases.Load() != 1 {
+		t.Fatalf("first-race packet released %d times", releases.Load())
+	}
+	waitInnerMTU(t, device, peerID, 1280)
+
+	stale := transport.NewPacketCopy(oversized)
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 2,
+		Type: transport.EventOutboundPacketTooLarge, Packet: stale, InnerMTU: 1280,
+	})
+	deadline := time.Now().Add(time.Second)
+	for !stale.Released() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !stale.Released() {
+		t.Fatal("stale oversize event packet was not released")
+	}
+	expectNoRawPacket(t, tuns[0])
+}
+
+func TestRawDeviceScopesPathMTUToSessionGeneration(t *testing.T) {
+	devices, _, managers, ids := newRawDevicePair(t)
+	device := devices[0]
+	peerID := ids[1]
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1280,
+	})
+	waitInnerMTU(t, device, peerID, 1280)
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 2,
+		Type: transport.EventSessionUp,
+	})
+	waitGeneration(t, device, peerID, 2)
+	if _, innerMTU := device.activeSession(peerID); innerMTU != 0 {
+		t.Fatalf("replacement inherited old inner MTU %d", innerMTU)
+	}
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1400,
+	})
+	time.Sleep(10 * time.Millisecond)
+	if _, innerMTU := device.activeSession(peerID); innerMTU != 0 {
+		t.Fatalf("stale generation restored inner MTU %d", innerMTU)
+	}
+	managers[0].InjectEvent(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 2,
+		Type: transport.EventPathMTUChanged, InnerMTU: 1400,
+	})
+	waitInnerMTU(t, device, peerID, 1400)
 }
 
 func TestRawDevicePairIPv4AndIPv6(t *testing.T) {

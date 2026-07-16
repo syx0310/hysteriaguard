@@ -95,10 +95,14 @@ const (
 	EventSessionDown
 	EventPacket
 	EventPathMTUChanged
+	// EventOutboundPacketTooLarge returns ownership of an outbound packet that
+	// raced a reduced session ceiling. The Device must generate any ICMP
+	// feedback, then release Packet exactly once.
+	EventOutboundPacketTooLarge
 )
 
-// EventPacket transfers ownership of Packet to the event consumer. Packet is
-// nil for all other event types.
+// EventPacket and EventOutboundPacketTooLarge transfer ownership of Packet to
+// the event consumer. Packet is nil for all other event types.
 type Event struct {
 	PeerID        PeerID
 	RunGeneration uint64

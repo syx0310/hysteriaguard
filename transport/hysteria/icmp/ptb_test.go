@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
@@ -187,6 +188,32 @@ func TestPacketTooBigRejectsInvalidMTUAndMalformedPacket(t *testing.T) {
 	}
 	if _, err := PacketTooBig([]byte{0x45}, 1280, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, connectip.ErrMalformed) {
 		t.Fatalf("malformed packet error = %v", err)
+	}
+}
+
+func TestLimitedPacketTooBigSuppressesBeforeConsumingToken(t *testing.T) {
+	now := time.Unix(100, 0)
+	limiter, err := NewLimiter(LimiterConfig{
+		RatePerSecond: 1,
+		Burst:         1,
+		MaxPeers:      1,
+		MaxEntries:    1,
+		Clock:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := [32]byte{1}
+	suppressed := ipv4Packet(t, connectip.IPProtocolICMP, []byte{3, 0, 0, 0, 0, 0, 0, 0})
+	if _, err := LimitedPacketTooBig(limiter, peer, suppressed, 1280, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, ErrSuppressed) {
+		t.Fatalf("suppressed error = %v", err)
+	}
+	valid := ipv4Packet(t, 17, make([]byte, 1400))
+	if _, err := LimitedPacketTooBig(limiter, peer, valid, 1280, netip.MustParseAddr("203.0.113.9")); err != nil {
+		t.Fatalf("suppressed packet consumed limiter token: %v", err)
+	}
+	if _, err := LimitedPacketTooBig(limiter, peer, valid, 1280, netip.MustParseAddr("203.0.113.9")); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second response error = %v", err)
 	}
 }
 
