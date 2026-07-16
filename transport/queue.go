@@ -1,0 +1,245 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Copyright (C) 2026 HysteriaGuard Authors. All Rights Reserved.
+ */
+
+package transport
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"sync"
+)
+
+var ErrInvalidQueueLimit = errors.New("packet queue byte limit must be positive")
+
+type QueueDropReason uint8
+
+const (
+	QueueDropNone QueueDropReason = iota
+	QueueDropOldest
+	QueueDropPacketTooLarge
+	QueueDropClosed
+)
+
+type EnqueueResult struct {
+	Accepted       bool
+	Reason         QueueDropReason
+	DroppedPackets int
+	DroppedBytes   int
+}
+
+// PacketQueue is a single-consumer, byte-bounded FIFO. Enqueue always takes
+// ownership. When capacity is exhausted, old packets are released first so
+// recent interactive traffic is retained.
+type PacketQueue struct {
+	mu       sync.Mutex
+	items    list.List
+	bytes    int
+	maxBytes int
+	closed   bool
+	notify   chan struct{}
+}
+
+func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
+	if maxBytes <= 0 {
+		return nil, ErrInvalidQueueLimit
+	}
+	return &PacketQueue{maxBytes: maxBytes, notify: make(chan struct{}, 1)}, nil
+}
+
+func (q *PacketQueue) signal() {
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (q *PacketQueue) Enqueue(packet *Packet) EnqueueResult {
+	if packet == nil {
+		return EnqueueResult{Reason: QueueDropPacketTooLarge}
+	}
+
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		packet.Release()
+		return EnqueueResult{
+			Reason:         QueueDropClosed,
+			DroppedPackets: 1,
+			DroppedBytes:   packet.Len(),
+		}
+	}
+	if packet.Len() > q.maxBytes {
+		q.mu.Unlock()
+		packet.Release()
+		return EnqueueResult{
+			Reason:         QueueDropPacketTooLarge,
+			DroppedPackets: 1,
+			DroppedBytes:   packet.Len(),
+		}
+	}
+
+	dropped := make([]*Packet, 0, 1)
+	droppedBytes := 0
+	for q.bytes+packet.Len() > q.maxBytes {
+		front := q.items.Front()
+		if front == nil {
+			break
+		}
+		old := front.Value.(*Packet)
+		q.items.Remove(front)
+		q.bytes -= old.Len()
+		droppedBytes += old.Len()
+		dropped = append(dropped, old)
+	}
+	q.items.PushBack(packet)
+	q.bytes += packet.Len()
+	q.signal()
+	q.mu.Unlock()
+
+	for _, old := range dropped {
+		old.Release()
+	}
+	result := EnqueueResult{Accepted: true}
+	if len(dropped) != 0 {
+		result.Reason = QueueDropOldest
+		result.DroppedPackets = len(dropped)
+		result.DroppedBytes = droppedBytes
+	}
+	return result
+}
+
+// Dequeue blocks until a packet is available, the queue closes, or ctx ends.
+// A successful call transfers ownership to the caller.
+func (q *PacketQueue) Dequeue(ctx context.Context) (*Packet, bool) {
+	for {
+		q.mu.Lock()
+		front := q.items.Front()
+		if front != nil {
+			packet := front.Value.(*Packet)
+			q.items.Remove(front)
+			q.bytes -= packet.Len()
+			if q.items.Len() != 0 {
+				q.signal()
+			}
+			q.mu.Unlock()
+			return packet, true
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return nil, false
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-q.notify:
+		}
+	}
+}
+
+// TryDequeue transfers the next packet without blocking.
+func (q *PacketQueue) TryDequeue() (*Packet, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	front := q.items.Front()
+	if front == nil {
+		return nil, false
+	}
+	packet := front.Value.(*Packet)
+	q.items.Remove(front)
+	q.bytes -= packet.Len()
+	if q.items.Len() != 0 {
+		q.signal()
+	}
+	return packet, true
+}
+
+// SetMaxBytes updates the bound and releases oldest packets immediately when
+// the queue no longer fits.
+func (q *PacketQueue) SetMaxBytes(maxBytes int) (EnqueueResult, error) {
+	if maxBytes <= 0 {
+		return EnqueueResult{}, ErrInvalidQueueLimit
+	}
+	q.mu.Lock()
+	q.maxBytes = maxBytes
+	dropped := make([]*Packet, 0)
+	droppedBytes := 0
+	for q.bytes > q.maxBytes {
+		front := q.items.Front()
+		old := front.Value.(*Packet)
+		q.items.Remove(front)
+		q.bytes -= old.Len()
+		droppedBytes += old.Len()
+		dropped = append(dropped, old)
+	}
+	q.mu.Unlock()
+	for _, packet := range dropped {
+		packet.Release()
+	}
+	result := EnqueueResult{
+		Accepted:       true,
+		DroppedPackets: len(dropped),
+		DroppedBytes:   droppedBytes,
+	}
+	if len(dropped) != 0 {
+		result.Reason = QueueDropOldest
+	}
+	return result, nil
+}
+
+// Drain releases every queued packet while keeping the queue reusable.
+func (q *PacketQueue) Drain() EnqueueResult {
+	q.mu.Lock()
+	packets := make([]*Packet, 0, q.items.Len())
+	droppedBytes := q.bytes
+	for elem := q.items.Front(); elem != nil; elem = elem.Next() {
+		packets = append(packets, elem.Value.(*Packet))
+	}
+	q.items.Init()
+	q.bytes = 0
+	q.mu.Unlock()
+	for _, packet := range packets {
+		packet.Release()
+	}
+	return EnqueueResult{
+		Reason:         QueueDropClosed,
+		DroppedPackets: len(packets),
+		DroppedBytes:   droppedBytes,
+	}
+}
+
+// Close is terminal and releases every queued packet.
+func (q *PacketQueue) Close() EnqueueResult {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return EnqueueResult{Reason: QueueDropClosed}
+	}
+	q.closed = true
+	packets := make([]*Packet, 0, q.items.Len())
+	droppedBytes := q.bytes
+	for elem := q.items.Front(); elem != nil; elem = elem.Next() {
+		packets = append(packets, elem.Value.(*Packet))
+	}
+	q.items.Init()
+	q.bytes = 0
+	q.signal()
+	q.mu.Unlock()
+	for _, packet := range packets {
+		packet.Release()
+	}
+	return EnqueueResult{
+		Reason:         QueueDropClosed,
+		DroppedPackets: len(packets),
+		DroppedBytes:   droppedBytes,
+	}
+}
+
+func (q *PacketQueue) Stats() (packets, bytes, maxBytes int, closed bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.items.Len(), q.bytes, q.maxBytes, q.closed
+}

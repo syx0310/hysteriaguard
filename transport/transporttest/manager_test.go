@@ -1,0 +1,255 @@
+/* SPDX-License-Identifier: MIT */
+
+package transporttest
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.zx2c4.com/wireguard/transport"
+)
+
+func testPeerID(value byte) (id transport.PeerID) {
+	id[0] = value
+	return id
+}
+
+func nextEvent(t *testing.T, manager *Manager) transport.Event {
+	t.Helper()
+	select {
+	case event := <-manager.Events():
+		return event
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for transport event")
+		return transport.Event{}
+	}
+}
+
+func TestManagerSendOwnershipOnEveryResult(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	var releases atomic.Int32
+	packet := func() *transport.Packet {
+		buffer := make([]byte, transport.PacketHeadroom+1)
+		p, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
+		return p
+	}
+
+	result := manager.Send(id, packet())
+	if result.Status != transport.SendDroppedNotRunning {
+		t.Fatalf("not-running status = %v", result.Status)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	result = manager.Send(id, packet())
+	if result.Status != transport.SendDroppedUnknownPeer {
+		t.Fatalf("unknown-peer status = %v", result.Status)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result = manager.Send(id, packet())
+	if result.Status != transport.SendDroppedClosed {
+		t.Fatalf("closed status = %v", result.Status)
+	}
+	if got := releases.Load(); got != 3 {
+		t.Fatalf("release callback ran %d times, want 3", got)
+	}
+}
+
+func TestManagerSessionUpIsImmediatelySendable(t *testing.T) {
+	manager := NewManager(Options{UnbufferedEvents: true})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	startResult := make(chan error, 1)
+	go func() {
+		startResult <- manager.Start(context.Background(), transport.DeviceConfig{})
+	}()
+	event := nextEvent(t, manager)
+	if event.Type != transport.EventSessionUp {
+		t.Fatalf("first event = %v, want SessionUp", event.Type)
+	}
+	result := manager.Send(id, transport.NewPacketCopy([]byte{1}))
+	if !result.Accepted() {
+		t.Fatalf("Send immediately after SessionUp = %+v, want accepted", result)
+	}
+	if err := <-startResult; err != nil {
+		t.Fatal(err)
+	}
+	manager.Close()
+}
+
+func TestManagerStartEventFailureRollsBackAndReleases(t *testing.T) {
+	manager := NewManager(Options{UnbufferedEvents: true})
+	first, second := testPeerID(1), testPeerID(2)
+	if err := manager.AddPeer(first, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AddPeer(second, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	startResult := make(chan error, 1)
+	go func() {
+		startResult <- manager.Start(ctx, transport.DeviceConfig{})
+	}()
+	up := nextEvent(t, manager)
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
+	if result := manager.Send(up.PeerID, packet); !result.Accepted() {
+		t.Fatalf("Send after first SessionUp = %+v, want accepted", result)
+	}
+	cancel() // The second unbuffered SessionUp must fail and roll back the run.
+	if err := <-startResult; err != context.Canceled {
+		t.Fatalf("Start error = %v, want context.Canceled", err)
+	}
+	if _, active := manager.Generation(first); active {
+		t.Fatal("first peer remained active after Start rollback")
+	}
+	if _, active := manager.Generation(second); active {
+		t.Fatal("second peer remained active after Start rollback")
+	}
+	packet = transport.NewPacketCopy([]byte{2})
+	if result := manager.Send(first, packet); result.Status != transport.SendDroppedNotRunning {
+		t.Fatalf("Send after rollback = %+v, want not running", result)
+	}
+	deadline := time.Now().Add(time.Second)
+	for releases.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("accepted packet released %d times, want 1", got)
+	}
+	manager.Close()
+}
+
+func TestManagerAddPeerEventFailureRollsBack(t *testing.T) {
+	manager := NewManager(Options{UnbufferedEvents: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := manager.Start(ctx, transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != context.Canceled {
+		t.Fatalf("AddPeer error = %v, want context.Canceled", err)
+	}
+	if _, ok := manager.Generation(id); ok {
+		t.Fatal("failed AddPeer left an active peer")
+	}
+	packet := transport.NewPacketCopy([]byte{1})
+	if result := manager.Send(id, packet); result.Status != transport.SendDroppedUnknownPeer {
+		t.Fatalf("Send to rolled-back peer = %+v, want unknown peer", result)
+	}
+	manager.Close()
+}
+
+func TestManagerSlowPeerDoesNotBlockFastPeer(t *testing.T) {
+	source := NewManager(Options{})
+	destination := NewManager(Options{})
+	slowID, fastID := testPeerID(1), testPeerID(2)
+	remoteSlowID, remoteFastID := testPeerID(3), testPeerID(4)
+	for _, item := range []struct {
+		manager *Manager
+		id      transport.PeerID
+	}{{source, slowID}, {source, fastID}, {destination, remoteSlowID}, {destination, remoteFastID}} {
+		if err := item.manager.AddPeer(item.id, transport.PeerConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := source.LinkPeer(slowID, destination, remoteSlowID); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.LinkPeer(fastID, destination, remoteFastID); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.SetPeerDelay(slowID, 250*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := destination.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { source.Close(); destination.Close() })
+	// Drain destination SessionUp events.
+	nextEvent(t, destination)
+	nextEvent(t, destination)
+
+	source.Send(slowID, transport.NewPacketCopy([]byte{1}))
+	source.Send(fastID, transport.NewPacketCopy([]byte{2}))
+	event := nextEvent(t, destination)
+	if event.PeerID != remoteFastID || event.Packet.Bytes()[0] != 2 {
+		t.Fatalf("slow peer blocked fast peer: peer=%x packet=%v", event.PeerID[0], event.Packet.Bytes())
+	}
+	event.Packet.Release()
+	event = nextEvent(t, destination)
+	if event.PeerID != remoteSlowID {
+		t.Fatalf("unexpected second peer: %x", event.PeerID[0])
+	}
+	event.Packet.Release()
+}
+
+func TestManagerStartStopGenerationsAndRelease(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	for wantGeneration := uint64(1); wantGeneration <= 50; wantGeneration++ {
+		if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		up := nextEvent(t, manager)
+		if up.Type != transport.EventSessionUp || up.Generation != wantGeneration {
+			t.Fatalf("up event = %+v, want generation %d", up, wantGeneration)
+		}
+		if err := manager.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		down := nextEvent(t, manager)
+		if down.Type != transport.EventSessionDown || down.Generation != wantGeneration {
+			t.Fatalf("down event = %+v, want generation %d", down, wantGeneration)
+		}
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerStopReleasesQueuedPacketOnce(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	if err := manager.SetPeerDelay(id, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
+	manager.Send(id, packet)
+	if err := manager.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+	packet.Release()
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times after stale release, want 1", got)
+	}
+	manager.Close()
+}

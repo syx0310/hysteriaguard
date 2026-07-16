@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: MIT */
+
+package transport
+
+import (
+	"bytes"
+	"sync/atomic"
+	"testing"
+)
+
+func TestPacketReleaseIsIdempotent(t *testing.T) {
+	var releases atomic.Int32
+	buffer := make([]byte, PacketHeadroom+4)
+	packet, err := NewPacket(buffer, PacketHeadroom, 4, func() { releases.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(packet.Bytes(), []byte{1, 2, 3, 4})
+	if got := packet.Bytes(); !bytes.Equal(got, []byte{1, 2, 3, 4}) {
+		t.Fatalf("unexpected packet data: %v", got)
+	}
+	if !packet.Release() {
+		t.Fatal("first Release did not own the release")
+	}
+	if packet.Release() {
+		t.Fatal("second Release performed the release again")
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestPacketPoolHeadroomAndBounds(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Copy([]byte{4, 5, 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer, offset := packet.Buffer()
+	if offset != PacketHeadroom {
+		t.Fatalf("headroom = %d, want %d", offset, PacketHeadroom)
+	}
+	if len(buffer) != PacketHeadroom+3 {
+		t.Fatalf("buffer length = %d, want %d", len(buffer), PacketHeadroom+3)
+	}
+	packet.Release()
+	if _, err := pool.Acquire(1281); err == nil {
+		t.Fatal("oversize allocation unexpectedly succeeded")
+	}
+}

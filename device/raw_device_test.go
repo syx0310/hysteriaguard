@@ -1,0 +1,351 @@
+/* SPDX-License-Identifier: MIT */
+
+package device
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/transporttest"
+	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/tun/tuntest"
+)
+
+type rawTestTUN struct {
+	outbound chan []byte
+	inbound  chan []byte
+	events   chan tun.Event
+	closed   chan struct{}
+	batch    int
+	once     sync.Once
+}
+
+type blockingWriteTUN struct {
+	*rawTestTUN
+	writeStarted chan struct{}
+	writeOnce    sync.Once
+}
+
+func (t *blockingWriteTUN) Write(_ [][]byte, _ int) (int, error) {
+	t.writeOnce.Do(func() { close(t.writeStarted) })
+	<-t.closed
+	return 0, os.ErrClosed
+}
+
+func newRawTestTUN(batch int) *rawTestTUN {
+	return &rawTestTUN{
+		outbound: make(chan []byte, 16),
+		inbound:  make(chan []byte, 16),
+		events:   make(chan tun.Event, 16),
+		closed:   make(chan struct{}),
+		batch:    batch,
+	}
+}
+
+func (t *rawTestTUN) File() *os.File { return nil }
+func (t *rawTestTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	select {
+	case <-t.closed:
+		return 0, os.ErrClosed
+	case packet := <-t.outbound:
+		n := copy(bufs[0][offset:], packet)
+		sizes[0] = n
+		return 1, nil
+	}
+}
+func (t *rawTestTUN) Write(bufs [][]byte, offset int) (int, error) {
+	for i, buffer := range bufs {
+		packet := append([]byte(nil), buffer[offset:]...)
+		select {
+		case <-t.closed:
+			return i, os.ErrClosed
+		case t.inbound <- packet:
+		}
+	}
+	return len(bufs), nil
+}
+func (t *rawTestTUN) MTU() (int, error)        { return 1280, nil }
+func (t *rawTestTUN) Name() (string, error)    { return "raw-test", nil }
+func (t *rawTestTUN) Events() <-chan tun.Event { return t.events }
+func (t *rawTestTUN) BatchSize() int           { return t.batch }
+func (t *rawTestTUN) Close() error {
+	t.once.Do(func() {
+		close(t.closed)
+		close(t.events)
+	})
+	return nil
+}
+
+func ipv6Packet(source, destination netip.Addr, payload []byte) []byte {
+	packet := make([]byte, 40+len(payload))
+	packet[0] = 6 << 4
+	binary.BigEndian.PutUint16(packet[4:6], uint16(len(payload)))
+	packet[6] = 59
+	packet[7] = 64
+	sourceBytes := source.As16()
+	destinationBytes := destination.As16()
+	copy(packet[8:24], sourceBytes[:])
+	copy(packet[24:40], destinationBytes[:])
+	copy(packet[40:], payload)
+	return packet
+}
+
+func waitGeneration(t *testing.T, device *RawDevice, id transport.PeerID, want uint64) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if device.generationActive(id, want) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("generation %d did not become active", want)
+}
+
+func receiveRawPacket(t *testing.T, device *rawTestTUN) []byte {
+	t.Helper()
+	select {
+	case packet := <-device.inbound:
+		return packet
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for TUN packet")
+		return nil
+	}
+}
+
+func expectNoRawPacket(t *testing.T, device *rawTestTUN) {
+	t.Helper()
+	select {
+	case packet := <-device.inbound:
+		t.Fatalf("unexpected TUN packet: %x", packet)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func newRawDevicePair(t *testing.T) ([2]*RawDevice, [2]*rawTestTUN, [2]*transporttest.Manager, [2]transport.PeerID) {
+	t.Helper()
+	var devices [2]*RawDevice
+	var tuns [2]*rawTestTUN
+	var managers [2]*transporttest.Manager
+	ids := [2]transport.PeerID{rawPeerID(1), rawPeerID(2)}
+	ipv4 := [2]netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
+	ipv6 := [2]netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")}
+	for i := range devices {
+		tuns[i] = newRawTestTUN(4)
+		managers[i] = transporttest.NewManager(transporttest.Options{})
+		var err error
+		devices[i], err = NewRawDevice(tuns[i], managers[i], NewLogger(LogLevelSilent, ""), RawDeviceConfig{
+			MaxInnerPacketSize: 1500,
+			InboundQueueBytes:  8192,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := i ^ 1
+		if err := devices[i].AddPeer(ids[remote], RawPeerConfig{
+			Transport: transport.PeerConfig{TxQueueBytes: 8192},
+			OutboundRoutes: []netip.Prefix{
+				netip.PrefixFrom(ipv4[remote], 32),
+				netip.PrefixFrom(ipv6[remote], 128),
+			},
+			InboundSources: []netip.Prefix{
+				netip.PrefixFrom(ipv4[remote], 32),
+				netip.PrefixFrom(ipv6[remote], 128),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := managers[0].LinkPeer(ids[1], managers[1], ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := managers[1].LinkPeer(ids[0], managers[0], ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	for i := range devices {
+		if err := devices[i].Up(); err != nil {
+			t.Fatal(err)
+		}
+		waitGeneration(t, devices[i], ids[i^1], 1)
+	}
+	t.Cleanup(func() {
+		devices[0].Close()
+		devices[1].Close()
+	})
+	return devices, tuns, managers, ids
+}
+
+func TestRawDevicePairIPv4AndIPv6(t *testing.T) {
+	_, tuns, _, _ := newRawDevicePair(t)
+	ipv4 := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	tuns[0].outbound <- ipv4
+	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, ipv4) {
+		t.Fatalf("IPv4 packet changed in transit:\n got %x\nwant %x", got, ipv4)
+	}
+	ipv6 := ipv6Packet(netip.MustParseAddr("2001:db8::2"), netip.MustParseAddr("2001:db8::1"), []byte("raw-ipv6"))
+	tuns[1].outbound <- ipv6
+	if got := receiveRawPacket(t, tuns[0]); !bytes.Equal(got, ipv6) {
+		t.Fatalf("IPv6 packet changed in transit:\n got %x\nwant %x", got, ipv6)
+	}
+}
+
+func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
+	devices, tuns, managers, ids := newRawDevicePair(t)
+	valid := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	spoofed := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.9"))
+	var spoofReleases atomic.Int32
+	spoofBuffer := append([]byte(nil), spoofed...)
+	spoofPacket, _ := transport.NewPacket(spoofBuffer, 0, len(spoofBuffer), func() { spoofReleases.Add(1) })
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: spoofPacket})
+	expectNoRawPacket(t, tuns[1])
+	if got := spoofReleases.Load(); got != 1 {
+		t.Fatalf("spoofed packet released %d times, want 1", got)
+	}
+
+	if err := devices[1].Down(); err != nil {
+		t.Fatal(err)
+	}
+	if err := devices[1].Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, devices[1], ids[0], 2)
+	var staleReleases atomic.Int32
+	staleBuffer := append([]byte(nil), valid...)
+	stalePacket, _ := transport.NewPacket(staleBuffer, 0, len(staleBuffer), func() { staleReleases.Add(1) })
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: stalePacket})
+	expectNoRawPacket(t, tuns[1])
+	if got := staleReleases.Load(); got != 1 {
+		t.Fatalf("stale packet released %d times, want 1", got)
+	}
+}
+
+func TestRawDeviceCopiesExactSliceToHeadroomAndReleasesOnce(t *testing.T) {
+	_, tuns, managers, ids := newRawDevicePair(t)
+	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	var releases atomic.Int32
+	buffer := append([]byte(nil), packetBytes...)
+	packet, _ := transport.NewPacket(buffer, 0, len(buffer), func() { releases.Add(1) })
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: packet})
+	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, packetBytes) {
+		t.Fatalf("copied packet changed: got %x want %x", got, packetBytes)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("source packet released %d times, want 1", got)
+	}
+	packet.Release()
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("source packet released %d times after stale release, want 1", got)
+	}
+}
+
+func TestRawDeviceRechecksQueuedPacketGenerationBeforeTUNWrite(t *testing.T) {
+	devices, tuns, managers, ids := newRawDevicePair(t)
+	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
+	copy(buffer[transport.PacketHeadroom:], packetBytes)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { releases.Add(1) })
+
+	// Hold the final writer gate. The dispatcher accepts generation 1 and
+	// queues it, then generation 2 installs before the TUN write is allowed.
+	devices[1].state.Lock()
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: packet})
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 2, Type: transport.EventSessionUp})
+	waitGeneration(t, devices[1], ids[0], 2)
+	devices[1].state.Unlock()
+	expectNoRawPacket(t, tuns[1])
+	deadline := time.Now().Add(time.Second)
+	for releases.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("queued stale packet released %d times, want 1", got)
+	}
+}
+
+func TestRawDeviceStartStopFiftyTimes(t *testing.T) {
+	tunDevice := newRawTestTUN(1)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := rawPeerID(1)
+	if err := device.AddPeer(id, RawPeerConfig{InboundSources: []netip.Prefix{mustPrefix("192.0.2.0/24")}}); err != nil {
+		t.Fatal(err)
+	}
+	for generation := uint64(1); generation <= 50; generation++ {
+		if err := device.Up(); err != nil {
+			t.Fatal(err)
+		}
+		waitGeneration(t, device, id, generation)
+		if err := device.Down(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-device.Wait():
+	case <-time.After(time.Second):
+		t.Fatal("device did not close")
+	}
+}
+
+func TestRawDeviceBatchSizeUsesOnlyTUN(t *testing.T) {
+	tunDevice := newRawTestTUN(7)
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := device.BatchSize(); got != 7 {
+		t.Fatalf("batch size = %d, want TUN batch size 7", got)
+	}
+	device.Close()
+}
+
+func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
+	tunDevice := &blockingWriteTUN{
+		rawTestTUN:   newRawTestTUN(1),
+		writeStarted: make(chan struct{}),
+	}
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := rawPeerID(1)
+	if err := device.AddPeer(id, RawPeerConfig{InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, device, id, 1)
+	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	manager.InjectEvent(transport.Event{PeerID: id, Generation: 1, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
+	select {
+	case <-tunDevice.writeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("TUN write did not start")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- device.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked behind in-flight TUN write")
+	}
+}

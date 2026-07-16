@@ -1,0 +1,582 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Copyright (C) 2026 HysteriaGuard Authors. All Rights Reserved.
+ */
+
+package device
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/tun"
+)
+
+const DefaultRawInboundQueueBytes = 4 << 20
+
+var (
+	ErrRawDeviceClosed = errors.New("raw device is closed")
+	ErrRawPeerExists   = errors.New("raw device peer already exists")
+	ErrRawUnknownPeer  = errors.New("unknown raw device peer")
+	ErrMalformedIP     = errors.New("malformed IP packet")
+)
+
+type RawDeviceConfig struct {
+	MaxInnerPacketSize int
+	InboundQueueBytes  int
+}
+
+type RawPeerConfig struct {
+	Transport      transport.PeerConfig
+	OutboundRoutes []netip.Prefix
+	InboundSources []netip.Prefix
+}
+
+type rawDeviceState uint32
+
+const (
+	rawDeviceDown rawDeviceState = iota
+	rawDeviceUp
+	rawDeviceClosed
+)
+
+// RawDevice routes complete IP packets between TUN and a transport.Manager.
+// It starts no Noise, handshake, encryption, or decryption workers.
+type RawDevice struct {
+	tun       tun.Device
+	transport transport.Manager
+	log       *Logger
+	config    RawDeviceConfig
+	pool      *transport.PacketPool
+	inbound   *rawInboundQueue
+	policies  rawPolicies
+
+	state struct {
+		sync.Mutex
+		value atomic.Uint32
+	}
+	closing  atomic.Bool
+	configMu sync.Mutex
+	peers    map[transport.PeerID]RawPeerConfig
+
+	generationMu sync.RWMutex
+	generations  map[transport.PeerID]uint64
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logger, config RawDeviceConfig) (*RawDevice, error) {
+	if tunDevice == nil {
+		return nil, errors.New("nil TUN device")
+	}
+	if manager == nil {
+		return nil, errors.New("nil transport manager")
+	}
+	if logger == nil {
+		logger = NewLogger(LogLevelSilent, "")
+	}
+	if config.MaxInnerPacketSize == 0 {
+		config.MaxInnerPacketSize = transport.MaxInnerPacketSize
+	}
+	if config.InboundQueueBytes == 0 {
+		config.InboundQueueBytes = DefaultRawInboundQueueBytes
+	}
+	pool, err := transport.NewPacketPool(config.MaxInnerPacketSize)
+	if err != nil {
+		return nil, err
+	}
+	inbound, err := newRawInboundQueue(config.InboundQueueBytes)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	device := &RawDevice{
+		tun:         tunDevice,
+		transport:   manager,
+		log:         logger,
+		config:      config,
+		pool:        pool,
+		inbound:     inbound,
+		peers:       make(map[transport.PeerID]RawPeerConfig),
+		generations: make(map[transport.PeerID]uint64),
+		ctx:         ctx,
+		cancel:      cancel,
+		closed:      make(chan struct{}),
+	}
+	device.state.value.Store(uint32(rawDeviceDown))
+
+	device.wg.Add(4)
+	go device.readTUN()
+	go device.readTUNEvents()
+	go device.readTransportEvents()
+	go device.writeTUN()
+	return device, nil
+}
+
+// BatchSize is deliberately a TUN-only capability. Raw packets never pass
+// through conn.Bind, and each Manager owns its own network batching policy.
+func (d *RawDevice) BatchSize() int {
+	batch := d.tun.BatchSize()
+	if batch < 1 {
+		return 1
+	}
+	return batch
+}
+
+func (d *RawDevice) deviceState() rawDeviceState {
+	return rawDeviceState(d.state.value.Load())
+}
+
+func (d *RawDevice) isClosing() bool {
+	return d.closing.Load() || d.deviceState() == rawDeviceClosed
+}
+
+func (d *RawDevice) Up() error {
+	d.state.Lock()
+	defer d.state.Unlock()
+	if d.closing.Load() {
+		return ErrRawDeviceClosed
+	}
+	switch d.deviceState() {
+	case rawDeviceClosed:
+		return ErrRawDeviceClosed
+	case rawDeviceUp:
+		return nil
+	}
+	d.state.value.Store(uint32(rawDeviceUp))
+	err := d.transport.Start(d.ctx, transport.DeviceConfig{
+		MaxInnerPacketSize: d.config.MaxInnerPacketSize,
+		TUNBatchSize:       d.BatchSize(),
+	})
+	if err != nil {
+		d.state.value.Store(uint32(rawDeviceDown))
+		_ = d.transport.Stop()
+		return err
+	}
+	return nil
+}
+
+func (d *RawDevice) Down() error {
+	d.state.Lock()
+	defer d.state.Unlock()
+	if d.isClosing() {
+		return nil
+	}
+	if d.deviceState() == rawDeviceDown {
+		return nil
+	}
+	d.state.value.Store(uint32(rawDeviceDown))
+	err := d.transport.Stop()
+	d.inbound.drain()
+	return err
+}
+
+func (d *RawDevice) SetMark(mark uint32) error {
+	if d.isClosing() {
+		return ErrRawDeviceClosed
+	}
+	return d.transport.SetMark(mark)
+}
+
+func (d *RawDevice) AddPeer(id transport.PeerID, config RawPeerConfig) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	if d.isClosing() {
+		return ErrRawDeviceClosed
+	}
+	if _, exists := d.peers[id]; exists {
+		return ErrRawPeerExists
+	}
+	// Validate both policy directions before the Manager becomes visible.
+	if _, err := newSourcePolicy(config.InboundSources); err != nil {
+		return err
+	}
+	var validation prefixTable[transport.PeerID]
+	if err := validation.ReplaceValue(id, config.OutboundRoutes); err != nil {
+		return err
+	}
+	if err := d.transport.AddPeer(id, config.Transport); err != nil {
+		return err
+	}
+	if err := d.policies.setPeer(id, config.OutboundRoutes, config.InboundSources); err != nil {
+		_ = d.transport.RemovePeer(id)
+		return err
+	}
+	d.peers[id] = cloneRawPeerConfig(config)
+	return nil
+}
+
+func (d *RawDevice) UpdatePeer(id transport.PeerID, config RawPeerConfig) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	if d.isClosing() {
+		return ErrRawDeviceClosed
+	}
+	old, exists := d.peers[id]
+	if !exists {
+		return ErrRawUnknownPeer
+	}
+	if _, err := newSourcePolicy(config.InboundSources); err != nil {
+		return err
+	}
+	var validation prefixTable[transport.PeerID]
+	if err := validation.ReplaceValue(id, config.OutboundRoutes); err != nil {
+		return err
+	}
+	if err := d.transport.UpdatePeer(id, config.Transport); err != nil {
+		return err
+	}
+	if err := d.policies.setPeer(id, config.OutboundRoutes, config.InboundSources); err != nil {
+		_ = d.transport.UpdatePeer(id, old.Transport)
+		return err
+	}
+	d.peers[id] = cloneRawPeerConfig(config)
+	return nil
+}
+
+func (d *RawDevice) RemovePeer(id transport.PeerID) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	if d.isClosing() {
+		return ErrRawDeviceClosed
+	}
+	if _, exists := d.peers[id]; !exists {
+		return ErrRawUnknownPeer
+	}
+	if err := d.transport.RemovePeer(id); err != nil {
+		return err
+	}
+	d.policies.removePeer(id)
+	d.generationMu.Lock()
+	delete(d.generations, id)
+	d.generationMu.Unlock()
+	delete(d.peers, id)
+	return nil
+}
+
+func (d *RawDevice) SetPeerRoutes(id transport.PeerID, prefixes []netip.Prefix) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	config, exists := d.peers[id]
+	if !exists {
+		return ErrRawUnknownPeer
+	}
+	if d.isClosing() {
+		return ErrRawDeviceClosed
+	}
+	if err := d.policies.setOutbound(id, prefixes); err != nil {
+		return err
+	}
+	config.OutboundRoutes = append([]netip.Prefix(nil), prefixes...)
+	d.peers[id] = config
+	return nil
+}
+
+func (d *RawDevice) SetInboundSourcePolicy(id transport.PeerID, prefixes []netip.Prefix) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+	config, exists := d.peers[id]
+	if !exists {
+		return ErrRawUnknownPeer
+	}
+	if d.isClosing() {
+		return ErrRawDeviceClosed
+	}
+	if err := d.policies.setInbound(id, prefixes); err != nil {
+		return err
+	}
+	config.InboundSources = append([]netip.Prefix(nil), prefixes...)
+	d.peers[id] = config
+	return nil
+}
+
+func cloneRawPeerConfig(config RawPeerConfig) RawPeerConfig {
+	config.OutboundRoutes = append([]netip.Prefix(nil), config.OutboundRoutes...)
+	config.InboundSources = append([]netip.Prefix(nil), config.InboundSources...)
+	return config
+}
+
+func (d *RawDevice) readTUN() {
+	defer d.wg.Done()
+	batchSize := d.BatchSize()
+	packets := make([]*transport.Packet, batchSize)
+	bufs := make([][]byte, batchSize)
+	sizes := make([]int, batchSize)
+
+	for {
+		for i := range packets {
+			packet, err := d.pool.Acquire(d.config.MaxInnerPacketSize)
+			if err != nil {
+				d.log.Errorf("Failed to allocate TUN packet: %v", err)
+				return
+			}
+			packets[i] = packet
+			bufs[i], _ = packet.Buffer()
+		}
+		count, readErr := d.tun.Read(bufs, sizes, transport.PacketHeadroom)
+		if count < 0 || count > batchSize {
+			readErr = fmt.Errorf("TUN returned invalid packet count %d", count)
+			count = 0
+		}
+		for i := 0; i < count; i++ {
+			packet := packets[i]
+			packets[i] = nil
+			if sizes[i] <= 0 || sizes[i] > d.config.MaxInnerPacketSize {
+				packet.Release()
+				continue
+			}
+			if err := packet.Truncate(sizes[i]); err != nil {
+				packet.Release()
+				continue
+			}
+			_, destination, _, err := parseRawIPPacket(packet.Bytes())
+			if err != nil {
+				packet.Release()
+				continue
+			}
+			peerID, ok := d.policies.route(destination)
+			if !ok {
+				packet.Release()
+				continue
+			}
+			d.transport.Send(peerID, packet)
+		}
+		for i := range packets {
+			if packets[i] != nil {
+				packets[i].Release()
+				packets[i] = nil
+			}
+			bufs[i] = nil
+			sizes[i] = 0
+		}
+		if readErr != nil {
+			if errors.Is(readErr, tun.ErrTooManySegments) {
+				continue
+			}
+			if !d.isClosing() && !errors.Is(readErr, os.ErrClosed) {
+				d.log.Errorf("Failed to read packet from TUN device: %v", readErr)
+				go d.Close()
+			}
+			return
+		}
+	}
+}
+
+func (d *RawDevice) readTUNEvents() {
+	defer d.wg.Done()
+	for event := range d.tun.Events() {
+		if event&tun.EventUp != 0 {
+			if err := d.Up(); err != nil && !errors.Is(err, ErrRawDeviceClosed) {
+				d.log.Errorf("Failed to start raw device: %v", err)
+			}
+		}
+		if event&tun.EventDown != 0 {
+			if err := d.Down(); err != nil {
+				d.log.Errorf("Failed to stop raw device: %v", err)
+			}
+		}
+	}
+}
+
+func (d *RawDevice) readTransportEvents() {
+	defer d.wg.Done()
+	for event := range d.transport.Events() {
+		switch event.Type {
+		case transport.EventSessionUp:
+			d.generationMu.Lock()
+			if event.Generation > d.generations[event.PeerID] {
+				d.generations[event.PeerID] = event.Generation
+			}
+			d.generationMu.Unlock()
+		case transport.EventSessionDown:
+			d.generationMu.Lock()
+			if d.generations[event.PeerID] == event.Generation {
+				delete(d.generations, event.PeerID)
+			}
+			d.generationMu.Unlock()
+		case transport.EventPacket:
+			d.acceptTransportPacket(event)
+		}
+	}
+}
+
+func (d *RawDevice) acceptTransportPacket(event transport.Event) {
+	packet := event.Packet
+	if packet == nil {
+		return
+	}
+	if d.isClosing() || d.deviceState() != rawDeviceUp || !d.generationActive(event.PeerID, event.Generation) {
+		packet.Release()
+		return
+	}
+	source, _, length, err := parseRawIPPacket(packet.Bytes())
+	if err != nil || !d.policies.permitsSource(event.PeerID, source) {
+		packet.Release()
+		return
+	}
+	if length > d.config.MaxInnerPacketSize {
+		packet.Release()
+		return
+	}
+	if err := packet.Truncate(length); err != nil {
+		packet.Release()
+		return
+	}
+	if packet.Headroom() != transport.PacketHeadroom {
+		copyPacket, err := d.pool.Copy(packet.Bytes())
+		packet.Release()
+		if err != nil {
+			return
+		}
+		packet = copyPacket
+	}
+	d.inbound.enqueue(rawInboundPacket{
+		peerID:     event.PeerID,
+		generation: event.Generation,
+		packet:     packet,
+	})
+}
+
+func (d *RawDevice) generationActive(id transport.PeerID, generation uint64) bool {
+	d.generationMu.RLock()
+	active := d.generations[id] == generation && generation != 0
+	d.generationMu.RUnlock()
+	return active
+}
+
+func (d *RawDevice) writeTUN() {
+	defer d.wg.Done()
+	batchSize := d.BatchSize()
+	items := make([]rawInboundPacket, 0, batchSize)
+	bufs := make([][]byte, 0, batchSize)
+	for {
+		item, ok := d.inbound.dequeue(d.ctx)
+		if !ok {
+			return
+		}
+		items = append(items, item)
+		for len(items) < batchSize {
+			item, ok = d.inbound.tryDequeue()
+			if !ok {
+				break
+			}
+			items = append(items, item)
+		}
+
+		// Serialize the final generation check and write against Down/Up and
+		// SessionUp/Down changes. Thus an old packet can finish before a new
+		// generation installs, but can never leak after it installs.
+		d.state.Lock()
+		d.generationMu.RLock()
+		writeItems := items[:0]
+		if !d.closing.Load() && d.deviceState() == rawDeviceUp {
+			for _, item := range items {
+				if d.generations[item.peerID] == item.generation && item.generation != 0 {
+					writeItems = append(writeItems, item)
+				} else {
+					item.packet.Release()
+				}
+			}
+		} else {
+			for _, item := range items {
+				item.packet.Release()
+			}
+		}
+		for _, item := range writeItems {
+			buffer, offset := item.packet.Buffer()
+			if offset != transport.PacketHeadroom {
+				panic("raw packet reached TUN writer without required headroom")
+			}
+			bufs = append(bufs, buffer)
+		}
+		var err error
+		if len(bufs) != 0 {
+			_, err = d.tun.Write(bufs, transport.PacketHeadroom)
+		}
+		if err != nil && !d.isClosing() && !errors.Is(err, os.ErrClosed) {
+			d.log.Errorf("Failed to write raw packet to TUN device: %v", err)
+		}
+		for _, item := range writeItems {
+			item.packet.Release()
+		}
+		d.generationMu.RUnlock()
+		d.state.Unlock()
+		items = items[:0]
+		bufs = bufs[:0]
+	}
+}
+
+func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int, err error) {
+	if len(packet) == 0 {
+		return source, destination, 0, ErrMalformedIP
+	}
+	switch packet[0] >> 4 {
+	case 4:
+		if len(packet) < 20 {
+			return source, destination, 0, ErrMalformedIP
+		}
+		headerLength := int(packet[0]&0xf) * 4
+		length = int(binary.BigEndian.Uint16(packet[2:4]))
+		if headerLength < 20 || length < headerLength || length > len(packet) {
+			return source, destination, 0, ErrMalformedIP
+		}
+		source = netip.AddrFrom4([4]byte(packet[12:16]))
+		destination = netip.AddrFrom4([4]byte(packet[16:20]))
+		return source, destination, length, nil
+	case 6:
+		if len(packet) < 40 {
+			return source, destination, 0, ErrMalformedIP
+		}
+		length = 40 + int(binary.BigEndian.Uint16(packet[4:6]))
+		if length < 40 || length > len(packet) {
+			return source, destination, 0, ErrMalformedIP
+		}
+		source = netip.AddrFrom16([16]byte(packet[8:24]))
+		destination = netip.AddrFrom16([16]byte(packet[24:40]))
+		return source, destination, length, nil
+	default:
+		return source, destination, 0, ErrMalformedIP
+	}
+}
+
+func (d *RawDevice) Close() error {
+	var closeErr error
+	d.closeOnce.Do(func() {
+		// TUN Write may block while holding the final write/state gate. Mark
+		// closing first and close TUN before waiting on that gate so Close can
+		// always unblock an in-flight write.
+		d.closing.Store(true)
+		if err := d.tun.Close(); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+		if err := d.transport.Stop(); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+		if err := d.transport.Close(); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+		d.cancel()
+		d.inbound.close()
+		d.configMu.Lock()
+		d.state.Lock()
+		d.state.value.Store(uint32(rawDeviceClosed))
+		d.state.Unlock()
+		d.configMu.Unlock()
+		d.wg.Wait()
+		close(d.closed)
+	})
+	return closeErr
+}
+
+func (d *RawDevice) Wait() <-chan struct{} { return d.closed }

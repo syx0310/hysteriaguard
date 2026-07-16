@@ -1,0 +1,112 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Copyright (C) 2026 HysteriaGuard Authors. All Rights Reserved.
+ */
+
+// Package transport defines the peer-aware raw IP packet boundary used by the
+// device. Implementations carry complete IP packets and must not add WireGuard
+// wire messages around them.
+package transport
+
+import (
+	"context"
+	"errors"
+)
+
+const (
+	// PacketHeadroom is memory-only space reserved for TUN GSO/GRO metadata.
+	// It is never transmitted on the wire.
+	PacketHeadroom = 16
+
+	// MaxInnerPacketSize is the largest non-jumbogram IP packet accepted by the
+	// transport boundary.
+	MaxInnerPacketSize = 65535
+
+	DefaultPeerQueueBytes = 4 << 20
+)
+
+var (
+	ErrClosed      = errors.New("transport is closed")
+	ErrNotRunning  = errors.New("transport is not running")
+	ErrPeerExists  = errors.New("transport peer already exists")
+	ErrUnknownPeer = errors.New("unknown transport peer")
+	ErrNilPacket   = errors.New("nil transport packet")
+)
+
+// PeerID is a stable transport identity. Authentication implementations are
+// responsible for deriving it from verified credentials.
+type PeerID [32]byte
+
+// DeviceConfig contains protocol-neutral limits supplied when a manager run
+// starts. A Manager must copy the configuration before Start returns.
+type DeviceConfig struct {
+	MaxInnerPacketSize int
+	TUNBatchSize       int
+}
+
+// PeerConfig contains limits common to all transport implementations.
+type PeerConfig struct {
+	TxQueueBytes int
+}
+
+func (c PeerConfig) QueueBytes() int {
+	if c.TxQueueBytes > 0 {
+		return c.TxQueueBytes
+	}
+	return DefaultPeerQueueBytes
+}
+
+type SendStatus uint8
+
+const (
+	SendAccepted SendStatus = iota
+	SendDroppedNotRunning
+	SendDroppedUnknownPeer
+	SendDroppedQueueFull
+	SendDroppedClosed
+)
+
+// SendResult reports the synchronous queueing decision. Send always transfers
+// ownership of the packet to the Manager, regardless of this result.
+type SendResult struct {
+	Status         SendStatus
+	DroppedPackets int
+	DroppedBytes   int
+	Err            error
+}
+
+func (r SendResult) Accepted() bool { return r.Status == SendAccepted }
+
+type EventType uint8
+
+const (
+	EventSessionUp EventType = iota + 1
+	EventSessionDown
+	EventPacket
+	EventPathMTUChanged
+)
+
+// EventPacket transfers ownership of Packet to the event consumer. Packet is
+// nil for all other event types.
+type Event struct {
+	PeerID     PeerID
+	Generation uint64
+	Type       EventType
+	Packet     *Packet
+	InnerMTU   int
+	Err        error
+}
+
+// Manager owns raw packet transport sessions. Start and Stop are reusable;
+// Close is terminal and must close Events after all producers have exited.
+type Manager interface {
+	Start(context.Context, DeviceConfig) error
+	Stop() error
+	AddPeer(PeerID, PeerConfig) error
+	UpdatePeer(PeerID, PeerConfig) error
+	RemovePeer(PeerID) error
+	Send(PeerID, *Packet) SendResult
+	Events() <-chan Event
+	SetMark(uint32) error
+	Close() error
+}
