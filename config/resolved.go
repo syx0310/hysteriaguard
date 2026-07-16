@@ -238,6 +238,7 @@ type ResolvedTransport struct {
 	queueBytes                    int
 	inboundQueueBytes             int
 	maxCapsuleBytes               int
+	maxCapsuleStateBytes          int
 	maxUnauthenticatedConnections int
 	authAttemptsPerSecond         int
 	authBurst                     int
@@ -257,6 +258,7 @@ func (t ResolvedTransport) IgnoreClientBandwidth() bool     { return t.ignoreCli
 func (t ResolvedTransport) QueueBytes() int                 { return t.queueBytes }
 func (t ResolvedTransport) InboundQueueBytes() int          { return t.inboundQueueBytes }
 func (t ResolvedTransport) MaxCapsuleBytes() int            { return t.maxCapsuleBytes }
+func (t ResolvedTransport) MaxCapsuleStateBytes() int       { return t.maxCapsuleStateBytes }
 func (t ResolvedTransport) MaxUnauthenticatedConnections() int {
 	return t.maxUnauthenticatedConnections
 }
@@ -752,6 +754,7 @@ func resolvedTransport(config TransportConfig) ResolvedTransport {
 		queueBytes:                    config.QueueBytes,
 		inboundQueueBytes:             config.InboundQueueBytes,
 		maxCapsuleBytes:               config.MaxCapsuleBytes,
+		maxCapsuleStateBytes:          config.MaxCapsuleStateBytes,
 		maxUnauthenticatedConnections: config.MaxUnauthenticatedConnections,
 		authAttemptsPerSecond:         config.AuthAttemptsPerSecond,
 		authBurst:                     config.AuthBurst,

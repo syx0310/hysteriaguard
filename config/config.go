@@ -34,6 +34,7 @@ const (
 	MaxConfigSize                  = 1 << 20
 	DefaultQueueBytes              = 4 << 20
 	DefaultMaxCapsuleBytes         = 64 << 10
+	DefaultMaxCapsuleStateBytes    = 256 << 10
 	DefaultMaxUnauthenticatedConns = 256
 	DefaultAuthAttemptsPerSecond   = 128
 	DefaultAuthBurst               = 256
@@ -46,12 +47,13 @@ const (
 	MaxMTU                         = session.AbsoluteMaxPacketBytes
 	MaxQueueBytes                  = 64 << 20
 	// MaxTotalPeerQueueBytes bounds aggregate peer-owned TX backing storage.
-	MaxTotalPeerQueueBytes        = 256 << 20
-	MaxConfiguredCapsuleBytes     = 1 << 20
-	MaxUnauthenticatedConnections = 4096
-	MaxAuthAttemptsPerSecond      = 100_000
-	MaxAuthBurst                  = 100_000
-	MaxSocketBufferBytes          = 64 << 20
+	MaxTotalPeerQueueBytes         = 256 << 20
+	MaxConfiguredCapsuleBytes      = 1 << 20
+	MaxConfiguredCapsuleStateBytes = connectip.AbsoluteMaxCapsuleStateBytes
+	MaxUnauthenticatedConnections  = 4096
+	MaxAuthAttemptsPerSecond       = 100_000
+	MaxAuthBurst                   = 100_000
+	MaxSocketBufferBytes           = 64 << 20
 )
 
 type Role string
@@ -102,6 +104,7 @@ type TransportConfig struct {
 	QueueBytes                    int      `toml:"QueueBytes,omitempty"`
 	InboundQueueBytes             int      `toml:"InboundQueueBytes,omitempty"`
 	MaxCapsuleBytes               int      `toml:"MaxCapsuleBytes,omitempty"`
+	MaxCapsuleStateBytes          int      `toml:"MaxCapsuleStateBytes,omitempty"`
 	MaxUnauthenticatedConnections int      `toml:"MaxUnauthenticatedConnections,omitempty"`
 	AuthAttemptsPerSecond         int      `toml:"AuthAttemptsPerSecond,omitempty"`
 	AuthBurst                     int      `toml:"AuthBurst,omitempty"`
@@ -326,6 +329,9 @@ func (t *TransportConfig) normalizeAndValidate(mtu int) error {
 	if t.MaxCapsuleBytes == 0 {
 		t.MaxCapsuleBytes = DefaultMaxCapsuleBytes
 	}
+	if t.MaxCapsuleStateBytes == 0 {
+		t.MaxCapsuleStateBytes = DefaultMaxCapsuleStateBytes
+	}
 	if t.MaxUnauthenticatedConnections == 0 {
 		t.MaxUnauthenticatedConnections = DefaultMaxUnauthenticatedConns
 	}
@@ -338,7 +344,7 @@ func (t *TransportConfig) normalizeAndValidate(mtu int) error {
 	if t.ConnectIPPath == "" {
 		t.ConnectIPPath = DefaultConnectIPPath
 	}
-	if t.QueueBytes <= 0 || t.InboundQueueBytes <= 0 || t.MaxCapsuleBytes <= 0 ||
+	if t.QueueBytes <= 0 || t.InboundQueueBytes <= 0 || t.MaxCapsuleBytes <= 0 || t.MaxCapsuleStateBytes <= 0 ||
 		t.MaxUnauthenticatedConnections <= 0 || t.AuthAttemptsPerSecond <= 0 || t.AuthBurst <= 0 ||
 		t.SocketReceiveBytes < 0 || t.SocketSendBytes < 0 {
 		return errors.New("Transport queue, capsule, connection, and authentication limits must be positive")
@@ -351,6 +357,9 @@ func (t *TransportConfig) normalizeAndValidate(mtu int) error {
 	}
 	if t.MaxCapsuleBytes > MaxConfiguredCapsuleBytes {
 		return fmt.Errorf("Transport.MaxCapsuleBytes must not exceed %d", MaxConfiguredCapsuleBytes)
+	}
+	if t.MaxCapsuleStateBytes > MaxConfiguredCapsuleStateBytes {
+		return fmt.Errorf("Transport.MaxCapsuleStateBytes must not exceed %d", MaxConfiguredCapsuleStateBytes)
 	}
 	if t.MaxUnauthenticatedConnections > MaxUnauthenticatedConnections {
 		return fmt.Errorf("Transport.MaxUnauthenticatedConnections must not exceed %d", MaxUnauthenticatedConnections)

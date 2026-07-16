@@ -533,6 +533,7 @@ IgnoreClientBandwidth = true
 QueueBytes = 65536
 InboundQueueBytes = 131072
 MaxCapsuleBytes = 32768
+MaxCapsuleStateBytes = 524288
 MaxUnauthenticatedConnections = 12
 AuthAttemptsPerSecond = 7
 AuthBurst = 9
@@ -582,7 +583,7 @@ MaxRx = "40 Mbps"
 	}
 	transport := resolved.Transport()
 	if !transport.DisableKeepAlive() || transport.KeepAlive() != 0 || !transport.IgnoreClientBandwidth() ||
-		transport.InboundQueueBytes() != 131072 || transport.MaxUnauthenticatedConnections() != 12 ||
+		transport.InboundQueueBytes() != 131072 || transport.MaxCapsuleStateBytes() != 524288 || transport.MaxUnauthenticatedConnections() != 12 ||
 		transport.AuthAttemptsPerSecond() != 7 || transport.AuthBurst() != 9 || transport.ConnectIPPath() != "/custom/connect-ip/" ||
 		transport.MetricsListenAddress() != "127.0.0.1:9090" {
 		t.Fatalf("unexpected resolved transport: %+v", transport)
@@ -595,6 +596,15 @@ MaxRx = "40 Mbps"
 	}
 	if changedResolved.Fingerprint() == resolved.Fingerprint() {
 		t.Fatal("metrics listen address did not change the resolved fingerprint")
+	}
+	changedState := cloneConfig(roundTrip)
+	changedState.Transport.MaxCapsuleStateBytes++
+	changedStateResolved, err := Resolve(&changedState, ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changedStateResolved.Fingerprint() == resolved.Fingerprint() {
+		t.Fatal("capsule state limit did not change the resolved fingerprint")
 	}
 	peer := resolved.Peers()[0]
 	if len(peer.AssignedToPeer()) != 1 || len(peer.AssignedByPeer()) != 1 || len(peer.RoutesToPeer()) != 1 ||
@@ -641,6 +651,7 @@ func TestSchemaEnforcesImplementationResourceCeilings(t *testing.T) {
 		"queue":                func(c *Config) { c.Transport.QueueBytes = MaxQueueBytes + 1 },
 		"inbound queue":        func(c *Config) { c.Transport.InboundQueueBytes = MaxQueueBytes + 1 },
 		"capsule":              func(c *Config) { c.Transport.MaxCapsuleBytes = MaxConfiguredCapsuleBytes + 1 },
+		"capsule state":        func(c *Config) { c.Transport.MaxCapsuleStateBytes = MaxConfiguredCapsuleStateBytes + 1 },
 		"unauthenticated":      func(c *Config) { c.Transport.MaxUnauthenticatedConnections = MaxUnauthenticatedConnections + 1 },
 		"authentication rate":  func(c *Config) { c.Transport.AuthAttemptsPerSecond = MaxAuthAttemptsPerSecond + 1 },
 		"authentication burst": func(c *Config) { c.Transport.AuthBurst = MaxAuthBurst + 1 },

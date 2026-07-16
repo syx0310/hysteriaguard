@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
 
 func TestRuntimeContractInterfaceAddresses(t *testing.T) {
@@ -166,5 +168,31 @@ func TestMetricsListenAddressValidation(t *testing.T) {
 	unknown := strings.Replace(minimalConfig(), "[[Peer]]", "[Transport]\nMetricsAddress = \"127.0.0.1:9090\"\n\n[[Peer]]", 1)
 	if _, err := Load([]byte(unknown)); err == nil {
 		t.Fatalf("unknown metrics field error = %v", err)
+	}
+}
+
+func TestCapsuleStateLimitDefaultsAndBounds(t *testing.T) {
+	if DefaultMaxCapsuleStateBytes != connectip.DefaultCapsuleLimits().MaxStateBytes {
+		t.Fatalf("config and CONNECT-IP capsule state defaults diverged")
+	}
+	config := twoDialPeerConfig()
+	config.Transport.MaxCapsuleStateBytes = 0
+	if err := config.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	if config.Transport.MaxCapsuleStateBytes != DefaultMaxCapsuleStateBytes {
+		t.Fatalf("default capsule state limit = %d", config.Transport.MaxCapsuleStateBytes)
+	}
+	config.Transport.MaxCapsuleStateBytes = -1
+	if err := config.NormalizeAndValidate(); err == nil {
+		t.Fatal("negative capsule state limit was accepted")
+	}
+	config.Transport.MaxCapsuleStateBytes = MaxConfiguredCapsuleStateBytes
+	if err := config.NormalizeAndValidate(); err != nil {
+		t.Fatalf("maximum capsule state limit rejected: %v", err)
+	}
+	config.Transport.MaxCapsuleStateBytes++
+	if err := config.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "MaxCapsuleStateBytes") {
+		t.Fatalf("oversize capsule state limit error = %v", err)
 	}
 }
