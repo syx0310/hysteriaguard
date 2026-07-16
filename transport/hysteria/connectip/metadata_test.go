@@ -120,6 +120,50 @@ func TestRequestMetadataLimits(t *testing.T) {
 	}
 }
 
+func TestMetadataLimitsAbsoluteBounds(t *testing.T) {
+	maximum := MetadataLimits{
+		MaxAuthBytes:      AbsoluteMaxAuthBytes,
+		MaxPaddingBytes:   AbsoluteMaxPaddingBytes,
+		MaxSessionMarkers: AbsoluteMaxSessionMarkers,
+	}
+	if err := maximum.Validate(); err != nil {
+		t.Fatalf("absolute metadata limits rejected: %v", err)
+	}
+	for name, limits := range map[string]MetadataLimits{
+		"auth":    {MaxAuthBytes: AbsoluteMaxAuthBytes + 1, MaxSessionMarkers: 1},
+		"padding": {MaxPaddingBytes: AbsoluteMaxPaddingBytes + 1, MaxSessionMarkers: 1},
+		"markers": {MaxSessionMarkers: AbsoluteMaxSessionMarkers + 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := limits.Validate(); !errors.Is(err, ErrLimitExceeded) {
+				t.Fatalf("Validate() error = %v, want ErrLimitExceeded", err)
+			}
+		})
+	}
+	if _, err := NewSessionMarkerSet(AbsoluteMaxSessionMarkers); err != nil {
+		t.Fatalf("absolute marker set limit rejected: %v", err)
+	}
+	if _, err := NewSessionMarkerSet(AbsoluteMaxSessionMarkers + 1); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("oversized marker set error = %v, want ErrLimitExceeded", err)
+	}
+}
+
+func FuzzMetadataLimitsValidate(f *testing.F) {
+	f.Add(0, 0, 1)
+	f.Add(AbsoluteMaxAuthBytes, AbsoluteMaxPaddingBytes, AbsoluteMaxSessionMarkers)
+	f.Add(AbsoluteMaxAuthBytes+1, AbsoluteMaxPaddingBytes+1, AbsoluteMaxSessionMarkers+1)
+	f.Add(-1, -1, -1)
+	f.Fuzz(func(t *testing.T, auth, padding, markers int) {
+		limits := MetadataLimits{MaxAuthBytes: auth, MaxPaddingBytes: padding, MaxSessionMarkers: markers}
+		err := limits.Validate()
+		valid := auth >= 0 && auth <= AbsoluteMaxAuthBytes && padding >= 0 && padding <= AbsoluteMaxPaddingBytes &&
+			markers > 0 && markers <= AbsoluteMaxSessionMarkers
+		if (err == nil) != valid {
+			t.Fatalf("Validate() error = %v, valid = %t, limits = %#v", err, valid, limits)
+		}
+	})
+}
+
 func TestUnpinnedAuthorityStillRequiresRequestAuthority(t *testing.T) {
 	header, err := BuildRequestHeaders(AuthRequest{PeerID: testPeerID()}, CurrentVersion, DefaultMetadataLimits())
 	if err != nil {

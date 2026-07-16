@@ -67,6 +67,18 @@ type CapsuleLimits struct {
 	MaxUnknownPayload     int
 }
 
+// Absolute capsule limits bound decoder allocations and retained state for
+// callers that construct CapsuleLimits directly.
+const (
+	AbsoluteMaxCapsulePayloadBytes        = 1 << 20
+	AbsoluteMaxAssignedAddresses          = 4096
+	AbsoluteMaxRequestedAddresses         = 4096
+	AbsoluteMaxRoutes                     = 4096
+	AbsoluteMaxRequestIDs                 = 16 << 10
+	AbsoluteMaxCapsuleStateBytes          = 4 << 20
+	AbsoluteMaxUnknownCapsulePayloadBytes = 64 << 10
+)
+
 func DefaultCapsuleLimits() CapsuleLimits {
 	return CapsuleLimits{
 		MaxPayloadBytes:       64 << 10,
@@ -79,10 +91,16 @@ func DefaultCapsuleLimits() CapsuleLimits {
 	}
 }
 
-func (l CapsuleLimits) validate() error {
+func (l CapsuleLimits) Validate() error {
 	if l.MaxPayloadBytes < 0 || l.MaxAssignedAddresses < 0 || l.MaxRequestedAddresses < 0 ||
 		l.MaxRoutes < 0 || l.MaxRequestIDs < 0 || l.MaxStateBytes < 0 || l.MaxUnknownPayload < 0 ||
-		l.MaxUnknownPayload > l.MaxPayloadBytes {
+		l.MaxUnknownPayload > l.MaxPayloadBytes ||
+		l.MaxPayloadBytes > AbsoluteMaxCapsulePayloadBytes ||
+		l.MaxAssignedAddresses > AbsoluteMaxAssignedAddresses ||
+		l.MaxRequestedAddresses > AbsoluteMaxRequestedAddresses ||
+		l.MaxRoutes > AbsoluteMaxRoutes || l.MaxRequestIDs > AbsoluteMaxRequestIDs ||
+		l.MaxStateBytes > AbsoluteMaxCapsuleStateBytes ||
+		l.MaxUnknownPayload > AbsoluteMaxUnknownCapsulePayloadBytes {
 		return fmt.Errorf("%w: invalid capsule limits", ErrLimitExceeded)
 	}
 	return nil
@@ -91,7 +109,7 @@ func (l CapsuleLimits) validate() error {
 // ParseCapsule parses one capsule and returns the number of consumed bytes.
 // It checks the declared payload length before allocating entry slices.
 func ParseCapsule(data []byte, limits CapsuleLimits) (Capsule, int, error) {
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, 0, err
 	}
 	typ, tn, err := parseVarint(data)
@@ -144,7 +162,7 @@ func MarshalCapsule(c Capsule, limits CapsuleLimits) ([]byte, error) {
 	if c == nil {
 		return nil, fmt.Errorf("%w: nil capsule", ErrMalformed)
 	}
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
 	payload, err := appendCapsulePayload(nil, c, limits)
@@ -397,7 +415,7 @@ func NewDecoder(r io.Reader, limits CapsuleLimits) (*Decoder, error) {
 	if r == nil {
 		return nil, fmt.Errorf("%w: nil capsule reader", ErrMalformed)
 	}
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
 	return &Decoder{r: r, limits: limits}, nil
@@ -431,7 +449,7 @@ func NewEncoder(w io.Writer, limits CapsuleLimits) (*Encoder, error) {
 	if w == nil {
 		return nil, fmt.Errorf("%w: nil capsule writer", ErrMalformed)
 	}
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
 	return &Encoder{w: w, limits: limits}, nil

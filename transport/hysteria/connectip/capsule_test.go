@@ -142,6 +142,84 @@ func TestCapsuleLimitsCheckedBeforeAllocation(t *testing.T) {
 	}
 }
 
+func TestCapsuleLimitsAbsoluteBounds(t *testing.T) {
+	maximum := CapsuleLimits{
+		MaxPayloadBytes:       AbsoluteMaxCapsulePayloadBytes,
+		MaxAssignedAddresses:  AbsoluteMaxAssignedAddresses,
+		MaxRequestedAddresses: AbsoluteMaxRequestedAddresses,
+		MaxRoutes:             AbsoluteMaxRoutes,
+		MaxRequestIDs:         AbsoluteMaxRequestIDs,
+		MaxStateBytes:         AbsoluteMaxCapsuleStateBytes,
+		MaxUnknownPayload:     AbsoluteMaxUnknownCapsulePayloadBytes,
+	}
+	if err := maximum.Validate(); err != nil {
+		t.Fatalf("absolute capsule limits rejected: %v", err)
+	}
+	tests := map[string]func(*CapsuleLimits){
+		"payload":             func(l *CapsuleLimits) { l.MaxPayloadBytes = AbsoluteMaxCapsulePayloadBytes + 1 },
+		"assigned addresses":  func(l *CapsuleLimits) { l.MaxAssignedAddresses = AbsoluteMaxAssignedAddresses + 1 },
+		"requested addresses": func(l *CapsuleLimits) { l.MaxRequestedAddresses = AbsoluteMaxRequestedAddresses + 1 },
+		"routes":              func(l *CapsuleLimits) { l.MaxRoutes = AbsoluteMaxRoutes + 1 },
+		"request IDs":         func(l *CapsuleLimits) { l.MaxRequestIDs = AbsoluteMaxRequestIDs + 1 },
+		"state":               func(l *CapsuleLimits) { l.MaxStateBytes = AbsoluteMaxCapsuleStateBytes + 1 },
+		"unknown payload":     func(l *CapsuleLimits) { l.MaxUnknownPayload = AbsoluteMaxUnknownCapsulePayloadBytes + 1 },
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			limits := maximum
+			mutate(&limits)
+			if err := limits.Validate(); !errors.Is(err, ErrLimitExceeded) {
+				t.Fatalf("Validate() error = %v, want ErrLimitExceeded", err)
+			}
+		})
+	}
+}
+
+func TestCapsulePolicyAbsoluteBounds(t *testing.T) {
+	limits := DefaultCapsuleLimits()
+	tests := map[string]CapsulePolicy{
+		"assigned prefixes":  {AssignedPrefixCeiling: make([]netip.Prefix, AbsoluteMaxAssignedAddresses+1)},
+		"requested prefixes": {RequestedPrefixCeiling: make([]netip.Prefix, AbsoluteMaxRequestedAddresses+1)},
+		"routes":             {RouteCeiling: make([]Route, AbsoluteMaxRoutes+1)},
+	}
+	for name, policy := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NewCapsuleState(limits, policy); !errors.Is(err, ErrLimitExceeded) {
+				t.Fatalf("NewCapsuleState() error = %v, want ErrLimitExceeded", err)
+			}
+		})
+	}
+}
+
+func FuzzCapsuleLimitsValidate(f *testing.F) {
+	defaults := DefaultCapsuleLimits()
+	f.Add(defaults.MaxPayloadBytes, defaults.MaxAssignedAddresses, defaults.MaxRequestedAddresses, defaults.MaxRoutes, defaults.MaxRequestIDs, defaults.MaxStateBytes, defaults.MaxUnknownPayload)
+	f.Add(AbsoluteMaxCapsulePayloadBytes, AbsoluteMaxAssignedAddresses, AbsoluteMaxRequestedAddresses, AbsoluteMaxRoutes, AbsoluteMaxRequestIDs, AbsoluteMaxCapsuleStateBytes, AbsoluteMaxUnknownCapsulePayloadBytes)
+	f.Add(AbsoluteMaxCapsulePayloadBytes+1, AbsoluteMaxAssignedAddresses+1, AbsoluteMaxRequestedAddresses+1, AbsoluteMaxRoutes+1, AbsoluteMaxRequestIDs+1, AbsoluteMaxCapsuleStateBytes+1, AbsoluteMaxUnknownCapsulePayloadBytes+1)
+	f.Add(-1, -1, -1, -1, -1, -1, -1)
+	f.Fuzz(func(t *testing.T, payload, assigned, requested, routes, requestIDs, state, unknown int) {
+		limits := CapsuleLimits{
+			MaxPayloadBytes:       payload,
+			MaxAssignedAddresses:  assigned,
+			MaxRequestedAddresses: requested,
+			MaxRoutes:             routes,
+			MaxRequestIDs:         requestIDs,
+			MaxStateBytes:         state,
+			MaxUnknownPayload:     unknown,
+		}
+		err := limits.Validate()
+		valid := payload >= 0 && payload <= AbsoluteMaxCapsulePayloadBytes &&
+			assigned >= 0 && assigned <= AbsoluteMaxAssignedAddresses &&
+			requested >= 0 && requested <= AbsoluteMaxRequestedAddresses &&
+			routes >= 0 && routes <= AbsoluteMaxRoutes && requestIDs >= 0 && requestIDs <= AbsoluteMaxRequestIDs &&
+			state >= 0 && state <= AbsoluteMaxCapsuleStateBytes && unknown >= 0 &&
+			unknown <= AbsoluteMaxUnknownCapsulePayloadBytes && unknown <= payload
+		if (err == nil) != valid {
+			t.Fatalf("Validate() error = %v, valid = %t, limits = %#v", err, valid, limits)
+		}
+	})
+}
+
 func TestCapsuleRejectsTypedNil(t *testing.T) {
 	limits := DefaultCapsuleLimits()
 	for _, capsule := range []Capsule{

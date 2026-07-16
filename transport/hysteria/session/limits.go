@@ -2,7 +2,6 @@ package session
 
 import (
 	"fmt"
-	"io"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
@@ -15,6 +14,18 @@ const (
 	DefaultMaxPendingSessions           = 64
 	DefaultMaxPendingCapsules           = 16
 	DefaultMaxConcurrentAuthentications = 64
+)
+
+// Absolute limits bound allocations even when callers construct Limits
+// directly instead of going through the configuration package.
+const (
+	AbsoluteMaxDatagramBytes             = connectip.DefaultMaxIPDatagramBytes
+	AbsoluteMaxPacketBytes               = AbsoluteMaxDatagramBytes - 1
+	AbsoluteMaxIPv6ExtensionHeaders      = 64
+	AbsoluteMaxHeaderBytes               = 64 << 10
+	AbsoluteMaxPendingSessions           = 1024
+	AbsoluteMaxPendingCapsules           = 64
+	AbsoluteMaxConcurrentAuthentications = 1024
 )
 
 // Limits contains fail-safe allocation and parser bounds. A completely zero
@@ -53,11 +64,16 @@ func (l Limits) Validate() error {
 	if l.MaxIPv6ExtensionHeaders < 0 || l.MaxHeaderBytes <= 0 || l.MaxPendingSessions <= 0 || l.MaxPendingCapsules <= 0 || l.MaxConcurrentAuthentications <= 0 {
 		return fmt.Errorf("session limits: non-positive parser or queue bound")
 	}
-	// The CONNECT-IP codecs own validation of their nested limits.
-	if _, err := connectip.BuildRequestHeaders(connectip.AuthRequest{}, connectip.CurrentVersion, l.Metadata); err != nil {
+	if l.MaxDatagramBytes > AbsoluteMaxDatagramBytes || l.MaxPacketBytes > AbsoluteMaxPacketBytes ||
+		l.MaxIPv6ExtensionHeaders > AbsoluteMaxIPv6ExtensionHeaders || l.MaxHeaderBytes > AbsoluteMaxHeaderBytes ||
+		l.MaxPendingSessions > AbsoluteMaxPendingSessions || l.MaxPendingCapsules > AbsoluteMaxPendingCapsules ||
+		l.MaxConcurrentAuthentications > AbsoluteMaxConcurrentAuthentications {
+		return fmt.Errorf("session limits: parser or queue bound exceeds the implementation maximum")
+	}
+	if err := l.Metadata.Validate(); err != nil {
 		return fmt.Errorf("session limits: metadata: %w", err)
 	}
-	if _, err := connectip.NewEncoder(io.Discard, l.Capsule); err != nil {
+	if err := l.Capsule.Validate(); err != nil {
 		return fmt.Errorf("session limits: capsule: %w", err)
 	}
 	return nil

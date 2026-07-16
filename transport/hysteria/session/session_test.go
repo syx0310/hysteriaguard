@@ -33,6 +33,17 @@ func TestLimits(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("exact Context ID boundary rejected: %v", err)
 	}
+	absolute := DefaultLimits()
+	absolute.MaxDatagramBytes = AbsoluteMaxDatagramBytes
+	absolute.MaxPacketBytes = AbsoluteMaxPacketBytes
+	absolute.MaxIPv6ExtensionHeaders = AbsoluteMaxIPv6ExtensionHeaders
+	absolute.MaxHeaderBytes = AbsoluteMaxHeaderBytes
+	absolute.MaxPendingSessions = AbsoluteMaxPendingSessions
+	absolute.MaxPendingCapsules = AbsoluteMaxPendingCapsules
+	absolute.MaxConcurrentAuthentications = AbsoluteMaxConcurrentAuthentications
+	if err := absolute.Validate(); err != nil {
+		t.Fatalf("absolute session limits rejected: %v", err)
+	}
 
 	tests := []struct {
 		name   string
@@ -47,6 +58,14 @@ func TestLimits(t *testing.T) {
 		{"zero authentication concurrency", func(l *Limits) { l.MaxConcurrentAuthentications = 0 }},
 		{"invalid metadata", func(l *Limits) { l.Metadata.MaxSessionMarkers = 0 }},
 		{"invalid capsules", func(l *Limits) { l.Capsule.MaxUnknownPayload = l.Capsule.MaxPayloadBytes + 1 }},
+		{"datagram absolute maximum", func(l *Limits) { l.MaxDatagramBytes = AbsoluteMaxDatagramBytes + 1 }},
+		{"extension absolute maximum", func(l *Limits) { l.MaxIPv6ExtensionHeaders = AbsoluteMaxIPv6ExtensionHeaders + 1 }},
+		{"header absolute maximum", func(l *Limits) { l.MaxHeaderBytes = AbsoluteMaxHeaderBytes + 1 }},
+		{"pending session absolute maximum", func(l *Limits) { l.MaxPendingSessions = AbsoluteMaxPendingSessions + 1 }},
+		{"pending capsule absolute maximum", func(l *Limits) { l.MaxPendingCapsules = AbsoluteMaxPendingCapsules + 1 }},
+		{"authentication absolute maximum", func(l *Limits) { l.MaxConcurrentAuthentications = AbsoluteMaxConcurrentAuthentications + 1 }},
+		{"metadata absolute maximum", func(l *Limits) { l.Metadata.MaxAuthBytes = connectip.AbsoluteMaxAuthBytes + 1 }},
+		{"capsule absolute maximum", func(l *Limits) { l.Capsule.MaxPayloadBytes = connectip.AbsoluteMaxCapsulePayloadBytes + 1 }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -57,6 +76,34 @@ func TestLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzLimitsValidate(f *testing.F) {
+	f.Add(DefaultMaxDatagramBytes, DefaultMaxPacketBytes, DefaultMaxIPv6ExtensionHeaders, DefaultMaxHeaderBytes, DefaultMaxPendingSessions, DefaultMaxPendingCapsules, DefaultMaxConcurrentAuthentications)
+	f.Add(AbsoluteMaxDatagramBytes, AbsoluteMaxPacketBytes, AbsoluteMaxIPv6ExtensionHeaders, AbsoluteMaxHeaderBytes, AbsoluteMaxPendingSessions, AbsoluteMaxPendingCapsules, AbsoluteMaxConcurrentAuthentications)
+	f.Add(AbsoluteMaxDatagramBytes+1, AbsoluteMaxPacketBytes+1, AbsoluteMaxIPv6ExtensionHeaders+1, AbsoluteMaxHeaderBytes+1, AbsoluteMaxPendingSessions+1, AbsoluteMaxPendingCapsules+1, AbsoluteMaxConcurrentAuthentications+1)
+	f.Add(-1, -1, -1, -1, -1, -1, -1)
+	f.Fuzz(func(t *testing.T, datagram, packet, extensions, headers, pendingSessions, pendingCapsules, concurrentAuth int) {
+		limits := DefaultLimits()
+		limits.MaxDatagramBytes = datagram
+		limits.MaxPacketBytes = packet
+		limits.MaxIPv6ExtensionHeaders = extensions
+		limits.MaxHeaderBytes = headers
+		limits.MaxPendingSessions = pendingSessions
+		limits.MaxPendingCapsules = pendingCapsules
+		limits.MaxConcurrentAuthentications = concurrentAuth
+		err := limits.Validate()
+		valid := datagram > 0 && datagram <= AbsoluteMaxDatagramBytes &&
+			packet > 0 && packet <= AbsoluteMaxPacketBytes && packet <= datagram-1 &&
+			extensions >= 0 && extensions <= AbsoluteMaxIPv6ExtensionHeaders &&
+			headers > 0 && headers <= AbsoluteMaxHeaderBytes &&
+			pendingSessions > 0 && pendingSessions <= AbsoluteMaxPendingSessions &&
+			pendingCapsules > 0 && pendingCapsules <= AbsoluteMaxPendingCapsules &&
+			concurrentAuth > 0 && concurrentAuth <= AbsoluteMaxConcurrentAuthentications
+		if (err == nil) != valid {
+			t.Fatalf("Validate() error = %v, valid = %t, limits = %#v", err, valid, limits)
+		}
+	})
 }
 
 func TestQUICConfigDisablesZeroRTTWithoutMutatingCaller(t *testing.T) {

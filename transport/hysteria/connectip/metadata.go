@@ -37,6 +37,14 @@ const (
 	DefaultSessionReplayTTL = 24 * time.Hour
 )
 
+// Absolute metadata limits keep direct library callers from turning header
+// parsing or replay tracking into unbounded retention.
+const (
+	AbsoluteMaxAuthBytes      = 16 << 10
+	AbsoluteMaxPaddingBytes   = 16 << 10
+	AbsoluteMaxSessionMarkers = 64 << 10
+)
+
 type PeerID [peerIDLength]byte
 
 type MetadataLimits struct {
@@ -53,8 +61,10 @@ func DefaultMetadataLimits() MetadataLimits {
 	}
 }
 
-func (l MetadataLimits) validate() error {
-	if l.MaxAuthBytes < 0 || l.MaxPaddingBytes < 0 || l.MaxSessionMarkers <= 0 {
+func (l MetadataLimits) Validate() error {
+	if l.MaxAuthBytes < 0 || l.MaxPaddingBytes < 0 || l.MaxSessionMarkers <= 0 ||
+		l.MaxAuthBytes > AbsoluteMaxAuthBytes || l.MaxPaddingBytes > AbsoluteMaxPaddingBytes ||
+		l.MaxSessionMarkers > AbsoluteMaxSessionMarkers {
 		return fmt.Errorf("%w: invalid metadata limits", ErrLimitExceeded)
 	}
 	return nil
@@ -148,7 +158,7 @@ func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits)
 	if version == "" {
 		return nil, fmt.Errorf("%w: empty protocol version", ErrMalformed)
 	}
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
 	if len(req.Auth) > limits.MaxAuthBytes || len(req.Padding) > limits.MaxPaddingBytes {
@@ -190,7 +200,7 @@ func ValidateSuccessResponse(m ResponseMetadata, expectedVersion string, limits 
 	if expectedVersion == "" {
 		return AuthResponse{}, fmt.Errorf("%w: empty expected protocol version", ErrMalformed)
 	}
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return AuthResponse{}, err
 	}
 	if sessions == nil {
@@ -251,7 +261,7 @@ func BuildSuccessResponseHeaders(resp AuthResponse, version string, limits Metad
 	if version == "" {
 		return nil, fmt.Errorf("%w: empty protocol version", ErrMalformed)
 	}
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
 	if err := validateSessionMarker(resp.SessionMarker); err != nil {
@@ -317,8 +327,8 @@ func NewSessionMarkerSet(max int) (*SessionMarkerSet, error) {
 }
 
 func NewSessionMarkerSetWithOptions(options SessionMarkerSetOptions) (*SessionMarkerSet, error) {
-	if options.MaxEntries <= 0 {
-		return nil, fmt.Errorf("%w: session marker limit must be positive", ErrLimitExceeded)
+	if options.MaxEntries <= 0 || options.MaxEntries > AbsoluteMaxSessionMarkers {
+		return nil, fmt.Errorf("%w: session marker limit must be between 1 and %d", ErrLimitExceeded, AbsoluteMaxSessionMarkers)
 	}
 	if options.TTL < 0 {
 		return nil, fmt.Errorf("%w: session marker TTL must not be negative", ErrLimitExceeded)
@@ -385,7 +395,7 @@ func (e *RequestExpectation) normalizeAndValidate() error {
 	if e.Version == "" {
 		e.Version = CurrentVersion
 	}
-	return e.Limits.validate()
+	return e.Limits.Validate()
 }
 
 func parsePeerID(v string) (PeerID, error) {

@@ -43,8 +43,13 @@ type CapsuleStateSnapshot struct {
 }
 
 func NewCapsuleState(limits CapsuleLimits, policy CapsulePolicy) (*CapsuleState, error) {
-	if err := limits.validate(); err != nil {
+	if err := limits.Validate(); err != nil {
 		return nil, err
+	}
+	if len(policy.AssignedPrefixCeiling) > AbsoluteMaxAssignedAddresses ||
+		len(policy.RequestedPrefixCeiling) > AbsoluteMaxRequestedAddresses ||
+		len(policy.RouteCeiling) > AbsoluteMaxRoutes {
+		return nil, fmt.Errorf("%w: capsule policy exceeds the implementation maximum", ErrLimitExceeded)
 	}
 	if err := validatePrefixCeiling(policy.AssignedPrefixCeiling); err != nil {
 		return nil, fmt.Errorf("connect-ip: invalid assigned-prefix ceiling: %w", err)
