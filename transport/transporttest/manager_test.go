@@ -5,6 +5,7 @@ package transporttest
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,47 @@ func nextEvent(t *testing.T, manager *Manager) transport.Event {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for transport event")
 		return transport.Event{}
+	}
+}
+
+func holdNextPeerPacket(t *testing.T, manager *Manager) (<-chan struct{}, func()) {
+	t.Helper()
+	dequeued := make(chan struct{})
+	resume := make(chan struct{})
+	var dequeueOnce sync.Once
+	var resumeOnce sync.Once
+	manager.mu.Lock()
+	manager.afterPeerDequeue = func() {
+		dequeueOnce.Do(func() { close(dequeued) })
+		<-resume
+	}
+	manager.mu.Unlock()
+	release := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(release)
+	return dequeued, release
+}
+
+func closeCallbackPacket(t *testing.T, manager *Manager, callbackResult chan<- error, releases *atomic.Int32) *transport.Packet {
+	t.Helper()
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, err := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
+		releases.Add(1)
+		callbackResult <- manager.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func waitForManagerCondition(t *testing.T, description string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -498,6 +540,272 @@ func TestManagerCloseUnblocksRunningAddPeer(t *testing.T) {
 	}
 	if err := <-added; !errors.Is(err, transport.ErrClosed) && !errors.Is(err, context.Canceled) {
 		t.Fatalf("AddPeer error = %v, want ErrClosed or context.Canceled", err)
+	}
+}
+
+func TestManagerWorkerReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+
+	callbackResult := make(chan error, 1)
+	var releases atomic.Int32
+	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	select {
+	case err := <-callbackResult:
+		if err != nil {
+			t.Fatalf("Close from worker release callback: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker release callback recursively deadlocked Close")
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestManagerStopWorkerReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resume := holdNextPeerPacket(t, manager)
+	callbackResult := make(chan error, 1)
+	var releases atomic.Int32
+	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	waitForManagerCondition(t, "Stop structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return !manager.running
+	})
+	resume()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop deadlocked on worker release callback Close")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("Close from worker release callback: %v", err)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestManagerStartWaitsForPriorReleaseAndSessionDown(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resumeWorker := holdNextPeerPacket(t, manager)
+	callbackStarted := make(chan struct{})
+	allowCallback := make(chan struct{})
+	var allowOnce sync.Once
+	t.Cleanup(func() { allowOnce.Do(func() { close(allowCallback) }) })
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, err := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
+		close(callbackStarted)
+		<-allowCallback
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := manager.Send(id, packet); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	waitForManagerCondition(t, "Stop structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return !manager.running
+	})
+	resumeWorker()
+	<-callbackStarted
+	started := make(chan error, 1)
+	go func() { started <- manager.Start(context.Background(), transport.DeviceConfig{}) }()
+	select {
+	case event := <-manager.Events():
+		t.Fatalf("event %v overtook prior-generation release", event.Type)
+	case <-time.After(20 * time.Millisecond):
+	}
+	allowOnce.Do(func() { close(allowCallback) })
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if event := nextEvent(t, manager); event.Type != transport.EventSessionDown || event.Generation != 1 {
+		t.Fatalf("first transition event = %+v, want prior SessionDown", event)
+	}
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if event := nextEvent(t, manager); event.Type != transport.EventSessionUp || event.Generation != 2 {
+		t.Fatalf("second transition event = %+v, want next SessionUp", event)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerRemovePeerWorkerReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resume := holdNextPeerPacket(t, manager)
+	callbackResult := make(chan error, 1)
+	var releases atomic.Int32
+	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+
+	removed := make(chan error, 1)
+	go func() { removed <- manager.RemovePeer(id) }()
+	waitForManagerCondition(t, "peer removal structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		_, ok := manager.peers[id]
+		return !ok
+	})
+	resume()
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RemovePeer deadlocked on worker release callback Close")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("Close from worker release callback: %v", err)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestManagerAddPeerRollbackWorkerReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{UnbufferedEvents: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := manager.Start(ctx, transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	id := testPeerID(1)
+	dequeued, resume := holdNextPeerPacket(t, manager)
+	added := make(chan error, 1)
+	go func() { added <- manager.AddPeer(id, transport.PeerConfig{}) }()
+	waitForManagerCondition(t, "peer add structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		peer := manager.peers[id]
+		return peer != nil && peer.active
+	})
+
+	callbackResult := make(chan error, 1)
+	var releases atomic.Int32
+	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+	cancel()
+	waitForManagerCondition(t, "peer add rollback", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		_, ok := manager.peers[id]
+		return !ok
+	})
+	resume()
+	select {
+	case err := <-added:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("AddPeer error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("AddPeer rollback deadlocked on worker release callback Close")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("Close from worker release callback: %v", err)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestManagerCloseWorkerReleaseCallbackCanClose(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	dequeued, resume := holdNextPeerPacket(t, manager)
+	callbackResult := make(chan error, 1)
+	var releases atomic.Int32
+	if result := manager.Send(id, closeCallbackPacket(t, manager, callbackResult, &releases)); !result.Accepted() {
+		t.Fatalf("Send result = %+v", result)
+	}
+	<-dequeued
+
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	waitForManagerCondition(t, "Close structural phase", func() bool {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		return manager.closing
+	})
+	resume()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked on recursive worker release callback Close")
+	}
+	if err := <-callbackResult; err != nil {
+		t.Fatalf("recursive Close from worker release callback: %v", err)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("release callback ran %d times, want 1", got)
 	}
 }
 
