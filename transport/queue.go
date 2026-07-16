@@ -55,10 +55,12 @@ func (r PacketReleases) ReleaseDeferred() PacketReleaseCallbacks {
 
 func (r PacketReleases) Len() int { return len(r.packets) }
 
-// PacketQueue is a single-consumer, byte-bounded FIFO. Enqueue takes ownership
-// of every live packet. Already released packets are rejected without touching
-// their potentially reused backing buffer. When capacity is exhausted, old
-// packets are released first so recent interactive traffic is retained.
+// PacketQueue is a single-consumer, storage-bounded FIFO. Enqueue takes
+// ownership of every live packet. Pool packets are charged at their full
+// reusable capacity rather than their visible payload length. Already released
+// packets are rejected without touching their potentially reused backing
+// buffer. When capacity is exhausted, old packets are released first so recent
+// interactive traffic is retained.
 type PacketQueue struct {
 	mu       sync.Mutex
 	items    list.List
@@ -112,7 +114,8 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 			DroppedBytes:   packet.Len(),
 		}, PacketReleases{packets: []*Packet{packet}}
 	}
-	if packet.Len() > q.maxBytes {
+	packetCost := packet.AccountedSize()
+	if packetCost > q.maxBytes {
 		q.mu.Unlock()
 		return EnqueueResult{
 			Reason:         QueueDropPacketTooLarge,
@@ -123,19 +126,19 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 
 	dropped := make([]*Packet, 0, 1)
 	droppedBytes := 0
-	for q.bytes+packet.Len() > q.maxBytes {
+	for q.bytes > q.maxBytes-packetCost {
 		front := q.items.Front()
 		if front == nil {
 			break
 		}
 		old := front.Value.(*Packet)
 		q.items.Remove(front)
-		q.bytes -= old.Len()
+		q.bytes -= old.AccountedSize()
 		droppedBytes += old.Len()
 		dropped = append(dropped, old)
 	}
 	q.items.PushBack(packet)
-	q.bytes += packet.Len()
+	q.bytes += packetCost
 	q.signal()
 	q.mu.Unlock()
 
@@ -157,7 +160,7 @@ func (q *PacketQueue) Dequeue(ctx context.Context) (*Packet, bool) {
 		if front != nil {
 			packet := front.Value.(*Packet)
 			q.items.Remove(front)
-			q.bytes -= packet.Len()
+			q.bytes -= packet.AccountedSize()
 			if q.items.Len() != 0 {
 				q.signal()
 			}
@@ -187,7 +190,7 @@ func (q *PacketQueue) TryDequeue() (*Packet, bool) {
 	}
 	packet := front.Value.(*Packet)
 	q.items.Remove(front)
-	q.bytes -= packet.Len()
+	q.bytes -= packet.AccountedSize()
 	if q.items.Len() != 0 {
 		q.signal()
 	}
@@ -215,7 +218,7 @@ func (q *PacketQueue) SetMaxBytesDeferred(maxBytes int) (EnqueueResult, PacketRe
 		front := q.items.Front()
 		old := front.Value.(*Packet)
 		q.items.Remove(front)
-		q.bytes -= old.Len()
+		q.bytes -= old.AccountedSize()
 		droppedBytes += old.Len()
 		dropped = append(dropped, old)
 	}
@@ -242,9 +245,11 @@ func (q *PacketQueue) Drain() EnqueueResult {
 func (q *PacketQueue) DrainDeferred() (EnqueueResult, PacketReleases) {
 	q.mu.Lock()
 	packets := make([]*Packet, 0, q.items.Len())
-	droppedBytes := q.bytes
+	droppedBytes := 0
 	for elem := q.items.Front(); elem != nil; elem = elem.Next() {
-		packets = append(packets, elem.Value.(*Packet))
+		packet := elem.Value.(*Packet)
+		packets = append(packets, packet)
+		droppedBytes += packet.Len()
 	}
 	q.items.Init()
 	q.bytes = 0
@@ -272,9 +277,11 @@ func (q *PacketQueue) CloseDeferred() (EnqueueResult, PacketReleases) {
 	}
 	q.closed = true
 	packets := make([]*Packet, 0, q.items.Len())
-	droppedBytes := q.bytes
+	droppedBytes := 0
 	for elem := q.items.Front(); elem != nil; elem = elem.Next() {
-		packets = append(packets, elem.Value.(*Packet))
+		packet := elem.Value.(*Packet)
+		packets = append(packets, packet)
+		droppedBytes += packet.Len()
 	}
 	q.items.Init()
 	q.bytes = 0
@@ -287,6 +294,8 @@ func (q *PacketQueue) CloseDeferred() (EnqueueResult, PacketReleases) {
 	}, PacketReleases{packets: packets}
 }
 
+// Stats reports queued packets and their storage charge, not just visible
+// payload bytes. maxBytes is expressed in the same storage units.
 func (q *PacketQueue) Stats() (packets, bytes, maxBytes int, closed bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

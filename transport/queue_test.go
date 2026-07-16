@@ -56,6 +56,51 @@ func TestPacketQueueDropsOldestByBytes(t *testing.T) {
 	}
 }
 
+func TestPacketQueueChargesFullPoolBackingCapacity(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue, err := NewPacketQueue(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := pool.Acquire(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := pool.Acquire(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := queue.Enqueue(first); !result.Accepted {
+		t.Fatalf("first enqueue = %+v", result)
+	}
+	result := queue.Enqueue(second)
+	if !result.Accepted || result.Reason != QueueDropOldest || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
+		t.Fatalf("second enqueue = %+v", result)
+	}
+	packets, bytes, maximum, _ := queue.Stats()
+	if packets != 1 || bytes != 1280 || maximum != 1280 {
+		t.Fatalf("queue stats = packets %d, storage %d/%d", packets, bytes, maximum)
+	}
+	queue.Close()
+
+	tooSmall, err := NewPacketQueue(1279)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Acquire(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result = tooSmall.Enqueue(packet)
+	if result.Accepted || result.Reason != QueueDropPacketTooLarge || result.DroppedBytes != 1 {
+		t.Fatalf("storage-oversize enqueue = %+v", result)
+	}
+	tooSmall.Close()
+}
+
 func TestPacketQueueOversizeAndCloseOwnPackets(t *testing.T) {
 	queue, _ := NewPacketQueue(4)
 	var releases atomic.Int32

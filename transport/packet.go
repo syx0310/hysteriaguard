@@ -18,12 +18,14 @@ var ErrInvalidPacketBuffer = errors.New("invalid packet buffer")
 // are borrowed views valid only until ownership is transferred or Release is
 // called. Release is idempotent and invokes the release callback at most once.
 type Packet struct {
-	buffer      []byte
-	offset      int
-	size        int
-	release     func()
-	released    atomic.Bool
-	releaseOnce sync.Once
+	buffer        []byte
+	offset        int
+	size          int
+	accountedSize int
+	reclaim       func()
+	release       func()
+	released      atomic.Bool
+	releaseOnce   sync.Once
 }
 
 // PacketReleaseCallbacks contains callbacks whose packet ownership has already
@@ -48,10 +50,28 @@ func (c PacketReleaseCallbacks) Run() {
 func (c PacketReleaseCallbacks) Len() int { return len(c.callbacks) }
 
 func NewPacket(buffer []byte, offset, size int, release func()) (*Packet, error) {
+	accountedSize := 0
+	if offset >= 0 && offset <= cap(buffer) {
+		accountedSize = cap(buffer) - offset
+	}
+	return newPacket(buffer, offset, size, max(accountedSize, 1), nil, release)
+}
+
+func newPacket(buffer []byte, offset, size, accountedSize int, reclaim, release func()) (*Packet, error) {
 	if offset < 0 || size < 0 || offset > len(buffer) || size > len(buffer)-offset {
 		return nil, ErrInvalidPacketBuffer
 	}
-	return &Packet{buffer: buffer, offset: offset, size: size, release: release}, nil
+	if accountedSize < max(size, 1) {
+		return nil, ErrInvalidPacketBuffer
+	}
+	return &Packet{
+		buffer:        buffer,
+		offset:        offset,
+		size:          size,
+		accountedSize: accountedSize,
+		reclaim:       reclaim,
+		release:       release,
+	}, nil
 }
 
 // NewPacketCopy returns an independently owned packet with the required TUN
@@ -86,6 +106,16 @@ func (p *Packet) Len() int {
 	return p.size
 }
 
+// AccountedSize is the immutable storage charge used by ownership queues.
+// Pool packets are charged at their full reusable payload capacity, preventing
+// tiny packets from hiding a maximum-MTU backing buffer behind a byte limit.
+func (p *Packet) AccountedSize() int {
+	if p == nil {
+		return 0
+	}
+	return p.accountedSize
+}
+
 func (p *Packet) Headroom() int {
 	if p == nil {
 		return 0
@@ -110,13 +140,16 @@ func (p *Packet) Release() bool {
 	return released
 }
 
-// ReleaseDeferred atomically releases packet ownership without invoking the
-// user callback. The callback must later be invoked with Run. This split lets
-// lifecycle code publish completion before running callbacks that may reenter
-// the lifecycle API.
+// ReleaseDeferred atomically releases packet ownership and immediately returns
+// internal storage to its pool, while deferring only the user callback. The
+// callback must later be invoked with Run. This split bounds retained packet
+// memory without running reentrant user code inside lifecycle barriers.
 func (p *Packet) ReleaseDeferred() (PacketReleaseCallbacks, bool) {
 	if p == nil || !p.released.CompareAndSwap(false, true) {
 		return PacketReleaseCallbacks{}, false
+	}
+	if p.reclaim != nil {
+		p.reclaim()
 	}
 	if p.release == nil {
 		return PacketReleaseCallbacks{}, true
@@ -157,9 +190,9 @@ func (p *PacketPool) Acquire(size int) (*Packet, error) {
 		return nil, fmt.Errorf("packet size %d exceeds pool maximum %d: %w", size, p.maxPacketSize, ErrInvalidPacketBuffer)
 	}
 	buffer := p.buffers.Get().([]byte)
-	packet, err := NewPacket(buffer, PacketHeadroom, size, func() {
+	packet, err := newPacket(buffer, PacketHeadroom, size, p.maxPacketSize, func() {
 		p.buffers.Put(buffer)
-	})
+	}, nil)
 	if err != nil {
 		p.buffers.Put(buffer)
 		return nil, err

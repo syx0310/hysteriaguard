@@ -50,6 +50,7 @@ type DeviceConfig struct {
 
 // PeerConfig contains limits common to all transport implementations.
 type PeerConfig struct {
+	// TxQueueBytes bounds Packet.AccountedSize storage owned by the peer queue.
 	TxQueueBytes int
 }
 

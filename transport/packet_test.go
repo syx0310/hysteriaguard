@@ -64,6 +64,41 @@ func TestPacketReleaseDeferredSeparatesOwnershipAndCallback(t *testing.T) {
 	}
 }
 
+func TestPacketReleaseDeferredReclaimsPoolStorageBeforeUserCallback(t *testing.T) {
+	var reclaims, releases atomic.Int32
+	packet, err := newPacket(
+		make([]byte, PacketHeadroom+64),
+		PacketHeadroom,
+		1,
+		64,
+		func() { reclaims.Add(1) },
+		func() { releases.Add(1) },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callbacks, released := packet.ReleaseDeferred()
+	if !released || reclaims.Load() != 1 || releases.Load() != 0 {
+		t.Fatalf("deferred release: released=%v reclaims=%d callbacks=%d", released, reclaims.Load(), releases.Load())
+	}
+	callbacks.Run()
+	if reclaims.Load() != 1 || releases.Load() != 1 {
+		t.Fatalf("completed release: reclaims=%d callbacks=%d", reclaims.Load(), releases.Load())
+	}
+}
+
+func TestPacketAccountsHiddenBackingCapacity(t *testing.T) {
+	buffer := make([]byte, PacketHeadroom+1, PacketHeadroom+128)
+	packet, err := NewPacket(buffer, PacketHeadroom, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packet.AccountedSize() != 128 {
+		t.Fatalf("accounted size = %d, want backing payload capacity 128", packet.AccountedSize())
+	}
+	packet.Release()
+}
+
 func TestPacketPoolHeadroomAndBounds(t *testing.T) {
 	pool, err := NewPacketPool(1280)
 	if err != nil {
@@ -79,6 +114,9 @@ func TestPacketPoolHeadroomAndBounds(t *testing.T) {
 	}
 	if len(buffer) != PacketHeadroom+3 {
 		t.Fatalf("buffer length = %d, want %d", len(buffer), PacketHeadroom+3)
+	}
+	if packet.AccountedSize() != 1280 {
+		t.Fatalf("accounted size = %d, want full pool capacity", packet.AccountedSize())
 	}
 	packet.Release()
 	if _, err := pool.Acquire(1281); err == nil {
