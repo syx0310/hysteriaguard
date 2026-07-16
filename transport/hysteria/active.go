@@ -46,11 +46,13 @@ type activeSession struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	generation  uint64
+	incarnation uint64
 	verifiedMTU int
 	innerMTU    atomic.Int64
 	rxQueue     *transport.PacketQueue
 	policer     *congestion.Policer
 	capsules    *connectip.CapsuleState
+	allocator   *addressAllocator
 	reprobe     chan struct{}
 	workers     sync.WaitGroup
 	setupCtx    context.Context
@@ -117,9 +119,10 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	}
 	peer.mu.Lock()
 	spec := peer.spec
+	incarnation := peer.config.Incarnation
 	removed := peer.removed
 	peer.mu.Unlock()
-	if removed {
+	if removed || incarnation == 0 {
 		return nil, transport.ErrUnknownPeer
 	}
 	expectedRole := config.RoleDial
@@ -197,10 +200,12 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		session:     connected,
 		spec:        spec,
 		server:      server,
+		incarnation: incarnation,
 		done:        make(chan struct{}),
 		rxQueue:     rxQueue,
 		policer:     policer,
 		capsules:    capsules,
+		allocator:   newAddressAllocator(spec.AssignedToPeer()),
 		verifiedMTU: result.InnerMTU,
 		reprobe:     make(chan struct{}, 1),
 		setupCtx:    ctx,
@@ -304,7 +309,12 @@ func (m *Manager) installActiveSession(active *activeSession) error {
 		return ErrSessionNoLongerCurrent
 	}
 	active.ctx, active.cancel = context.WithCancel(active.setupCtx)
-	active.generation = m.nextGeneration(peer.id)
+	generation, err := m.nextGeneration(peer.id)
+	if err != nil {
+		active.cancel()
+		return err
+	}
+	active.generation = generation
 	active.innerMTU.Store(int64(active.verifiedMTU))
 	peer.mu.Lock()
 	if peer.removed {
@@ -338,6 +348,7 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	if !m.emitSessionUp(active.ctx, transport.Event{
 		PeerID:        active.peer.id,
 		RunGeneration: active.run.device.RunGeneration,
+		Incarnation:   active.incarnation,
 		Generation:    active.generation,
 		Type:          transport.EventSessionUp,
 		InnerMTU:      mtu,
@@ -348,6 +359,7 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 		m.emitContext(active.ctx, transport.Event{
 			PeerID:        active.peer.id,
 			RunGeneration: active.run.device.RunGeneration,
+			Incarnation:   active.incarnation,
 			Generation:    active.generation,
 			Type:          transport.EventPathMTUChanged,
 			InnerMTU:      mtu,
@@ -377,6 +389,7 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	m.emitLifecycle(transport.Event{
 		PeerID:        active.peer.id,
 		RunGeneration: active.run.device.RunGeneration,
+		Incarnation:   active.incarnation,
 		Generation:    active.generation,
 		Type:          transport.EventSessionDown,
 		Err:           active.session.Err(),
@@ -476,6 +489,7 @@ func (a *activeSession) emitOutboundTooLarge(packet *transport.Packet, mtu int, 
 		a.manager.emitContext(a.ctx, transport.Event{
 			PeerID:        a.peer.id,
 			RunGeneration: a.run.device.RunGeneration,
+			Incarnation:   a.incarnation,
 			Generation:    a.generation,
 			Type:          transport.EventPathMTUChanged,
 			InnerMTU:      mtu,
@@ -484,6 +498,7 @@ func (a *activeSession) emitOutboundTooLarge(packet *transport.Packet, mtu int, 
 	a.manager.emitContext(a.ctx, transport.Event{
 		PeerID:        a.peer.id,
 		RunGeneration: a.run.device.RunGeneration,
+		Incarnation:   a.incarnation,
 		Generation:    a.generation,
 		Type:          transport.EventOutboundPacketTooLarge,
 		Packet:        packet,
@@ -515,8 +530,7 @@ func (a *activeSession) receivePackets() {
 			a.peer.metrics.rxQueueDrops.Add(uint64(result.DroppedPackets))
 			a.peer.metrics.rxQueueDropBytes.Add(uint64(result.DroppedBytes))
 		}
-		_, bytes, _, _ := a.rxQueue.Stats()
-		a.peer.metrics.rxQueueBytes.Store(int64(bytes))
+		a.manager.updateRXQueueGauge(a.peer, a.rxQueue)
 		a.manager.submitCallbacks(callbacks)
 		if !result.Accepted {
 			return
@@ -530,8 +544,7 @@ func (a *activeSession) dispatchPackets() {
 		if !ok {
 			return
 		}
-		_, bytes, _, _ := a.rxQueue.Stats()
-		a.peer.metrics.rxQueueBytes.Store(int64(bytes))
+		a.manager.updateRXQueueGauge(a.peer, a.rxQueue)
 		if !a.current() {
 			callbacks, _ := packet.ReleaseDeferred()
 			a.manager.submitCallbacks(callbacks)
@@ -540,6 +553,7 @@ func (a *activeSession) dispatchPackets() {
 		if a.manager.emitContext(a.ctx, transport.Event{
 			PeerID:        a.peer.id,
 			RunGeneration: a.run.device.RunGeneration,
+			Incarnation:   a.incarnation,
 			Generation:    a.generation,
 			Type:          transport.EventPacket,
 			Packet:        packet,
@@ -556,6 +570,9 @@ func (a *activeSession) receiveCapsules() {
 	for {
 		capsule, err := a.session.ReceiveCapsule(a.ctx)
 		if err != nil {
+			if a.ctx.Err() == nil {
+				_ = a.session.Close()
+			}
 			return
 		}
 		if !dynamicCapsuleAllowed(a.spec, capsule, addressAssignmentSeen, routeAdvertisementSeen) {
@@ -578,8 +595,11 @@ func (a *activeSession) receiveCapsules() {
 		if !ok {
 			continue
 		}
-		response := &connectip.AddressAssign{Addresses: make([]connectip.Address, len(request.Addresses))}
-		copy(response.Addresses, request.Addresses)
+		response, err := a.allocator.assign(request)
+		if err != nil {
+			_ = a.session.Close()
+			return
+		}
 		if err := a.session.SendCapsule(a.ctx, response); err != nil {
 			_ = a.session.Close()
 			return
@@ -674,6 +694,7 @@ func (a *activeSession) performReprobe() {
 	a.manager.emitContext(a.ctx, transport.Event{
 		PeerID:        a.peer.id,
 		RunGeneration: a.run.device.RunGeneration,
+		Incarnation:   a.incarnation,
 		Generation:    a.generation,
 		Type:          transport.EventPathMTUChanged,
 		InnerMTU:      result.InnerMTU,

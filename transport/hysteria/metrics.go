@@ -41,16 +41,16 @@ type PeerMetrics struct {
 	rxPackets        atomic.Uint64
 	rxBytes          atomic.Uint64
 	txQueueDrops     atomic.Uint64
-	txQueueDropBytes atomic.Uint64
+	txQueueDropBytes atomic.Uint64 // Visible inner payload, not storage charge.
 	rxQueueDrops     atomic.Uint64
-	rxQueueDropBytes atomic.Uint64
+	rxQueueDropBytes atomic.Uint64 // Visible inner payload, not storage charge.
 	quicDrops        atomic.Uint64
 	icmpPacketTooBig atomic.Uint64
 	reconnects       atomic.Uint64
 	sessionStarts    atomic.Uint64
 	sessionFailures  atomic.Uint64
-	txQueueBytes     atomic.Int64
-	rxQueueBytes     atomic.Int64
+	txQueueBytes     atomic.Int64 // Immutable Packet.AccountedSize charge.
+	rxQueueBytes     atomic.Int64 // Immutable Packet.AccountedSize charge.
 	innerMTU         atomic.Int64
 	rttNanos         atomic.Int64
 	packetsLost      atomic.Uint64
@@ -74,16 +74,16 @@ type PeerMetricsSnapshot struct {
 	RxPackets        uint64
 	RxBytes          uint64
 	TxQueueDrops     uint64
-	TxQueueDropBytes uint64
+	TxQueueDropBytes uint64 // Visible dropped inner payload bytes.
 	RxQueueDrops     uint64
-	RxQueueDropBytes uint64
+	RxQueueDropBytes uint64 // Visible dropped inner payload bytes.
 	QUICDrops        uint64
 	ICMPPacketTooBig uint64
 	Reconnects       uint64
 	SessionStarts    uint64
 	SessionFailures  uint64
-	TxQueueBytes     int64
-	RxQueueBytes     int64
+	TxQueueBytes     int64 // Queued payload-storage charge.
+	RxQueueBytes     int64 // Queued payload-storage charge.
 	InnerMTU         int64
 	RTTNanos         int64
 	PacketsLost      uint64

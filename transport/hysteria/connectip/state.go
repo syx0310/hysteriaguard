@@ -184,7 +184,7 @@ func (s *CapsuleState) Apply(c Capsule) error {
 			if _, exists := requests[address.RequestID]; exists {
 				return fmt.Errorf("%w: address request ID %d was reused", ErrMalformed, address.RequestID)
 			}
-			if s.policy.EnforceRequestedPrefixes && !PrefixWithinCeiling(address.Prefix, s.policy.RequestedPrefixCeiling) {
+			if s.policy.EnforceRequestedPrefixes && !address.Prefix.Addr().IsUnspecified() && !PrefixWithinCeiling(address.Prefix, s.policy.RequestedPrefixCeiling) {
 				return fmt.Errorf("%w: requested prefix %s exceeds static ceiling", ErrPolicyDenied, address.Prefix)
 			}
 		}

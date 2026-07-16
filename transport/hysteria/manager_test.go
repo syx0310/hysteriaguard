@@ -52,10 +52,11 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	}
 	managerAwaitSignal(t, unknownReleased, "unknown peer packet release")
 
-	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes}); err != nil {
+	peerConfig := transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}
+	if err := manager.AddPeer(peerID, peerConfig); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes}); !errors.Is(err, transport.ErrPeerExists) {
+	if err := manager.AddPeer(peerID, peerConfig); !errors.Is(err, transport.ErrPeerExists) {
 		t.Fatalf("duplicate AddPeer error = %v", err)
 	}
 	queuedReleased := make(chan struct{})
@@ -95,17 +96,28 @@ func TestManagerRequiresExactCatalogQueueMapping(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	want := resolved.Peers()[0].QueueBytes()
 	for _, queueBytes := range []int{0, want - 1, want + 1} {
-		if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes}); !errors.Is(err, ErrPeerQueueMismatch) {
+		if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}); !errors.Is(err, ErrPeerQueueMismatch) {
 			t.Fatalf("AddPeer queue %d error = %v", queueBytes, err)
 		}
 	}
-	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: want}); err != nil {
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: want}); !errors.Is(err, ErrPeerIncarnationMismatch) {
+		t.Fatalf("AddPeer zero incarnation error = %v", err)
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: want, Incarnation: 7}); err != nil {
 		t.Fatal(err)
 	}
 	peer := manager.peers[peerID]
 	_, _, before, _ := peer.queue.Stats()
-	if err := manager.UpdatePeer(peerID, transport.PeerConfig{TxQueueBytes: want - 1}); !errors.Is(err, ErrPeerQueueMismatch) {
+	if err := manager.UpdatePeer(peerID, transport.PeerConfig{TxQueueBytes: want - 1, Incarnation: 7}); !errors.Is(err, ErrPeerQueueMismatch) {
 		t.Fatalf("UpdatePeer mismatch error = %v", err)
+	}
+	for _, incarnation := range []uint64{0, 8} {
+		if err := manager.UpdatePeer(peerID, transport.PeerConfig{TxQueueBytes: want, Incarnation: incarnation}); !errors.Is(err, ErrPeerIncarnationMismatch) {
+			t.Fatalf("UpdatePeer incarnation %d error = %v", incarnation, err)
+		}
+	}
+	if err := manager.UpdatePeer(peerID, transport.PeerConfig{TxQueueBytes: want, Incarnation: 7}); err != nil {
+		t.Fatalf("UpdatePeer preserving incarnation: %v", err)
 	}
 	_, _, after, _ := peer.queue.Stats()
 	if before != want || after != before {
@@ -265,6 +277,25 @@ func TestManagerSessionLimitsTrackDeviceCeiling(t *testing.T) {
 	}
 }
 
+func TestPeerGenerationExhaustionIsPermanent(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	manager.lastGeneration[peerID] = ^uint64(0)
+	for range 2 {
+		generation, err := manager.nextGeneration(peerID)
+		if generation != 0 || !errors.Is(err, ErrGenerationExhausted) {
+			t.Fatalf("nextGeneration after exhaustion = %d, %v", generation, err)
+		}
+	}
+	if manager.lastGeneration[peerID] != ^uint64(0) {
+		t.Fatal("exhausted generation wrapped or was recycled")
+	}
+}
+
 func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	resolved, _ := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{})
@@ -321,12 +352,19 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result := queue.Enqueue(second); !result.Accepted || result.DroppedPackets != 1 {
+	if result := queue.Enqueue(second); !result.Accepted || result.DroppedPackets != 1 || result.DroppedBytes != 20 {
 		t.Fatalf("second maximum-pool packet did not evict within budget: %+v", result)
 	}
 	packets, storage, _, _ := queue.Stats()
 	if packets != 1 || storage != transport.MaxInnerPacketSize {
 		t.Fatalf("short-packet queue retained packets=%d storage=%d", packets, storage)
+	}
+	metricPeer := &managedPeer{metrics: manager.metrics.peer(transport.PeerID{9}), queue: queue}
+	manager.updateQueueGauge(metricPeer)
+	manager.updateRXQueueGauge(metricPeer, queue)
+	snapshot := managerPeerSnapshot(t, manager.metrics, transport.PeerID{9})
+	if snapshot.TxQueueBytes != int64(transport.MaxInnerPacketSize) || snapshot.RxQueueBytes != int64(transport.MaxInnerPacketSize) {
+		t.Fatalf("manager queue gauges did not report storage charge: %+v", snapshot)
 	}
 	queue.Close()
 }
@@ -390,15 +428,15 @@ func TestLifecycleBrokerDoesNotBlockStopRemoveOrClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: resolved.Peers()[0].QueueBytes()}); err != nil {
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: resolved.Peers()[0].QueueBytes(), Incarnation: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}); err != nil {
 		t.Fatal(err)
 	}
 	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
-	up := transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionUp, InnerMTU: 1280}
-	down := transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionDown}
+	up := transport.Event{PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: 2, Type: transport.EventSessionUp, InnerMTU: 1280}
+	down := transport.Event{PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: 2, Type: transport.EventSessionDown}
 	if !manager.emitLifecycle(up) || !manager.emitLifecycle(down) {
 		t.Fatal("live lifecycle transition was rejected")
 	}
@@ -456,10 +494,10 @@ func TestLifecycleBrokerCoalescesToLatestFinalState(t *testing.T) {
 	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
 	for generation := uint64(1); generation <= 2; generation++ {
 		if !manager.emitLifecycle(transport.Event{
-			PeerID: peerID, RunGeneration: 1, Generation: generation,
+			PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: generation,
 			Type: transport.EventSessionUp, InnerMTU: 1280,
 		}) || !manager.emitLifecycle(transport.Event{
-			PeerID: peerID, RunGeneration: 1, Generation: generation,
+			PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: generation,
 			Type: transport.EventSessionDown,
 		}) {
 			t.Fatal("lifecycle transition was rejected")
@@ -489,6 +527,52 @@ func TestLifecycleBrokerCoalescesToLatestFinalState(t *testing.T) {
 	}
 }
 
+func TestLifecycleBrokerSeparatesPeerIncarnations(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{EventBuffer: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	manager.events <- transport.Event{Type: transport.EventPathMTUChanged}
+	if manager.emitLifecycle(transport.Event{
+		PeerID: peerID, RunGeneration: 1, Generation: 1, Type: transport.EventSessionDown,
+	}) {
+		t.Fatal("zero-incarnation lifecycle event was accepted")
+	}
+	for incarnation := uint64(1); incarnation <= 2; incarnation++ {
+		if !manager.emitLifecycle(transport.Event{
+			PeerID: peerID, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
+			Type: transport.EventSessionDown, InnerMTU: 1280,
+		}) {
+			t.Fatalf("incarnation %d lifecycle event was rejected", incarnation)
+		}
+	}
+	<-manager.Events()
+	sawUp := make(map[uint64]bool)
+	sawDown := make(map[uint64]bool)
+	deadline := time.After(2 * time.Second)
+	for len(sawDown) != 2 {
+		select {
+		case event := <-manager.Events():
+			if event.PeerID != peerID {
+				continue
+			}
+			switch event.Type {
+			case transport.EventSessionUp:
+				sawUp[event.Incarnation] = true
+			case transport.EventSessionDown:
+				if !sawUp[event.Incarnation] {
+					t.Fatalf("incarnation %d Down was not preceded by its synthetic Up", event.Incarnation)
+				}
+				sawDown[event.Incarnation] = true
+			}
+		case <-deadline:
+			t.Fatalf("broker delivered Up=%v Down=%v", sawUp, sawDown)
+		}
+	}
+}
+
 func TestSessionUpPublicationCanBeCanceled(t *testing.T) {
 	resolved, peerID := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{EventBuffer: 1})
@@ -501,7 +585,7 @@ func TestSessionUpPublicationCanBeCanceled(t *testing.T) {
 	result := make(chan bool, 1)
 	go func() {
 		result <- manager.emitSessionUp(ctx, transport.Event{
-			PeerID: peerID, RunGeneration: 1, Generation: 1,
+			PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: 1,
 			Type: transport.EventSessionUp, InnerMTU: 1280,
 		})
 	}()
