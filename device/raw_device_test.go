@@ -224,7 +224,7 @@ func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
 	var spoofReleases atomic.Int32
 	spoofBuffer := append([]byte(nil), spoofed...)
 	spoofPacket, _ := transport.NewPacket(spoofBuffer, 0, len(spoofBuffer), func() { spoofReleases.Add(1) })
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: spoofPacket})
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: spoofPacket})
 	expectNoRawPacket(t, tuns[1])
 	if got := spoofReleases.Load(); got != 1 {
 		t.Fatalf("spoofed packet released %d times, want 1", got)
@@ -240,7 +240,7 @@ func TestRawDeviceDropsSpoofedAndOldGenerationPackets(t *testing.T) {
 	var staleReleases atomic.Int32
 	staleBuffer := append([]byte(nil), valid...)
 	stalePacket, _ := transport.NewPacket(staleBuffer, 0, len(staleBuffer), func() { staleReleases.Add(1) })
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: stalePacket})
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 2, Generation: 1, Type: transport.EventPacket, Packet: stalePacket})
 	expectNoRawPacket(t, tuns[1])
 	if got := staleReleases.Load(); got != 1 {
 		t.Fatalf("stale packet released %d times, want 1", got)
@@ -253,7 +253,7 @@ func TestRawDeviceCopiesExactSliceToHeadroomAndReleasesOnce(t *testing.T) {
 	var releases atomic.Int32
 	buffer := append([]byte(nil), packetBytes...)
 	packet, _ := transport.NewPacket(buffer, 0, len(buffer), func() { releases.Add(1) })
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 1, Type: transport.EventPacket, Packet: packet})
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: packet})
 	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, packetBytes) {
 		t.Fatalf("copied packet changed: got %x want %x", got, packetBytes)
 	}
@@ -276,12 +276,13 @@ func TestRawDeviceRechecksQueuedPacketGenerationBeforeTUNWrite(t *testing.T) {
 
 	// Model a packet already dequeued by the writer when a replacement session
 	// becomes active. The final write linearization must reject it.
-	managers[1].InjectEvent(transport.Event{PeerID: ids[0], Generation: 2, Type: transport.EventSessionUp})
+	managers[1].InjectEvent(transport.Event{PeerID: ids[0], RunGeneration: 1, Generation: 2, Type: transport.EventSessionUp})
 	waitGeneration(t, devices[1], ids[0], 2)
 	writeItems, bufs := devices[1].beginTUNWrite([]rawInboundPacket{{
-		peerID:     ids[0],
-		generation: 1,
-		packet:     packet,
+		peerID:        ids[0],
+		runGeneration: 1,
+		generation:    1,
+		packet:        packet,
 	}}, nil)
 	if len(writeItems) != 0 || len(bufs) != 0 {
 		t.Fatalf("stale dequeued packet was committed: items=%d buffers=%d", len(writeItems), len(bufs))
@@ -293,6 +294,50 @@ func TestRawDeviceRechecksQueuedPacketGenerationBeforeTUNWrite(t *testing.T) {
 	}
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("queued stale packet released %d times, want 1", got)
+	}
+}
+
+func TestRawDeviceIgnoresSessionEventsFromPreviousRun(t *testing.T) {
+	devices, tuns, managers, ids := newRawDevicePair(t)
+	device := devices[1]
+	manager := managers[1]
+	peerID := ids[0]
+	if err := device.Down(); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, device, peerID, 2)
+	if got := device.activeRunGeneration.Load(); got != 2 {
+		t.Fatalf("active run generation = %d, want 2", got)
+	}
+
+	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
+	copy(buffer[transport.PacketHeadroom:], packetBytes)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { releases.Add(1) })
+	// These events are ordered on one manager channel. Waiting for the packet
+	// release proves both stale control events were dispatched first.
+	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 99, Type: transport.EventSessionUp})
+	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 2, Type: transport.EventSessionDown})
+	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 1, Generation: 99, Type: transport.EventPacket, Packet: packet})
+	deadline := time.Now().Add(time.Second)
+	for releases.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("stale-run packet released %d times, want 1", got)
+	}
+	if !device.generationActive(peerID, 2) {
+		t.Fatal("stale-run SessionUp/Down changed the active session generation")
+	}
+	expectNoRawPacket(t, tuns[1])
+
+	manager.InjectEvent(transport.Event{PeerID: peerID, RunGeneration: 2, Generation: 2, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
+	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, packetBytes) {
+		t.Fatalf("current-run packet changed: got %x want %x", got, packetBytes)
 	}
 }
 
@@ -371,7 +416,7 @@ func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
 	}
 	waitGeneration(t, device, id, 1)
 	packetBytes := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
-	manager.InjectEvent(transport.Event{PeerID: id, Generation: 1, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
+	manager.InjectEvent(transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: transport.NewPacketCopy(packetBytes)})
 	select {
 	case <-tunDevice.writeStarted:
 	case <-time.After(time.Second):
@@ -412,7 +457,7 @@ func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
 	buffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
 	copy(buffer[transport.PacketHeadroom:], packetBytes)
 	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, len(packetBytes), func() { inFlightReleases.Add(1) })
-	manager.InjectEvent(transport.Event{PeerID: id, Generation: 1, Type: transport.EventPacket, Packet: packet})
+	manager.InjectEvent(transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: packet})
 	select {
 	case <-tunDevice.writeStarted:
 	case <-time.After(time.Second):
@@ -437,7 +482,7 @@ func TestRawDeviceDownDoesNotWaitForInFlightTUNWrite(t *testing.T) {
 	postDownBuffer := make([]byte, transport.PacketHeadroom+len(packetBytes))
 	copy(postDownBuffer[transport.PacketHeadroom:], packetBytes)
 	postDown, _ := transport.NewPacket(postDownBuffer, transport.PacketHeadroom, len(packetBytes), func() { postDownReleases.Add(1) })
-	manager.InjectEvent(transport.Event{PeerID: id, Generation: 1, Type: transport.EventPacket, Packet: postDown})
+	manager.InjectEvent(transport.Event{PeerID: id, RunGeneration: 1, Generation: 1, Type: transport.EventPacket, Packet: postDown})
 	deadline := time.Now().Add(time.Second)
 	for postDownReleases.Load() != 1 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)

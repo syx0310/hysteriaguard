@@ -14,9 +14,10 @@ import (
 )
 
 type rawInboundPacket struct {
-	peerID     transport.PeerID
-	generation uint64
-	packet     *transport.Packet
+	peerID        transport.PeerID
+	runGeneration uint64
+	generation    uint64
+	packet        *transport.Packet
 }
 
 // rawInboundQueue retains session identity until the final TUN write. The

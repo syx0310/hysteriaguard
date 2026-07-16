@@ -49,12 +49,14 @@ type Manager struct {
 	events         chan transport.Event
 	closed         chan struct{}
 
-	running  bool
-	terminal bool
-	runCtx   context.Context
-	runStop  context.CancelFunc
-	runID    uint64
-	mark     uint32
+	running           bool
+	terminal          bool
+	runCtx            context.Context
+	runStop           context.CancelFunc
+	runID             uint64
+	runGeneration     uint64
+	nextRunGeneration uint64
+	mark              uint32
 
 	producers   sync.WaitGroup
 	supervisors sync.WaitGroup
@@ -131,7 +133,7 @@ func (m *Manager) emit(event transport.Event) bool {
 	return m.emitAcquired(event)
 }
 
-func (m *Manager) Start(parent context.Context, _ transport.DeviceConfig) error {
+func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) error {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -160,15 +162,24 @@ func (m *Manager) Start(parent context.Context, _ transport.DeviceConfig) error 
 	m.runStop = runStop
 	m.runID++
 	runID := m.runID
+	runGeneration := config.RunGeneration
+	if runGeneration == 0 {
+		m.nextRunGeneration++
+		runGeneration = m.nextRunGeneration
+	} else if runGeneration > m.nextRunGeneration {
+		m.nextRunGeneration = runGeneration
+	}
+	m.runGeneration = runGeneration
 	upEvents := make([]transport.Event, 0, len(m.peers))
 	for id, peer := range m.peers {
 		m.lastGeneration[id]++
 		peer.generation = m.lastGeneration[id]
 		peer.active = true
 		upEvents = append(upEvents, transport.Event{
-			PeerID:     id,
-			Generation: peer.generation,
-			Type:       transport.EventSessionUp,
+			PeerID:        id,
+			RunGeneration: runGeneration,
+			Generation:    peer.generation,
+			Type:          transport.EventSessionUp,
 		})
 	}
 	m.running = true
@@ -270,13 +281,15 @@ func (m *Manager) deliver(ctx context.Context, id transport.PeerID, packet *tran
 		return
 	}
 	generation := peer.generation
+	runGeneration := m.runGeneration
 	m.producers.Add(1)
 	m.mu.Unlock()
 	m.emitAcquiredContext(ctx, transport.Event{
-		PeerID:     id,
-		Generation: generation,
-		Type:       transport.EventPacket,
-		Packet:     packet,
+		PeerID:        id,
+		RunGeneration: runGeneration,
+		Generation:    generation,
+		Type:          transport.EventPacket,
+		Packet:        packet,
 	})
 }
 
@@ -297,10 +310,11 @@ func (m *Manager) stopLocked(emitDown bool) error {
 		m.runStop()
 	}
 	type stoppedPeer struct {
-		id         transport.PeerID
-		generation uint64
-		queue      *transport.PacketQueue
-		done       chan struct{}
+		id            transport.PeerID
+		runGeneration uint64
+		generation    uint64
+		queue         *transport.PacketQueue
+		done          chan struct{}
 	}
 	stopped := make([]stoppedPeer, 0, len(m.peers))
 	for id, peer := range m.peers {
@@ -308,7 +322,7 @@ func (m *Manager) stopLocked(emitDown bool) error {
 		if peer.cancel != nil {
 			peer.cancel()
 		}
-		stopped = append(stopped, stoppedPeer{id, peer.generation, peer.queue, peer.done})
+		stopped = append(stopped, stoppedPeer{id, m.runGeneration, peer.generation, peer.queue, peer.done})
 	}
 	m.mu.Unlock()
 
@@ -320,14 +334,45 @@ func (m *Manager) stopLocked(emitDown bool) error {
 	}
 	if emitDown {
 		for _, peer := range stopped {
-			m.emit(transport.Event{
-				PeerID:     peer.id,
-				Generation: peer.generation,
-				Type:       transport.EventSessionDown,
+			m.emitBestEffort(transport.Event{
+				PeerID:        peer.id,
+				RunGeneration: peer.runGeneration,
+				Generation:    peer.generation,
+				Type:          transport.EventSessionDown,
 			})
 		}
 	}
 	return nil
+}
+
+// emitBestEffort publishes lifecycle notifications without allowing an
+// unconsumed/full Events channel to hold lifecycle locks or block Close.
+func (m *Manager) emitBestEffort(event transport.Event) bool {
+	m.mu.Lock()
+	if m.terminal {
+		m.mu.Unlock()
+		if event.Packet != nil {
+			event.Packet.Release()
+		}
+		return false
+	}
+	m.producers.Add(1)
+	m.mu.Unlock()
+	defer m.producers.Done()
+	select {
+	case m.events <- event:
+		return true
+	case <-m.closed:
+		if event.Packet != nil {
+			event.Packet.Release()
+		}
+		return false
+	default:
+		if event.Packet != nil {
+			event.Packet.Release()
+		}
+		return false
+	}
 }
 
 func (m *Manager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
@@ -369,7 +414,7 @@ func (m *Manager) AddPeer(id transport.PeerID, config transport.PeerConfig) erro
 			m.rollbackPeerAdd(id, peer)
 			return transport.ErrClosed
 		}
-		if !m.emitAcquiredLocked(m.runCtx, transport.Event{PeerID: id, Generation: peer.generation, Type: transport.EventSessionUp}) {
+		if !m.emitAcquiredLocked(m.runCtx, transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: peer.generation, Type: transport.EventSessionUp}) {
 			m.eventMu.Unlock()
 			m.rollbackPeerAdd(id, peer)
 			if err := m.runCtx.Err(); err != nil {
@@ -445,7 +490,7 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	}
 	peer.queue.Close()
 	if wasActive {
-		m.emit(transport.Event{PeerID: id, Generation: generation, Type: transport.EventSessionDown})
+		m.emitBestEffort(transport.Event{PeerID: id, RunGeneration: m.runGeneration, Generation: generation, Type: transport.EventSessionDown})
 	}
 	return nil
 }

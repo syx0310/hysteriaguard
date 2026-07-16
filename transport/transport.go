@@ -43,6 +43,9 @@ type PeerID [32]byte
 type DeviceConfig struct {
 	MaxInnerPacketSize int
 	TUNBatchSize       int
+	// RunGeneration identifies one reusable Manager Start/Stop run. Every
+	// event produced by that run must carry the same non-zero value.
+	RunGeneration uint64
 }
 
 // PeerConfig contains limits common to all transport implementations.
@@ -92,12 +95,13 @@ const (
 // EventPacket transfers ownership of Packet to the event consumer. Packet is
 // nil for all other event types.
 type Event struct {
-	PeerID     PeerID
-	Generation uint64
-	Type       EventType
-	Packet     *Packet
-	InnerMTU   int
-	Err        error
+	PeerID        PeerID
+	RunGeneration uint64
+	Generation    uint64
+	Type          EventType
+	Packet        *Packet
+	InnerMTU      int
+	Err           error
 }
 
 // Manager owns raw packet transport sessions. Start and Stop are reusable;

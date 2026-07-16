@@ -273,6 +273,77 @@ func TestManagerParentContextCancellationStopsAndDrains(t *testing.T) {
 	destination.Close()
 }
 
+func TestManagerParentCancellationThenCloseDoesNotDeadlock(t *testing.T) {
+	manager := NewManager(Options{UnbufferedEvents: true})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan error, 1)
+	go func() { started <- manager.Start(ctx, transport.DeviceConfig{}) }()
+	nextEvent(t, manager)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	deadline := time.Now().Add(time.Second)
+	for {
+		manager.mu.Lock()
+		running := manager.running
+		manager.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("parent cancellation did not begin stopping the manager")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked behind an unconsumed SessionDown")
+	}
+}
+
+func TestManagerCloseFromFirstOfMultipleSessionDowns(t *testing.T) {
+	manager := NewManager(Options{EventBuffer: 1})
+	for _, id := range []transport.PeerID{testPeerID(1), testPeerID(2)} {
+		if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan error, 1)
+	go func() { started <- manager.Start(ctx, transport.DeviceConfig{}) }()
+	nextEvent(t, manager)
+	nextEvent(t, manager)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	down := nextEvent(t, manager)
+	if down.Type != transport.EventSessionDown {
+		t.Fatalf("event after cancellation = %v, want SessionDown", down.Type)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked after the first SessionDown")
+	}
+}
+
 func TestManagerStopReleasesQueuedPacketOnce(t *testing.T) {
 	manager := NewManager(Options{})
 	id := testPeerID(1)

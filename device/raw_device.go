@@ -67,8 +67,10 @@ type RawDevice struct {
 	configMu  sync.Mutex
 	peers     map[transport.PeerID]RawPeerConfig
 
-	generationMu sync.RWMutex
-	generations  map[transport.PeerID]uint64
+	generationMu        sync.RWMutex
+	generations         map[transport.PeerID]uint64
+	nextRunGeneration   atomic.Uint64
+	activeRunGeneration atomic.Uint64
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -156,15 +158,19 @@ func (d *RawDevice) Up() error {
 		return nil
 	}
 	d.writeGate.Lock()
+	runGeneration := d.nextRunGeneration.Add(1)
+	d.activeRunGeneration.Store(runGeneration)
 	d.state.value.Store(uint32(rawDeviceUp))
 	d.writeGate.Unlock()
 	err := d.transport.Start(d.ctx, transport.DeviceConfig{
 		MaxInnerPacketSize: d.config.MaxInnerPacketSize,
 		TUNBatchSize:       d.BatchSize(),
+		RunGeneration:      runGeneration,
 	})
 	if err != nil {
 		d.writeGate.Lock()
 		d.state.value.Store(uint32(rawDeviceDown))
+		d.activeRunGeneration.Store(0)
 		d.clearGenerationsLocked()
 		d.writeGate.Unlock()
 		_ = d.transport.Stop()
@@ -184,6 +190,7 @@ func (d *RawDevice) Down() error {
 	}
 	d.writeGate.Lock()
 	d.state.value.Store(uint32(rawDeviceDown))
+	d.activeRunGeneration.Store(0)
 	d.clearGenerationsLocked()
 	d.writeGate.Unlock()
 	err := d.transport.Stop()
@@ -390,22 +397,32 @@ func (d *RawDevice) readTUNEvents() {
 func (d *RawDevice) readTransportEvents() {
 	defer d.wg.Done()
 	for event := range d.transport.Events() {
+		if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() {
+			if event.Packet != nil {
+				event.Packet.Release()
+			}
+			continue
+		}
 		switch event.Type {
 		case transport.EventSessionUp:
 			d.writeGate.Lock()
-			d.generationMu.Lock()
-			if event.Generation > d.generations[event.PeerID] {
-				d.generations[event.PeerID] = event.Generation
+			if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
+				d.generationMu.Lock()
+				if event.Generation > d.generations[event.PeerID] {
+					d.generations[event.PeerID] = event.Generation
+				}
+				d.generationMu.Unlock()
 			}
-			d.generationMu.Unlock()
 			d.writeGate.Unlock()
 		case transport.EventSessionDown:
 			d.writeGate.Lock()
-			d.generationMu.Lock()
-			if d.generations[event.PeerID] == event.Generation {
-				delete(d.generations, event.PeerID)
+			if event.RunGeneration == d.activeRunGeneration.Load() && d.deviceState() == rawDeviceUp {
+				d.generationMu.Lock()
+				if d.generations[event.PeerID] == event.Generation {
+					delete(d.generations, event.PeerID)
+				}
+				d.generationMu.Unlock()
 			}
-			d.generationMu.Unlock()
 			d.writeGate.Unlock()
 		case transport.EventPacket:
 			d.acceptTransportPacket(event)
@@ -421,7 +438,7 @@ func (d *RawDevice) acceptTransportPacket(event transport.Event) {
 	if packet.Released() {
 		return
 	}
-	if d.isClosing() || d.deviceState() != rawDeviceUp || !d.generationActive(event.PeerID, event.Generation) {
+	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() || d.isClosing() || d.deviceState() != rawDeviceUp || !d.generationActive(event.PeerID, event.Generation) {
 		packet.Release()
 		return
 	}
@@ -447,9 +464,10 @@ func (d *RawDevice) acceptTransportPacket(event transport.Event) {
 		packet = copyPacket
 	}
 	d.inbound.enqueue(rawInboundPacket{
-		peerID:     event.PeerID,
-		generation: event.Generation,
-		packet:     packet,
+		peerID:        event.PeerID,
+		runGeneration: event.RunGeneration,
+		generation:    event.Generation,
+		packet:        packet,
 	})
 }
 
@@ -514,7 +532,7 @@ func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]ra
 	writeItems := items[:0]
 	if !d.closing.Load() && d.deviceState() == rawDeviceUp {
 		for _, item := range items {
-			if d.generations[item.peerID] == item.generation && item.generation != 0 {
+			if item.runGeneration == d.activeRunGeneration.Load() && item.runGeneration != 0 && d.generations[item.peerID] == item.generation && item.generation != 0 {
 				writeItems = append(writeItems, item)
 			} else {
 				item.packet.Release()
@@ -598,6 +616,7 @@ func (d *RawDevice) Close() error {
 		d.configMu.Lock()
 		d.state.Lock()
 		d.writeGate.Lock()
+		d.activeRunGeneration.Store(0)
 		d.state.value.Store(uint32(rawDeviceClosed))
 		d.writeGate.Unlock()
 		d.state.Unlock()
