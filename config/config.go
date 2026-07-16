@@ -399,7 +399,10 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes int) error {
 		return fmt.Errorf("%s.FallbackCongestion must be bbr or reno", field)
 	}
 	if p.BBRProfile == "" {
-		p.BBRProfile = "default"
+		p.BBRProfile = "standard"
+	}
+	if p.BBRProfile != "standard" && p.BBRProfile != "conservative" && p.BBRProfile != "aggressive" {
+		return fmt.Errorf("%s.BBRProfile must be standard, conservative, or aggressive", field)
 	}
 	if p.DuplicateSessionPolicy == "" {
 		p.DuplicateSessionPolicy = "replace-old"

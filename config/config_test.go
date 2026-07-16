@@ -56,6 +56,9 @@ SourceIPs = []
 	if cfg.Interface.MTU != 1280 || cfg.Transport.IdleTimeout.Duration() != 30*time.Second {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
+	if cfg.Peers[0].BBRProfile != "standard" || cfg.Peers[1].BBRProfile != "standard" {
+		t.Fatalf("default BBR profiles were not normalized: %q, %q", cfg.Peers[0].BBRProfile, cfg.Peers[1].BBRProfile)
+	}
 	if got := uint64(cfg.Peers[0].MaxTx); got != 10_000_000 {
 		t.Fatalf("MaxTx = %d", got)
 	}
@@ -68,6 +71,17 @@ SourceIPs = []
 	}
 	if _, err := Load(encoded); err != nil {
 		t.Fatalf("round trip failed: %v\n%s", err, encoded)
+	}
+}
+
+func TestLoadValidatesBBRProfile(t *testing.T) {
+	valid := strings.Replace(minimalConfig(), "SourceIPs = []", "SourceIPs = []\nBBRProfile = \"aggressive\"", 1)
+	if _, err := Load([]byte(valid)); err != nil {
+		t.Fatalf("valid BBR profile rejected: %v", err)
+	}
+	invalid := strings.Replace(minimalConfig(), "SourceIPs = []", "SourceIPs = []\nBBRProfile = \"default\"", 1)
+	if _, err := Load([]byte(invalid)); err == nil || !strings.Contains(err.Error(), "BBRProfile") {
+		t.Fatalf("invalid BBR profile error = %v", err)
 	}
 }
 
