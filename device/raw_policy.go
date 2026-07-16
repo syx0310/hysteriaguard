@@ -37,13 +37,6 @@ func normalizePrefix(prefix netip.Prefix) (netip.Prefix, error) {
 	}
 	addr := prefix.Addr()
 	bits := prefix.Bits()
-	if addr.Is4In6() {
-		if bits < 96 {
-			return netip.Prefix{}, ErrInvalidPrefix
-		}
-		addr = addr.Unmap()
-		bits -= 96
-	}
 	if !addr.Is4() && !addr.Is6() {
 		return netip.Prefix{}, ErrInvalidPrefix
 	}
@@ -127,9 +120,6 @@ func (t *prefixTable[T]) Insert(prefix netip.Prefix, value T) error {
 
 func (t *prefixTable[T]) lookup(addr netip.Addr) (T, bool) {
 	var zero T
-	if addr.Is4In6() {
-		addr = addr.Unmap()
-	}
 	if !addr.Is4() && !addr.Is6() {
 		return zero, false
 	}

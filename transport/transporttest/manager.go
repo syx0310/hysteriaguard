@@ -50,6 +50,7 @@ type Manager struct {
 	closed         chan struct{}
 
 	running           bool
+	closing           bool
 	terminal          bool
 	runCtx            context.Context
 	runStop           context.CancelFunc
@@ -63,6 +64,8 @@ type Manager struct {
 	closeOnce   sync.Once
 	closeDone   chan struct{}
 	closeErr    error
+
+	beforeSendEnqueue func()
 }
 
 var _ transport.Manager = (*Manager)(nil)
@@ -86,7 +89,7 @@ func (m *Manager) Events() <-chan transport.Event { return m.events }
 func (m *Manager) acquireProducer() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		return false
 	}
 	m.producers.Add(1)
@@ -147,7 +150,7 @@ func (m *Manager) Start(parent context.Context, config transport.DeviceConfig) e
 	m.eventMu.Lock()
 
 	m.mu.Lock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		m.mu.Unlock()
 		m.eventMu.Unlock()
 		return transport.ErrClosed
@@ -215,7 +218,7 @@ func (m *Manager) superviseRun(ctx context.Context, runID uint64) {
 	<-ctx.Done()
 
 	m.mu.Lock()
-	shouldStop := !m.terminal && m.running && m.runID == runID
+	shouldStop := !m.closing && !m.terminal && m.running && m.runID == runID
 	m.mu.Unlock()
 	if !shouldStop {
 		return
@@ -224,7 +227,7 @@ func (m *Manager) superviseRun(ctx context.Context, runID uint64) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	m.mu.Lock()
-	shouldStop = !m.terminal && m.running && m.runID == runID
+	shouldStop = !m.closing && !m.terminal && m.running && m.runID == runID
 	m.mu.Unlock()
 	if shouldStop {
 		_ = m.stopLocked(true)
@@ -275,7 +278,7 @@ func (m *Manager) runPeer(ctx context.Context, id transport.PeerID, generation u
 func (m *Manager) deliver(ctx context.Context, id transport.PeerID, packet *transport.Packet) {
 	m.mu.Lock()
 	peer, ok := m.peers[id]
-	if !ok || !m.running || !peer.active || m.terminal {
+	if !ok || !m.running || !peer.active || m.closing || m.terminal {
 		m.mu.Unlock()
 		packet.Release()
 		return
@@ -349,7 +352,7 @@ func (m *Manager) stopLocked(emitDown bool) error {
 // unconsumed/full Events channel to hold lifecycle locks or block Close.
 func (m *Manager) emitBestEffort(event transport.Event) bool {
 	m.mu.Lock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		m.mu.Unlock()
 		if event.Packet != nil {
 			event.Packet.Release()
@@ -385,7 +388,7 @@ func (m *Manager) AddPeer(id transport.PeerID, config transport.PeerConfig) erro
 
 	m.eventMu.Lock()
 	m.mu.Lock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		m.mu.Unlock()
 		m.eventMu.Unlock()
 		queue.Close()
@@ -448,7 +451,7 @@ func (m *Manager) UpdatePeer(id transport.PeerID, config transport.PeerConfig) e
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	m.mu.Lock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		m.mu.Unlock()
 		return transport.ErrClosed
 	}
@@ -467,7 +470,7 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	m.mu.Lock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		m.mu.Unlock()
 		return transport.ErrClosed
 	}
@@ -508,7 +511,7 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 		}
 	}
 	m.mu.Lock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		m.mu.Unlock()
 		packet.Release()
 		return transport.SendResult{Status: transport.SendDroppedClosed, DroppedPackets: 1, DroppedBytes: packet.Len(), Err: transport.ErrClosed}
@@ -524,9 +527,15 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 		packet.Release()
 		return transport.SendResult{Status: transport.SendDroppedUnknownPeer, DroppedPackets: 1, DroppedBytes: packet.Len(), Err: transport.ErrUnknownPeer}
 	}
+	// Lock order is Manager.mu followed by PacketQueue.mu. Queue consumers
+	// release their queue lock before consulting Manager state, so Stop can
+	// linearize running=false before its later Drain without inversion.
 	queue := peer.queue
-	m.mu.Unlock()
+	if m.beforeSendEnqueue != nil {
+		m.beforeSendEnqueue()
+	}
 	result := queue.Enqueue(packet)
+	m.mu.Unlock()
 	if !result.Accepted {
 		if result.Reason == transport.QueueDropAlreadyReleased {
 			return transport.SendResult{
@@ -552,7 +561,7 @@ func (m *Manager) Send(id transport.PeerID, packet *transport.Packet) transport.
 func (m *Manager) SetMark(mark uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.terminal {
+	if m.closing || m.terminal {
 		return transport.ErrClosed
 	}
 	m.mark = mark
@@ -561,6 +570,10 @@ func (m *Manager) SetMark(mark uint32) error {
 
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.closing = true
+		close(m.closed)
+		m.mu.Unlock()
 		m.closeErr = m.close()
 		close(m.closeDone)
 	})
@@ -583,7 +596,6 @@ func (m *Manager) close() error {
 	}
 	m.mu.Lock()
 	m.terminal = true
-	close(m.closed)
 	peers := make([]*peer, 0, len(m.peers))
 	for _, peer := range m.peers {
 		peers = append(peers, peer)
@@ -608,6 +620,9 @@ func (m *Manager) LinkPeer(id transport.PeerID, remote *Manager, remotePeerID tr
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closing || m.terminal {
+		return transport.ErrClosed
+	}
 	peer, ok := m.peers[id]
 	if !ok {
 		return transport.ErrUnknownPeer
@@ -622,6 +637,9 @@ func (m *Manager) SetPeerDelay(id transport.PeerID, delay time.Duration) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closing || m.terminal {
+		return transport.ErrClosed
+	}
 	peer, ok := m.peers[id]
 	if !ok {
 		return transport.ErrUnknownPeer

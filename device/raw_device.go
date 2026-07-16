@@ -76,6 +76,7 @@ type RawDevice struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
+	closeErr  error
 	closed    chan struct{}
 }
 
@@ -597,19 +598,18 @@ func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int
 }
 
 func (d *RawDevice) Close() error {
-	var closeErr error
 	d.closeOnce.Do(func() {
 		// A committed TUN write may still be blocked. Close TUN first so the
 		// writer can return without coupling lifecycle locks to kernel I/O.
 		d.closing.Store(true)
 		if err := d.tun.Close(); err != nil {
-			closeErr = errors.Join(closeErr, err)
+			d.closeErr = errors.Join(d.closeErr, err)
 		}
 		if err := d.transport.Stop(); err != nil {
-			closeErr = errors.Join(closeErr, err)
+			d.closeErr = errors.Join(d.closeErr, err)
 		}
 		if err := d.transport.Close(); err != nil {
-			closeErr = errors.Join(closeErr, err)
+			d.closeErr = errors.Join(d.closeErr, err)
 		}
 		d.cancel()
 		d.inbound.close()
@@ -624,7 +624,7 @@ func (d *RawDevice) Close() error {
 		d.wg.Wait()
 		close(d.closed)
 	})
-	return closeErr
+	return d.closeErr
 }
 
 func (d *RawDevice) Wait() <-chan struct{} { return d.closed }

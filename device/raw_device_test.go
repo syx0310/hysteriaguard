@@ -34,6 +34,16 @@ type blockingWriteTUN struct {
 	writeOnce    sync.Once
 }
 
+type closeErrorTUN struct {
+	*rawTestTUN
+	err error
+}
+
+func (t *closeErrorTUN) Close() error {
+	_ = t.rawTestTUN.Close()
+	return t.err
+}
+
 type faultTransportManager struct {
 	transport.Manager
 	addErr    error
@@ -431,6 +441,36 @@ func TestRawDeviceCloseUnblocksInFlightTUNWrite(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Close deadlocked behind in-flight TUN write")
+	}
+}
+
+func TestRawDeviceCloseReturnsSameErrorToEveryCaller(t *testing.T) {
+	wantErr := errors.New("injected TUN close failure")
+	tunDevice := &closeErrorTUN{rawTestTUN: newRawTestTUN(1), err: wantErr}
+	manager := transporttest.NewManager(transporttest.Options{})
+	device, err := NewRawDevice(tunDevice, manager, NewLogger(LogLevelSilent, ""), RawDeviceConfig{MaxInnerPacketSize: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const callers = 32
+	results := make(chan error, callers)
+	var callersWG sync.WaitGroup
+	callersWG.Add(callers)
+	for range callers {
+		go func() {
+			defer callersWG.Done()
+			results <- device.Close()
+		}()
+	}
+	callersWG.Wait()
+	close(results)
+	for err := range results {
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Close error = %v, want injected error", err)
+		}
+	}
+	if err := device.Close(); !errors.Is(err, wantErr) {
+		t.Fatalf("subsequent Close error = %v, want injected error", err)
 	}
 }
 

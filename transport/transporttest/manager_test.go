@@ -4,6 +4,7 @@ package transporttest
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -372,4 +373,130 @@ func TestManagerStopReleasesQueuedPacketOnce(t *testing.T) {
 		t.Fatalf("release callback ran %d times after stale release, want 1", got)
 	}
 	manager.Close()
+}
+
+func TestManagerSendCannotEnqueueAfterStopDrain(t *testing.T) {
+	manager := NewManager(Options{})
+	id := testPeerID(1)
+	if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+
+	reachedEnqueue := make(chan struct{})
+	allowEnqueue := make(chan struct{})
+	manager.beforeSendEnqueue = func() {
+		close(reachedEnqueue)
+		<-allowEnqueue
+	}
+	var releases atomic.Int32
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases.Add(1) })
+	sendResult := make(chan transport.SendResult, 1)
+	go func() { sendResult <- manager.Send(id, packet) }()
+	<-reachedEnqueue
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop crossed the send linearization point early: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(allowEnqueue)
+	if result := <-sendResult; !result.Accepted() {
+		t.Fatalf("Send result = %+v, want accepted before Stop", result)
+	}
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("packet released %d times after Stop, want 1", got)
+	}
+	manager.beforeSendEnqueue = nil
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEvent(t, manager)
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("old-run packet survived into restart; releases=%d", got)
+	}
+	manager.Close()
+}
+
+func TestManagerCloseUnblocksStartWithFullEvents(t *testing.T) {
+	manager := NewManager(Options{EventBuffer: 1})
+	for _, id := range []transport.PeerID{testPeerID(1), testPeerID(2)} {
+		if err := manager.AddPeer(id, transport.PeerConfig{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := make(chan error, 1)
+	go func() { started <- manager.Start(context.Background(), transport.DeviceConfig{}) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		manager.mu.Lock()
+		running := manager.running
+		manager.mu.Unlock()
+		if running && len(manager.events) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Start did not block on the full Events channel")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock SessionUp publication")
+	}
+	if err := <-started; !errors.Is(err, transport.ErrClosed) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start error = %v, want ErrClosed or context.Canceled", err)
+	}
+}
+
+func TestManagerCloseUnblocksRunningAddPeer(t *testing.T) {
+	manager := NewManager(Options{UnbufferedEvents: true})
+	if err := manager.Start(context.Background(), transport.DeviceConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	id := testPeerID(1)
+	added := make(chan error, 1)
+	go func() { added <- manager.AddPeer(id, transport.PeerConfig{}) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		manager.mu.Lock()
+		peer := manager.peers[id]
+		active := peer != nil && peer.active
+		manager.mu.Unlock()
+		if active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("AddPeer did not reach SessionUp publication")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- manager.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock AddPeer SessionUp publication")
+	}
+	if err := <-added; !errors.Is(err, transport.ErrClosed) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("AddPeer error = %v, want ErrClosed or context.Canceled", err)
+	}
 }

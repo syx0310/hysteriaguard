@@ -42,15 +42,29 @@ func TestRawPoliciesSeparateRoutesFromSources(t *testing.T) {
 	}
 }
 
-func TestPrefixTableMappedIPv4Prefix(t *testing.T) {
-	var table prefixTable[int]
-	if err := table.Insert(mustPrefix("::ffff:192.0.2.0/120"), 7); err != nil {
+func TestRawPoliciesPreserveMappedIPv6Family(t *testing.T) {
+	var policies rawPolicies
+	ipv4Peer, mappedIPv6Peer := rawPeerID(1), rawPeerID(2)
+	if err := policies.setPeer(ipv4Peer, []netip.Prefix{mustPrefix("192.0.2.0/24")}, []netip.Prefix{mustPrefix("192.0.2.0/24")}); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := table.lookup(netip.MustParseAddr("192.0.2.4")); !ok || got != 7 {
-		t.Fatalf("mapped IPv4 lookup = %d, %v", got, ok)
+	mapped := netip.MustParseAddr("::ffff:192.0.2.4")
+	if _, ok := policies.route(mapped); ok {
+		t.Fatal("IPv4 outbound route matched an IPv4-mapped IPv6 destination")
 	}
-	if err := table.Insert(mustPrefix("::ffff:0:0/80"), 8); err == nil {
-		t.Fatal("mapped prefix broader than IPv4 space unexpectedly accepted")
+	if policies.permitsSource(ipv4Peer, mapped) {
+		t.Fatal("IPv4 inbound policy authorized an IPv4-mapped IPv6 source")
+	}
+	if err := policies.setPeer(mappedIPv6Peer, []netip.Prefix{mustPrefix("::ffff:192.0.2.0/120")}, []netip.Prefix{mustPrefix("::ffff:192.0.2.0/120")}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := policies.route(mapped); !ok || got != mappedIPv6Peer {
+		t.Fatalf("mapped IPv6 route = %x, %v; want mapped IPv6 peer", got[0], ok)
+	}
+	if !policies.permitsSource(mappedIPv6Peer, mapped) {
+		t.Fatal("mapped IPv6 source did not match mapped IPv6 policy")
+	}
+	if got, ok := policies.route(netip.MustParseAddr("192.0.2.4")); !ok || got != ipv4Peer {
+		t.Fatalf("IPv4 route changed after mapped IPv6 insert: peer=%x ok=%v", got[0], ok)
 	}
 }
