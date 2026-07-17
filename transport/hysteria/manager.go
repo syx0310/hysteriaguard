@@ -795,7 +795,7 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 		spec:    spec,
 		setup:   make(chan struct{}, 1),
 	}
-	peerMetrics.txQueue.bind(queue)
+	m.metrics.bindPeerTXQueue(id, peerMetrics, queue)
 	peer.lifetime, peer.lifetimeCancel = context.WithCancel(context.Background())
 	m.peers[id] = peer
 	run := m.run

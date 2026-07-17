@@ -201,6 +201,35 @@ func (m *Metrics) peer(id transport.PeerID) *PeerMetrics {
 	return peer
 }
 
+// bindDedicatedQueueGauge keeps the process-lifetime overflow bucket from
+// retaining any one peer's queue when overflow gauges aren't exported.
+func (m *Metrics) bindDedicatedQueueGauge(id transport.PeerID, peer *PeerMetrics, queue *transport.PacketQueue, gauge *packetQueueGauge) *packetQueueGaugeBinding {
+	if m == nil || peer == nil || queue == nil || gauge == nil {
+		return nil
+	}
+	m.mu.RLock()
+	dedicated := m.peers[id] == peer
+	m.mu.RUnlock()
+	if !dedicated {
+		return nil
+	}
+	return gauge.bind(queue)
+}
+
+func (m *Metrics) bindPeerTXQueue(id transport.PeerID, peer *PeerMetrics, queue *transport.PacketQueue) *packetQueueGaugeBinding {
+	if peer == nil {
+		return nil
+	}
+	return m.bindDedicatedQueueGauge(id, peer, queue, &peer.txQueue)
+}
+
+func (m *Metrics) bindPeerRXQueue(id transport.PeerID, peer *PeerMetrics, queue *transport.PacketQueue) *packetQueueGaugeBinding {
+	if peer == nil {
+		return nil
+	}
+	return m.bindDedicatedQueueGauge(id, peer, queue, &peer.rxQueue)
+}
+
 // RetirePeer clears gauges after no worker can retain or update the returned
 // PeerMetrics pointer. The identity and its cumulative counters remain for the
 // process lifetime, so re-adding the same peer cannot make counters decrease.

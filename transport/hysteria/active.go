@@ -377,7 +377,7 @@ func (m *Manager) runIsCurrent(run *managerRun) bool {
 
 func (m *Manager) serveActiveSession(active *activeSession) error {
 	defer close(active.done)
-	rxQueueGauge := active.peer.metrics.rxQueue.bind(active.rxQueue)
+	rxQueueGauge := m.metrics.bindPeerRXQueue(active.peer.id, active.peer.metrics, active.rxQueue)
 	defer active.peer.metrics.rxQueue.clear(rxQueueGauge)
 	mtu := int(active.innerMTU.Load())
 	if mtu < pmtu.MinimumIPv6InnerMTU {
