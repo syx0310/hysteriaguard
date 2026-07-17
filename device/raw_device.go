@@ -85,16 +85,17 @@ type rawOutboundSnapshot struct {
 // RawDevice routes complete IP packets between TUN and a transport.Manager.
 // It starts no Noise, handshake, encryption, or decryption workers.
 type RawDevice struct {
-	tun       tun.Device
-	transport transport.Manager
-	log       *Logger
-	config    RawDeviceConfig
-	pool      *transport.PacketPool
-	inbound   *rawInboundQueue
-	icmp      *icmp.Limiter
-	localIPv4 netip.Addr
-	localIPv6 netip.Addr
-	policies  rawPolicies
+	tun        tun.Device
+	transport  transport.Manager
+	log        *Logger
+	config     RawDeviceConfig
+	pool       *transport.PacketPool
+	tunAcquire rawTUNPacketAcquire
+	inbound    *rawInboundQueue
+	icmp       *icmp.Limiter
+	localIPv4  netip.Addr
+	localIPv6  netip.Addr
+	policies   rawPolicies
 
 	state struct {
 		sync.Mutex
@@ -134,6 +135,10 @@ type RawDevice struct {
 }
 
 func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logger, config RawDeviceConfig) (*RawDevice, error) {
+	return newRawDevice(tunDevice, manager, logger, config, nil)
+}
+
+func newRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logger, config RawDeviceConfig, tunAcquire rawTUNPacketAcquire) (*RawDevice, error) {
 	if tunDevice == nil {
 		return nil, errors.New("nil TUN device")
 	}
@@ -156,6 +161,9 @@ func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 	pool, err := transport.NewPacketPool(config.MaxInnerPacketSize)
 	if err != nil {
 		return nil, err
+	}
+	if tunAcquire == nil {
+		tunAcquire = pool.Acquire
 	}
 	inbound, err := newRawInboundQueue(config.InboundQueueBytes)
 	if err != nil {
@@ -185,6 +193,7 @@ func NewRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 		log:                logger,
 		config:             config,
 		pool:               pool,
+		tunAcquire:         tunAcquire,
 		inbound:            inbound,
 		icmp:               icmpLimiter,
 		localIPv4:          localIPv4,
@@ -613,6 +622,62 @@ func appendPacketRelease(callbacks *transport.PacketReleaseCallbacks, packet *tr
 	callbacks.Append(deferred)
 }
 
+type rawTUNPacketAcquire func(int) (*transport.Packet, error)
+
+type rawTUNReadBatch struct {
+	packets []*transport.Packet
+	bufs    [][]byte
+	sizes   []int
+}
+
+func newRawTUNReadBatch(batchSize int) *rawTUNReadBatch {
+	return &rawTUNReadBatch{
+		packets: make([]*transport.Packet, batchSize),
+		bufs:    make([][]byte, batchSize),
+		sizes:   make([]int, batchSize),
+	}
+}
+
+func (b *rawTUNReadBatch) refill(packetSize int, acquire rawTUNPacketAcquire) error {
+	for i, packet := range b.packets {
+		if packet != nil {
+			// TUN consumes a prefix of the batch, so vacant slots are always a
+			// prefix as well. The remaining resident slots need no inspection.
+			return nil
+		}
+		packet, err := acquire(packetSize)
+		if err != nil {
+			return err
+		}
+		b.packets[i] = packet
+		b.bufs[i], _ = packet.Buffer()
+	}
+	return nil
+}
+
+// take transfers one TUN-populated slot to the caller. Every slot before the
+// count returned by TUN is consumed even when later packet validation fails.
+func (b *rawTUNReadBatch) take(index int) (*transport.Packet, int) {
+	packet := b.packets[index]
+	size := b.sizes[index]
+	b.packets[index] = nil
+	b.bufs[index] = nil
+	b.sizes[index] = 0
+	return packet, size
+}
+
+func (b *rawTUNReadBatch) releaseDeferred() (callbacks transport.PacketReleaseCallbacks) {
+	for i, packet := range b.packets {
+		if packet != nil {
+			appendPacketRelease(&callbacks, packet)
+		}
+		b.packets[i] = nil
+		b.bufs[i] = nil
+		b.sizes[i] = 0
+	}
+	return callbacks
+}
+
 func (d *RawDevice) captureOutbound(destination netip.Addr, betweenRunReads func()) (rawOutboundSnapshot, bool) {
 	runBefore := d.activeRunGeneration.Load()
 	if runBefore == 0 {
@@ -651,40 +716,29 @@ func (d *RawDevice) captureOutbound(destination netip.Addr, betweenRunReads func
 func (d *RawDevice) readTUN(worker *rawWorker) {
 	defer worker.finish()
 	batchSize := d.BatchSize()
-	packets := make([]*transport.Packet, batchSize)
-	bufs := make([][]byte, batchSize)
-	sizes := make([]int, batchSize)
+	batch := newRawTUNReadBatch(batchSize)
+	defer func() {
+		worker.submitCallbacks(batch.releaseDeferred())
+	}()
 
 	for {
 		var callbacks transport.PacketReleaseCallbacks
-		for i := range packets {
-			packet, err := d.pool.Acquire(d.config.MaxInnerPacketSize)
-			if err != nil {
-				for _, allocated := range packets {
-					if allocated != nil {
-						appendPacketRelease(&callbacks, allocated)
-					}
-				}
-				d.log.Errorf("Failed to allocate TUN packet: %v", err)
-				worker.submitCallbacks(callbacks)
-				return
-			}
-			packets[i] = packet
-			bufs[i], _ = packet.Buffer()
+		if err := batch.refill(d.config.MaxInnerPacketSize, d.tunAcquire); err != nil {
+			d.log.Errorf("Failed to allocate TUN packet: %v", err)
+			return
 		}
-		count, readErr := d.tun.Read(bufs, sizes, transport.PacketHeadroom)
+		count, readErr := d.tun.Read(batch.bufs, batch.sizes, transport.PacketHeadroom)
 		if count < 0 || count > batchSize {
 			readErr = fmt.Errorf("TUN returned invalid packet count %d", count)
 			count = 0
 		}
 		for i := 0; i < count; i++ {
-			packet := packets[i]
-			packets[i] = nil
-			if sizes[i] <= 0 || sizes[i] > d.config.MaxInnerPacketSize {
+			packet, size := batch.take(i)
+			if size <= 0 || size > d.config.MaxInnerPacketSize {
 				appendPacketRelease(&callbacks, packet)
 				continue
 			}
-			if err := packet.Truncate(sizes[i]); err != nil {
+			if err := packet.Truncate(size); err != nil {
 				appendPacketRelease(&callbacks, packet)
 				continue
 			}
@@ -715,14 +769,6 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 			}
 			d.transport.Send(snapshot.peerID, snapshot.identity, packet)
 		}
-		for i := range packets {
-			if packets[i] != nil {
-				appendPacketRelease(&callbacks, packets[i])
-				packets[i] = nil
-			}
-			bufs[i] = nil
-			sizes[i] = 0
-		}
 		if !worker.submitCallbacks(callbacks) {
 			return
 		}
@@ -732,6 +778,9 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 			}
 			if !d.isClosing() && !errors.Is(readErr, os.ErrClosed) {
 				d.log.Errorf("Failed to read packet from TUN device: %v", readErr)
+				// This worker unregisters before recursively closing the device, so
+				// release its resident slots before Close publishes completion.
+				worker.submitCallbacks(batch.releaseDeferred())
 				worker.unregister()
 				_ = d.Close()
 			}

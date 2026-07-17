@@ -72,6 +72,26 @@ type blockingSendManager struct {
 	calls    atomic.Int32
 }
 
+type rawTUNAcquireTracker struct {
+	mu       sync.Mutex
+	calls    int
+	failAt   int
+	failErr  error
+	packets  []*transport.Packet
+	releases map[*transport.Packet]int
+}
+
+type tooManySegmentsTUN struct {
+	*rawTestTUN
+	packet []byte
+	reads  atomic.Int32
+}
+
+type readErrorTUN struct {
+	*rawTestTUN
+	err error
+}
+
 func (m *faultTransportManager) AddPeer(id transport.PeerID, config transport.PeerConfig) error {
 	if m.addErr != nil {
 		return m.addErr
@@ -123,6 +143,68 @@ func newBlockingSendManager(manager transport.Manager) *blockingSendManager {
 		result:   make(chan transport.SendResult, 1),
 		observed: make(chan []byte, 16),
 	}
+}
+
+func newRawTUNAcquireTracker() *rawTUNAcquireTracker {
+	return &rawTUNAcquireTracker{releases: make(map[*transport.Packet]int)}
+}
+
+func (t *rawTUNAcquireTracker) acquire(size int) (*transport.Packet, error) {
+	t.mu.Lock()
+	t.calls++
+	call := t.calls
+	failAt, failErr := t.failAt, t.failErr
+	t.mu.Unlock()
+	if call == failAt {
+		return nil, failErr
+	}
+	var packet *transport.Packet
+	packet, err := transport.NewPacket(make([]byte, transport.PacketHeadroom+size), transport.PacketHeadroom, size, func() {
+		t.mu.Lock()
+		t.releases[packet]++
+		t.mu.Unlock()
+	})
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.packets = append(t.packets, packet)
+	t.mu.Unlock()
+	return packet, nil
+}
+
+func (t *rawTUNAcquireTracker) counts() (calls, acquired, released int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, count := range t.releases {
+		released += count
+	}
+	return t.calls, len(t.packets), released
+}
+
+func (t *rawTUNAcquireTracker) assertReleasedExactlyOnce(test *testing.T) {
+	test.Helper()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for index, packet := range t.packets {
+		if count := t.releases[packet]; count != 1 {
+			test.Errorf("packet %d release count = %d, want 1", index, count)
+		}
+	}
+}
+
+func waitRawTUNAcquireCalls(t *testing.T, tracker *rawTUNAcquireTracker, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		calls, _, _ := tracker.counts()
+		if calls == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	calls, _, _ := tracker.counts()
+	t.Fatalf("TUN packet acquire calls = %d, want %d", calls, want)
 }
 
 func (m *blockingSendManager) Send(id transport.PeerID, identity transport.SendIdentity, packet *transport.Packet) transport.SendResult {
@@ -194,6 +276,24 @@ func (t *rawTestTUN) Close() error {
 		close(t.events)
 	})
 	return nil
+}
+
+func (t *tooManySegmentsTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	read := t.reads.Add(1)
+	if read <= 2 {
+		n := copy(bufs[0][offset:], t.packet)
+		sizes[0] = n
+		if read == 1 {
+			return 1, tun.ErrTooManySegments
+		}
+		return 1, nil
+	}
+	<-t.closed
+	return 0, os.ErrClosed
+}
+
+func (t *readErrorTUN) Read([][]byte, []int, int) (int, error) {
+	return 0, t.err
 }
 
 func ipv6Packet(source, destination netip.Addr, payload []byte) []byte {
@@ -1158,6 +1258,273 @@ func TestRawDeviceBatchSizeUsesOnlyTUN(t *testing.T) {
 		t.Fatalf("batch size = %d, want TUN batch size 7", got)
 	}
 	device.Close()
+}
+
+func TestRawTUNReadBatchRetainsUnusedSlots(t *testing.T) {
+	tracker := newRawTUNAcquireTracker()
+	batch := newRawTUNReadBatch(128)
+	if err := batch.refill(1500, tracker.acquire); err != nil {
+		t.Fatal(err)
+	}
+	retained := append([]*transport.Packet(nil), batch.packets[1:]...)
+	for iteration := 0; iteration < 32; iteration++ {
+		packet, _ := batch.take(0)
+		if !packet.Release() {
+			t.Fatalf("iteration %d did not release consumed packet", iteration)
+		}
+		if err := batch.refill(1500, tracker.acquire); err != nil {
+			t.Fatal(err)
+		}
+		for index, packet := range retained {
+			if batch.packets[index+1] != packet {
+				t.Fatalf("iteration %d replaced unused slot %d", iteration, index+1)
+			}
+		}
+	}
+	batch.releaseDeferred().Run()
+	calls, acquired, released := tracker.counts()
+	if calls != 160 || acquired != 160 || released != 160 {
+		t.Fatalf("slot lifecycle = calls %d acquired %d released %d, want 160 each", calls, acquired, released)
+	}
+	tracker.assertReleasedExactlyOnce(t)
+}
+
+func TestRawTUNReadBatchRefillFailureReleasesAllResidents(t *testing.T) {
+	failure := errors.New("injected TUN packet allocation failure")
+	tracker := newRawTUNAcquireTracker()
+	tracker.failAt = 130
+	tracker.failErr = failure
+	batch := newRawTUNReadBatch(128)
+	if err := batch.refill(1500, tracker.acquire); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 2; index++ {
+		packet, _ := batch.take(index)
+		packet.Release()
+	}
+	if err := batch.refill(1500, tracker.acquire); !errors.Is(err, failure) {
+		t.Fatalf("refill error = %v, want injected failure", err)
+	}
+	callbacks := batch.releaseDeferred()
+	callbacks.Run()
+	callbacks.Run()
+	batch.releaseDeferred().Run()
+	calls, acquired, released := tracker.counts()
+	if calls != 130 || acquired != 129 || released != 129 {
+		t.Fatalf("failed refill lifecycle = calls %d acquired %d released %d", calls, acquired, released)
+	}
+	tracker.assertReleasedExactlyOnce(t)
+	for index := range batch.packets {
+		if batch.packets[index] != nil || batch.bufs[index] != nil || batch.sizes[index] != 0 {
+			t.Fatalf("slot %d retained state after release", index)
+		}
+	}
+}
+
+func TestRawDeviceTUNReadRetainsUnusedSlotsAndReleasesOnClose(t *testing.T) {
+	tests := []struct {
+		name  string
+		batch int
+	}{
+		{name: "batch-1", batch: 1},
+		{name: "batch-128", batch: 128},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tunDevice := newRawTestTUN(test.batch)
+			tracker := newRawTUNAcquireTracker()
+			device, err := newRawDevice(
+				tunDevice,
+				transporttest.NewManager(transporttest.Options{}),
+				NewLogger(LogLevelSilent, ""),
+				RawDeviceConfig{MaxInnerPacketSize: 1500},
+				tracker.acquire,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = device.Close() })
+			waitRawTUNAcquireCalls(t, tracker, test.batch)
+
+			packet := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), 20)
+			for range 8 {
+				tunDevice.outbound <- packet
+			}
+			waitRawTUNAcquireCalls(t, tracker, test.batch+8)
+			if err := device.Close(); err != nil {
+				t.Fatal(err)
+			}
+			calls, acquired, released := tracker.counts()
+			want := test.batch + 8
+			if calls != want || acquired != want || released != want {
+				t.Fatalf("closed slot lifecycle = calls %d acquired %d released %d, want %d each", calls, acquired, released, want)
+			}
+			tracker.assertReleasedExactlyOnce(t)
+		})
+	}
+}
+
+func TestRawDeviceTUNReadAcquireFailureReleasesResidentSlots(t *testing.T) {
+	failure := errors.New("injected TUN packet allocation failure")
+	tracker := newRawTUNAcquireTracker()
+	tracker.failAt = 65
+	tracker.failErr = failure
+	device, err := newRawDevice(
+		newRawTestTUN(128),
+		transporttest.NewManager(transporttest.Options{}),
+		NewLogger(LogLevelSilent, ""),
+		RawDeviceConfig{MaxInnerPacketSize: 1500},
+		tracker.acquire,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = device.Close() })
+	waitRawTUNAcquireCalls(t, tracker, 65)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, acquired, released := tracker.counts()
+		if acquired == 64 && released == 64 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	calls, acquired, released := tracker.counts()
+	if calls != 65 || acquired != 64 || released != 64 {
+		t.Fatalf("allocation failure lifecycle = calls %d acquired %d released %d", calls, acquired, released)
+	}
+	tracker.assertReleasedExactlyOnce(t)
+}
+
+func TestRawDeviceTUNReadErrorReleasesResidentSlotsBeforeClose(t *testing.T) {
+	tracker := newRawTUNAcquireTracker()
+	device, err := newRawDevice(
+		&readErrorTUN{rawTestTUN: newRawTestTUN(128), err: errors.New("injected TUN read failure")},
+		transporttest.NewManager(transporttest.Options{}),
+		NewLogger(LogLevelSilent, ""),
+		RawDeviceConfig{MaxInnerPacketSize: 1500},
+		tracker.acquire,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = device.Close() })
+	select {
+	case <-device.Wait():
+	case <-time.After(2 * time.Second):
+		t.Fatal("device did not close after fatal TUN read")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		calls, acquired, released := tracker.counts()
+		if calls == 128 && acquired == 128 && released == 128 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	calls, acquired, released := tracker.counts()
+	if calls != 128 || acquired != 128 || released != 128 {
+		t.Fatalf("fatal read lifecycle = calls %d acquired %d released %d", calls, acquired, released)
+	}
+	tracker.assertReleasedExactlyOnce(t)
+}
+
+func TestRawDeviceTUNReadContinuesAfterTooManySegments(t *testing.T) {
+	tunDevice := &tooManySegmentsTUN{
+		rawTestTUN: newRawTestTUN(128),
+		packet:     ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), 20),
+	}
+	tracker := newRawTUNAcquireTracker()
+	device, err := newRawDevice(
+		tunDevice,
+		transporttest.NewManager(transporttest.Options{}),
+		NewLogger(LogLevelSilent, ""),
+		RawDeviceConfig{MaxInnerPacketSize: 1500},
+		tracker.acquire,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = device.Close() })
+	waitRawTUNAcquireCalls(t, tracker, 130)
+	deadline := time.Now().Add(2 * time.Second)
+	for tunDevice.reads.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if reads := tunDevice.reads.Load(); reads != 3 {
+		t.Fatalf("TUN reads = %d, want 3 after ErrTooManySegments", reads)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	calls, acquired, released := tracker.counts()
+	if calls != 130 || acquired != 130 || released != 130 {
+		t.Fatalf("too-many-segments lifecycle = calls %d acquired %d released %d", calls, acquired, released)
+	}
+	tracker.assertReleasedExactlyOnce(t)
+}
+
+func BenchmarkRawTUNReadBatchRefill(b *testing.B) {
+	tests := []struct {
+		name     string
+		batch    int
+		consumed int
+	}{
+		{name: "batch-1-consumed-1", batch: 1, consumed: 1},
+		{name: "batch-128-consumed-1", batch: 128, consumed: 1},
+		{name: "batch-128-consumed-128", batch: 128, consumed: 128},
+	}
+	for _, test := range tests {
+		b.Run(test.name, func(b *testing.B) {
+			pool, err := transport.NewPacketPool(1500)
+			if err != nil {
+				b.Fatal(err)
+			}
+			batch := newRawTUNReadBatch(test.batch)
+			if err := batch.refill(1500, pool.Acquire); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				for index := 0; index < test.consumed; index++ {
+					packet, _ := batch.take(index)
+					packet.Release()
+				}
+				if err := batch.refill(1500, pool.Acquire); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(test.consumed), "packets/op")
+			batch.releaseDeferred().Run()
+		})
+	}
+}
+
+func BenchmarkRawTUNReadBatchRebuildAll(b *testing.B) {
+	pool, err := transport.NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	packets := make([]*transport.Packet, 128)
+	b.ReportAllocs()
+	b.ReportMetric(1, "packets/op")
+	for range b.N {
+		for index := range packets {
+			packets[index], err = pool.Acquire(1500)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		for index, packet := range packets {
+			packet.Release()
+			packets[index] = nil
+		}
+	}
 }
 
 func TestParseRawIPPacketRejectsUnsupportedIPv6Jumbogram(t *testing.T) {
