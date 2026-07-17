@@ -29,9 +29,9 @@ type Device interface {
 	Read(bufs [][]byte, sizes []int, offset int) (n int, err error)
 
 	// Write one or more packets to the device (without any additional headers).
-	// It returns the number of leading bufs consumed, including with a non-nil
-	// error; n must be in [0, len(bufs)]. A nonzero offset can be used to instruct
-	// the Device on where to begin writing from each packet contained within bufs.
+	// On a successful write it returns the number of packets written. A nonzero
+	// offset can be used to instruct the Device on where to begin writing from
+	// each packet contained within the bufs slice.
 	Write(bufs [][]byte, offset int) (int, error)
 
 	// MTU returns the MTU of the Device.

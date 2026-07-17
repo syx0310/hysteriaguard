@@ -1264,7 +1264,7 @@ func TestRawDeviceAccountsDequeuedPacketRejectedWhileDown(t *testing.T) {
 	waitRawReleaseCount(t, &releases, 1)
 }
 
-func TestRawDeviceAccountsPartialTUNWriteAndReleasesOnce(t *testing.T) {
+func TestRawDeviceAccountsAmbiguousTUNWriteAndReleasesOnce(t *testing.T) {
 	queue, err := newRawInboundQueue(4096)
 	if err != nil {
 		t.Fatal(err)
@@ -1282,8 +1282,8 @@ func TestRawDeviceAccountsPartialTUNWriteAndReleasesOnce(t *testing.T) {
 		}
 	}
 	snapshot := device.MetricsSnapshot()
-	if snapshot.TUNDeliveredPackets != 1 || snapshot.TUNDeliveredBytes != 20 || snapshot.TUNWriteDroppedPackets != 2 || snapshot.TUNWriteDroppedBytes != 70 {
-		t.Fatalf("partial TUN write metrics = %+v", snapshot)
+	if snapshot.TUNConsumedPackets != 0 || snapshot.TUNWriteDroppedPackets != 0 || snapshot.TUNWriteAmbiguousPackets != 3 || snapshot.TUNWriteAmbiguousBytes != 90 {
+		t.Fatalf("ambiguous TUN write metrics = %+v", snapshot)
 	}
 	callbacks.Run()
 	callbacks.Run()
@@ -1294,27 +1294,64 @@ func TestRawDeviceAccountsPartialTUNWriteAndReleasesOnce(t *testing.T) {
 	}
 }
 
-func TestNormalizeTUNWrittenPackets(t *testing.T) {
+func TestRawDeviceAccountsKnownPartialTUNWrite(t *testing.T) {
+	queue, err := newRawInboundQueue(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &RawDevice{inbound: queue}
+	items := make([]rawInboundPacket, 3)
+	for index, size := range []int{20, 30, 40} {
+		items[index].packet = newRawReleasePacket(t, make([]byte, size), transport.PacketHeadroom, nil)
+	}
+	callbacks := device.completeTUNWrite(items, 1, nil, transport.PacketReleaseCallbacks{})
+	snapshot := device.MetricsSnapshot()
+	if snapshot.TUNConsumedPackets != 1 || snapshot.TUNConsumedBytes != 20 || snapshot.TUNWriteDroppedPackets != 2 ||
+		snapshot.TUNWriteDroppedBytes != 70 || snapshot.TUNWriteAmbiguousPackets != 0 {
+		t.Fatalf("known partial TUN write metrics = %+v", snapshot)
+	}
+	callbacks.Run()
+}
+
+func TestRawDeviceTUNConsumedMeansAPIAcceptanceNotKernelDelivery(t *testing.T) {
+	queue, err := newRawInboundQueue(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &RawDevice{inbound: queue}
+	packet := newRawReleasePacket(t, make([]byte, 24), transport.PacketHeadroom, nil)
+	// Windows NativeTun can return len(bufs), nil after internally dropping a
+	// packet on ERROR_BUFFER_OVERFLOW. The only portable claim is API consumed.
+	callbacks := device.completeTUNWrite([]rawInboundPacket{{packet: packet}}, 1, nil, transport.PacketReleaseCallbacks{})
+	snapshot := device.MetricsSnapshot()
+	if snapshot.TUNConsumedPackets != 1 || snapshot.TUNConsumedBytes != 24 || snapshot.TUNWriteDroppedPackets != 0 || snapshot.TUNWriteAmbiguousPackets != 0 {
+		t.Fatalf("TUN API-consumed metrics = %+v", snapshot)
+	}
+	callbacks.Run()
+}
+
+func TestClassifyTUNWriteResult(t *testing.T) {
 	injected := errors.New("injected")
 	for _, test := range []struct {
 		name      string
 		written   int
 		submitted int
 		err       error
-		want      int
+		want      rawTUNWriteAccounting
 	}{
-		{name: "negative", written: -1, submitted: 3, want: 0},
-		{name: "full", written: 3, submitted: 3, want: 3},
-		{name: "partial", written: 1, submitted: 3, want: 1},
-		{name: "partial with error", written: 1, submitted: 3, err: injected, want: 1},
-		{name: "error before write", written: 0, submitted: 3, err: injected, want: 0},
-		{name: "full with error", written: 3, submitted: 3, err: injected, want: 3},
-		{name: "legacy successful bytes", written: 300, submitted: 3, want: 3},
-		{name: "invalid with error", written: 300, submitted: 3, err: injected, want: 0},
+		{name: "negative", written: -1, submitted: 3, want: rawTUNWriteAccounting{ambiguous: 3}},
+		{name: "full", written: 3, submitted: 3, want: rawTUNWriteAccounting{consumed: 3}},
+		{name: "partial", written: 1, submitted: 3, want: rawTUNWriteAccounting{consumed: 1, dropped: 2}},
+		{name: "partial with error", written: 1, submitted: 3, err: injected, want: rawTUNWriteAccounting{ambiguous: 3}},
+		{name: "large conforming partial with error", written: 20, submitted: 128, err: injected, want: rawTUNWriteAccounting{ambiguous: 128}},
+		{name: "error before write", written: 0, submitted: 3, err: injected, want: rawTUNWriteAccounting{ambiguous: 3}},
+		{name: "full with error", written: 3, submitted: 3, err: injected, want: rawTUNWriteAccounting{ambiguous: 3}},
+		{name: "linux successful byte count", written: 300, submitted: 3, want: rawTUNWriteAccounting{consumed: 3}},
+		{name: "linux byte count with error", written: 300, submitted: 3, err: injected, want: rawTUNWriteAccounting{ambiguous: 3}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := normalizeTUNWrittenPackets(test.written, test.submitted, test.err); got != test.want {
-				t.Fatalf("normalizeTUNWrittenPackets(%d, %d, %v) = %d, want %d", test.written, test.submitted, test.err, got, test.want)
+			if got := classifyTUNWriteResult(test.written, test.submitted, test.err); got != test.want {
+				t.Fatalf("classifyTUNWriteResult(%d, %d, %v) = %+v, want %+v", test.written, test.submitted, test.err, got, test.want)
 			}
 		})
 	}
@@ -2182,9 +2219,11 @@ func TestRawDeviceInboundQueueMetricsAccountEvictionAndDrain(t *testing.T) {
 	}
 	waitRawReleaseCount(t, &releases[0], 1)
 	snapshot = device.MetricsSnapshot()
-	if snapshot.TUNDeliveredPackets != 0 || snapshot.TUNWriteDroppedPackets != 1 || snapshot.TUNWriteDroppedBytes != uint64(len(data)) ||
+	if snapshot.TUNConsumedPackets != 0 || snapshot.TUNWriteDroppedPackets != 0 || snapshot.TUNWriteAmbiguousPackets != 1 || snapshot.TUNWriteAmbiguousBytes != uint64(len(data)) ||
 		snapshot.InboundQueueAcceptedPackets != snapshot.InboundQueueDroppedPackets+snapshot.TUNRejectedPackets+
-			snapshot.TUNWriteDroppedPackets+snapshot.TUNDeliveredPackets {
+			snapshot.TUNWriteDroppedPackets+snapshot.TUNWriteAmbiguousPackets+snapshot.TUNConsumedPackets ||
+		snapshot.InboundQueueAcceptedBytes != snapshot.InboundQueueDroppedBytes+snapshot.TUNRejectedBytes+
+			snapshot.TUNWriteDroppedBytes+snapshot.TUNWriteAmbiguousBytes+snapshot.TUNConsumedBytes {
 		t.Fatalf("final-stage accounting = %+v", snapshot)
 	}
 }

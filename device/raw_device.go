@@ -1181,37 +1181,38 @@ func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]ra
 	return writeItems, bufs, callbacks
 }
 
-// completeTUNWrite accounts the leading packets consumed under tun.Device's
-// Write contract, then releases every submitted Packet exactly once. A legacy
-// implementation returning bytes instead of packets is accepted only for a
-// successful full write; an out-of-range result paired with an error is treated
-// conservatively as writing no packets.
+type rawTUNWriteAccounting struct {
+	consumed  int
+	dropped   int
+	ambiguous int
+}
+
+// completeTUNWrite accounts only results proven by the Device API, then
+// releases every submitted Packet exactly once. Consumed means accepted by the
+// platform Device implementation; it does not claim delivery into the kernel.
 func (d *RawDevice) completeTUNWrite(items []rawInboundPacket, written int, writeErr error, callbacks transport.PacketReleaseCallbacks) transport.PacketReleaseCallbacks {
-	written = normalizeTUNWrittenPackets(written, len(items), writeErr)
-	deliveredPackets, deliveredBytes := rawInboundPacketStats(items[:written])
-	droppedPackets, droppedBytes := rawInboundPacketStats(items[written:])
-	d.metrics.observeTUNWrite(deliveredPackets, deliveredBytes, droppedPackets, droppedBytes)
+	accounting := classifyTUNWriteResult(written, len(items), writeErr)
+	consumedPackets, consumedBytes := rawInboundPacketStats(items[:accounting.consumed])
+	droppedPackets, droppedBytes := rawInboundPacketStats(items[accounting.consumed : accounting.consumed+accounting.dropped])
+	ambiguousPackets, ambiguousBytes := rawInboundPacketStats(items[len(items)-accounting.ambiguous:])
+	d.metrics.observeTUNWrite(consumedPackets, consumedBytes, droppedPackets, droppedBytes, ambiguousPackets, ambiguousBytes)
 	for _, item := range items {
 		appendPacketRelease(&callbacks, item.packet)
 	}
 	return callbacks
 }
 
-func normalizeTUNWrittenPackets(written, submitted int, writeErr error) int {
-	if written < 0 {
-		return 0
+func classifyTUNWriteResult(written, submitted int, writeErr error) rawTUNWriteAccounting {
+	if writeErr != nil || written < 0 {
+		return rawTUNWriteAccounting{ambiguous: submitted}
 	}
-	if written <= submitted {
-		return written
+	if written > submitted {
+		// Upstream tun_linux returns a successful byte count rather than a
+		// packet count. A nil error proves the entire submitted batch was
+		// consumed, but says nothing about subsequent kernel delivery.
+		return rawTUNWriteAccounting{consumed: submitted}
 	}
-	if writeErr == nil {
-		// Upstream tun_linux currently returns a successful byte count rather
-		// than the Device contract's packet count. With an error, GRO prevents
-		// reconstructing which original buffers were written, so that case is
-		// deliberately handled by the conservative return below.
-		return submitted
-	}
-	return 0
+	return rawTUNWriteAccounting{consumed: written, dropped: submitted - written}
 }
 
 func rawInboundPacketStats(items []rawInboundPacket) (packets, bytes int) {
