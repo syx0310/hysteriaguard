@@ -276,6 +276,50 @@ func TestSessionSendPacketsNativeBatchChunksAndCopies(t *testing.T) {
 	}
 }
 
+func TestNativeBatchWireBufferRetentionBoundary(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		capacity   int
+		wantRetain bool
+	}{
+		{name: "retain exact boundary", capacity: nativeBatchRetainedWireBytes, wantRetain: true},
+		{name: "drop above boundary", capacity: nativeBatchRetainedWireBytes + 1, wantRetain: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := &Session{}
+			session.batchBuffers.New = func() any { return &nativeBatchWireBuffer{} }
+			buffer := &nativeBatchWireBuffer{data: make([]byte, 1, test.capacity)}
+			backing := &buffer.data[:cap(buffer.data)][0]
+			for index := range buffer.payloads {
+				buffer.payloads[index] = buffer.data[:1]
+			}
+
+			// Put and Get stay on this goroutine without an intervening GC. The
+			// test intentionally doesn't require sync.Pool to survive a GC cycle.
+			session.releaseNativeBatchWireBuffer(buffer)
+			got := session.batchBuffers.Get().(*nativeBatchWireBuffer)
+			if got != buffer {
+				t.Fatal("same-goroutine pool lookup did not return the released buffer")
+			}
+			for index, payload := range got.payloads {
+				if payload != nil {
+					t.Fatalf("payload header %d retains the old backing", index)
+				}
+			}
+			if test.wantRetain {
+				if len(got.data) != 0 || cap(got.data) != test.capacity {
+					t.Fatalf("retained data = len %d cap %d, want len 0 cap %d", len(got.data), cap(got.data), test.capacity)
+				}
+				if &got.data[:cap(got.data)][0] != backing {
+					t.Fatal("boundary-sized backing was not reused")
+				}
+			} else if got.data != nil {
+				t.Fatalf("oversized backing retained with capacity %d", cap(got.data))
+			}
+		})
+	}
+}
+
 func TestSessionSendPacketsNativeSubmitsValidPrefix(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128

@@ -19,8 +19,10 @@ import (
 const requestCanceledCode = quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
 
 const (
-	nativeDatagramBatchSize      = 32
-	nativeBatchRetainedWireBytes = 256 << 10
+	nativeDatagramBatchSize = 32
+	// This retains a typical 32 x ~1200-byte batch while bounding the
+	// theoretical backing storage across 4096 sessions to 256 MiB.
+	nativeBatchRetainedWireBytes = 64 << 10
 )
 
 // probeContextID is deliberately not exported or registered. Peers discard
@@ -290,18 +292,7 @@ func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (sent int, 
 func (s *Session) sendPacketsNativeLocked(ctx context.Context, stream nativeBatchDatagramStream, packets [][]byte) (int, error) {
 	sent := 0
 	buffer := s.batchBuffers.Get().(*nativeBatchWireBuffer)
-	defer func() {
-		for index := range buffer.payloads {
-			buffer.payloads[index] = nil
-		}
-		if cap(buffer.data) <= nativeBatchRetainedWireBytes {
-			buffer.data = buffer.data[:0]
-		} else {
-			// A legal jumbo batch can approach 2 MiB. Don't retain it per session.
-			buffer.data = nil
-		}
-		s.batchBuffers.Put(buffer)
-	}()
+	defer s.releaseNativeBatchWireBuffer(buffer)
 
 	parseLimits := connectip.IPParseLimits{
 		MaxPacketBytes:      s.limits.MaxPacketBytes,
@@ -382,6 +373,19 @@ func (s *Session) sendPacketsNativeLocked(ctx context.Context, stream nativeBatc
 		chunkStart = validEnd
 	}
 	return sent, nil
+}
+
+func (s *Session) releaseNativeBatchWireBuffer(buffer *nativeBatchWireBuffer) {
+	for index := range buffer.payloads {
+		buffer.payloads[index] = nil
+	}
+	if cap(buffer.data) <= nativeBatchRetainedWireBytes {
+		buffer.data = buffer.data[:0]
+	} else {
+		// A legal jumbo batch can approach 2 MiB. Don't retain it per session.
+		buffer.data = nil
+	}
+	s.batchBuffers.Put(buffer)
 }
 
 func outboundPacketValidationError(index int, err error) error {
