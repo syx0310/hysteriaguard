@@ -39,13 +39,20 @@ const maximumAggregateSessionInboundQueueBytes = config.MaxPeers * transport.Max
 // populated listener cannot multiply the per-session protocol ceiling.
 const maximumAggregateSessionCapsuleStateBytes = 256 << 20
 
+type packetBatchSession interface {
+	SendPackets(context.Context, [][]byte) (int, error)
+	ProbeInnerPacketCeiling(*quic.DatagramTooLargeError) int
+	Close() error
+}
+
 type activeSession struct {
-	manager *Manager
-	run     *managerRun
-	peer    *managedPeer
-	session *session.Session
-	spec    config.ResolvedPeer
-	server  bool
+	manager  *Manager
+	run      *managerRun
+	peer     *managedPeer
+	session  *session.Session
+	outbound packetBatchSession
+	spec     config.ResolvedPeer
+	server   bool
 
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -215,6 +222,7 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		run:         run,
 		peer:        peer,
 		session:     connected,
+		outbound:    connected,
 		spec:        spec,
 		server:      server,
 		incarnation: incarnation,
@@ -458,54 +466,118 @@ func (a *activeSession) current() bool {
 }
 
 func (a *activeSession) sendPackets() {
+	var packets [transport.MaxTUNBatchSize]*transport.Packet
+	var payloads [transport.MaxTUNBatchSize][]byte
+	batchSize := 1
+	if a.run != nil && a.run.device.TUNBatchSize > 0 && a.run.device.TUNBatchSize <= len(packets) {
+		batchSize = a.run.device.TUNBatchSize
+	}
 	for {
-		packet, ok := a.peer.queue.Dequeue(a.ctx)
-		if !ok {
+		count := a.peer.queue.DequeueBatch(a.ctx, packets[:batchSize])
+		if count == 0 {
 			return
 		}
 		a.manager.updateQueueGauge(a.peer)
-		if a.ctx.Err() != nil || !a.current() {
-			a.requeueOutbound(packet)
+		if !a.sendOutboundBatch(packets[:count], payloads[:count]) {
+			clear(packets[:count])
 			return
 		}
+		clear(packets[:count])
+	}
+}
+
+// sendOutboundBatch consumes ownership of packets. It returns false after
+// restoring every unsent packet in FIFO order when the active session must end.
+func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads [][]byte) bool {
+	if len(packets) == 0 {
+		return true
+	}
+	sender := a.outbound
+	if sender == nil {
+		sender = a.session
+	}
+	if sender == nil {
+		a.requeueOutbound(packets)
+		return false
+	}
+
+	for first := 0; first < len(packets); {
+		if a.ctx.Err() != nil || !a.current() {
+			a.requeueOutbound(packets[first:])
+			return false
+		}
 		mtu := int(a.innerMTU.Load())
-		if packet.Len() > mtu {
-			a.emitOutboundTooLarge(packet, mtu, false)
+		if packets[first].Len() > mtu {
+			a.emitOutboundTooLarge(packets[first], mtu, false)
+			first++
 			continue
 		}
-		err := a.session.SendPacket(a.ctx, packet.Bytes())
-		if err == nil {
-			a.peer.metrics.txPackets.Add(1)
-			a.peer.metrics.txBytes.Add(uint64(packet.Len()))
-			callbacks, _ := packet.ReleaseDeferred()
-			a.manager.submitCallbacks(callbacks)
+
+		last := first + 1
+		for last < len(packets) && packets[last].Len() <= mtu {
+			last++
+		}
+		for index := first; index < last; index++ {
+			payloads[index-first] = packets[index].Bytes()
+		}
+		attempted := last - first
+		sent, err := sender.SendPackets(a.ctx, payloads[:attempted])
+		clear(payloads[:attempted])
+		if sent < 0 {
+			sent = 0
+		} else if sent > attempted {
+			sent = attempted
+		}
+		a.releaseOutbound(packets[first : first+sent])
+		first += sent
+
+		if err == nil && sent == attempted {
 			continue
+		}
+		if err == nil {
+			err = errors.New("packet batch sender returned a partial success without an error")
 		}
 		var tooLarge *quic.DatagramTooLargeError
-		if errors.As(err, &tooLarge) {
+		if errors.As(err, &tooLarge) && first < last {
 			a.peer.metrics.quicDrops.Add(1)
-			ceiling := a.session.ProbeInnerPacketCeiling(tooLarge)
+			ceiling := sender.ProbeInnerPacketCeiling(tooLarge)
 			if ceiling <= 0 || ceiling > mtu {
 				ceiling = mtu
 			}
 			a.lowerMTU(ceiling)
-			a.emitOutboundTooLarge(packet, ceiling, true)
-			if ceiling < pmtu.MinimumIPv6InnerMTU {
-				_ = a.session.Close()
-				return
+			a.emitOutboundTooLarge(packets[first], ceiling, true)
+			first++
+			if ceiling >= pmtu.MinimumIPv6InnerMTU {
+				continue
 			}
-			continue
 		}
-		a.requeueOutbound(packet)
-		_ = a.session.Close()
-		return
+		a.requeueOutbound(packets[first:])
+		_ = sender.Close()
+		return false
 	}
+	return true
 }
 
-func (a *activeSession) requeueOutbound(packet *transport.Packet) {
-	result, releases := a.peer.queue.EnqueueDeferred(packet)
+func (a *activeSession) releaseOutbound(packets []*transport.Packet) {
+	if len(packets) == 0 {
+		return
+	}
+	var callbacks transport.PacketReleaseCallbacks
+	var bytes uint64
+	for _, packet := range packets {
+		bytes += uint64(packet.Len())
+		deferred, _ := packet.ReleaseDeferred()
+		callbacks.Append(deferred)
+	}
+	a.peer.metrics.txPackets.Add(uint64(len(packets)))
+	a.peer.metrics.txBytes.Add(bytes)
+	a.manager.submitCallbacks(callbacks)
+}
+
+func (a *activeSession) requeueOutbound(packets []*transport.Packet) {
+	result, releases := a.peer.queue.PrependBatchDeferred(packets)
 	callbacks := releases.ReleaseDeferred()
-	a.manager.recordTXQueueDrops(a.peer.metrics, result)
+	a.manager.recordTXBatchQueueDrops(a.peer.metrics, result)
 	a.manager.updateQueueGauge(a.peer)
 	a.manager.submitCallbacks(callbacks)
 }

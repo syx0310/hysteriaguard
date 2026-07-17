@@ -552,6 +552,204 @@ func TestPacketQueueBatchEvictionMatchesSequentialOrder(t *testing.T) {
 	}
 }
 
+func TestPacketQueuePrependBatchRestoresFIFO(t *testing.T) {
+	queue, err := NewPacketQueue(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releases [5]atomic.Int32
+	packets := make([]*Packet, len(releases))
+	for index := range packets {
+		packets[index] = countedPacket(1, &releases[index], byte(index+1))
+	}
+	if result, deferred := queue.EnqueueBatchDeferred(packets[:3]); result.AcceptedPackets != 3 || deferred.Len() != 0 {
+		t.Fatalf("initial enqueue = %+v, releases=%d", result, deferred.Len())
+	}
+	restore := make([]*Packet, 2)
+	if count := queue.TryDequeueBatch(restore); count != len(restore) {
+		t.Fatalf("dequeued = %d, want %d", count, len(restore))
+	}
+	if result, deferred := queue.EnqueueBatchDeferred(packets[3:]); result.AcceptedPackets != 2 || deferred.Len() != 0 {
+		t.Fatalf("newer enqueue = %+v, releases=%d", result, deferred.Len())
+	}
+	result, deferred := queue.PrependBatchDeferred(restore)
+	if result.AcceptedPackets != 2 || result.Dropped.Packets != 0 || deferred.Len() != 0 {
+		t.Fatalf("prepend = %+v, releases=%d", result, deferred.Len())
+	}
+
+	dequeued := make([]*Packet, len(packets))
+	if count := queue.TryDequeueBatch(dequeued); count != len(dequeued) {
+		t.Fatalf("final dequeue = %d, want %d", count, len(dequeued))
+	}
+	for index, packet := range dequeued {
+		if packet != packets[index] {
+			t.Fatalf("packet %d changed FIFO order", index)
+		}
+		packet.Release()
+	}
+	queue.Close()
+	for index := range releases {
+		if got := releases[index].Load(); got != 1 {
+			t.Fatalf("packet %d released %d times", index, got)
+		}
+	}
+}
+
+func TestPacketQueuePrependDropsRestoredOldestBeforeResident(t *testing.T) {
+	queue, err := NewPacketQueue(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releases [5]atomic.Int32
+	packets := make([]*Packet, len(releases))
+	for index := range packets {
+		packets[index] = countedPacket(1, &releases[index], byte(index+1))
+	}
+	queue.EnqueueBatchDeferred(packets[:3])
+	restore := make([]*Packet, 2)
+	if count := queue.TryDequeueBatch(restore); count != 2 {
+		t.Fatalf("dequeued = %d, want 2", count)
+	}
+	queue.EnqueueBatchDeferred(packets[3:])
+
+	result, deferred := queue.PrependBatchDeferred(restore)
+	if result.AcceptedPackets != 1 || result.Oldest != (QueueDropStats{Packets: 1, Bytes: 1}) || deferred.Len() != 1 {
+		t.Fatalf("bounded prepend = %+v, releases=%d", result, deferred.Len())
+	}
+	deferred.Release()
+	if got := releases[0].Load(); got != 1 {
+		t.Fatalf("oldest restored release count = %d", got)
+	}
+
+	dequeued := make([]*Packet, 4)
+	if count := queue.TryDequeueBatch(dequeued); count != len(dequeued) {
+		t.Fatalf("final dequeue = %d, want %d", count, len(dequeued))
+	}
+	want := []*Packet{packets[1], packets[2], packets[3], packets[4]}
+	for index, packet := range dequeued {
+		if packet != want[index] {
+			t.Fatalf("packet %d = %p, want %p", index, packet, want[index])
+		}
+		packet.Release()
+	}
+	queue.Close()
+	for index := range releases {
+		if got := releases[index].Load(); got != 1 {
+			t.Fatalf("packet %d released %d times", index, got)
+		}
+	}
+}
+
+func TestPacketQueuePrependConcurrentEnqueueKeepsRestoredFirst(t *testing.T) {
+	for range 100 {
+		queue, err := NewPacketQueue(8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packets := []*Packet{
+			NewPacketCopy([]byte{1}),
+			NewPacketCopy([]byte{2}),
+			NewPacketCopy([]byte{3}),
+			NewPacketCopy([]byte{4}),
+		}
+		queue.EnqueueBatchDeferred(packets[:2])
+		restore := make([]*Packet, 2)
+		queue.TryDequeueBatch(restore)
+		start := make(chan struct{})
+		var wait sync.WaitGroup
+		wait.Add(2)
+		go func() {
+			defer wait.Done()
+			<-start
+			result, deferred := queue.PrependBatchDeferred(restore)
+			if result.AcceptedPackets != 2 || deferred.Len() != 0 {
+				t.Errorf("prepend = %+v, releases=%d", result, deferred.Len())
+			}
+		}()
+		go func() {
+			defer wait.Done()
+			<-start
+			result, deferred := queue.EnqueueBatchDeferred(packets[2:])
+			if result.AcceptedPackets != 2 || deferred.Len() != 0 {
+				t.Errorf("enqueue = %+v, releases=%d", result, deferred.Len())
+			}
+		}()
+		close(start)
+		wait.Wait()
+		dequeued := make([]*Packet, len(packets))
+		if count := queue.TryDequeueBatch(dequeued); count != len(dequeued) {
+			t.Fatalf("dequeued = %d, want %d", count, len(dequeued))
+		}
+		for index, packet := range dequeued {
+			if packet != packets[index] {
+				t.Fatalf("packet %d changed order", index)
+			}
+			packet.Release()
+		}
+		queue.Close()
+	}
+}
+
+func TestPacketQueuePrependAcrossWrappedGrowth(t *testing.T) {
+	queue, err := NewPacketQueue(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets := make([]*Packet, 26)
+	for index := range packets {
+		packets[index] = NewPacketCopy([]byte{byte(index)})
+	}
+	if result, deferred := queue.EnqueueBatchDeferred(packets[:16]); result.AcceptedPackets != 16 || deferred.Len() != 0 {
+		t.Fatalf("initial enqueue = %+v, releases=%d", result, deferred.Len())
+	}
+	restore := make([]*Packet, 10)
+	if count := queue.TryDequeueBatch(restore); count != len(restore) {
+		t.Fatalf("dequeued = %d, want %d", count, len(restore))
+	}
+	if result, deferred := queue.EnqueueBatchDeferred(packets[16:]); result.AcceptedPackets != 10 || deferred.Len() != 0 {
+		t.Fatalf("wrapped enqueue = %+v, releases=%d", result, deferred.Len())
+	}
+	if result, deferred := queue.PrependBatchDeferred(restore); result.AcceptedPackets != 10 || deferred.Len() != 0 {
+		t.Fatalf("growing prepend = %+v, releases=%d", result, deferred.Len())
+	}
+	dequeued := make([]*Packet, len(packets))
+	if count := queue.TryDequeueBatch(dequeued); count != len(dequeued) {
+		t.Fatalf("final dequeue = %d, want %d", count, len(dequeued))
+	}
+	for index, packet := range dequeued {
+		if packet != packets[index] {
+			t.Fatalf("packet %d changed wrapped FIFO order", index)
+		}
+		packet.Release()
+	}
+	queue.Close()
+}
+
+func TestPacketQueuePrependClosedClassifiesOwnership(t *testing.T) {
+	queue, err := NewPacketQueue(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue.Close()
+	var releases [2]atomic.Int32
+	live := countedPacket(1, &releases[0], 1)
+	released := countedPacket(1, &releases[1], 2)
+	released.Release()
+	result, deferred := queue.PrependBatchDeferred([]*Packet{live, released, nil})
+	if result.AcceptedPackets != 0 || result.NilPackets != 1 ||
+		result.Dropped != (QueueDropStats{Packets: 2, Bytes: 2}) ||
+		result.Closed != (QueueDropStats{Packets: 1, Bytes: 1}) ||
+		result.AlreadyReleased != (QueueDropStats{Packets: 1, Bytes: 1}) || deferred.Len() != 1 {
+		t.Fatalf("closed prepend = %+v, releases=%d", result, deferred.Len())
+	}
+	deferred.Release()
+	for index := range releases {
+		if got := releases[index].Load(); got != 1 {
+			t.Fatalf("packet %d released %d times", index, got)
+		}
+	}
+}
+
 func TestPacketQueueBatchBoundsPacketCount(t *testing.T) {
 	queue, err := NewPacketQueue(MaxQueuedPackets + 1)
 	if err != nil {

@@ -39,9 +39,9 @@ type QueueDropStats struct {
 }
 
 // BatchEnqueueResult aggregates a batch without allocating one result per
-// input. AcceptedPackets counts acceptance at each input's enqueue point, even
-// if a later input evicts it. NilPackets is separate because nil contains no
-// packet ownership and is not included in Dropped, matching EnqueueDeferred.
+// input. AcceptedPackets follows the operation's documented acceptance point.
+// NilPackets is separate because nil contains no packet ownership and is not
+// included in Dropped, matching EnqueueDeferred.
 type BatchEnqueueResult struct {
 	AcceptedPackets int
 	NilPackets      int
@@ -161,6 +161,14 @@ func (q *PacketQueue) pushBackLocked(packet *Packet) {
 	q.bytes += packet.AccountedSize()
 }
 
+func (q *PacketQueue) pushFrontLocked(packet *Packet) {
+	q.growLocked()
+	q.head = (q.head - 1 + len(q.items)) % len(q.items)
+	q.items[q.head] = packet
+	q.count++
+	q.bytes += packet.AccountedSize()
+}
+
 func (q *PacketQueue) popFrontLocked() *Packet {
 	if q.count == 0 {
 		return nil
@@ -250,8 +258,10 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 
 // EnqueueBatchDeferred enqueues packets in input order under one queue lock.
 // Its final state and drop-oldest behavior match sequential EnqueueDeferred
-// calls in the absence of interleaved queue operations. Every live input
-// transfers ownership, including rejected inputs returned in PacketReleases.
+// calls in the absence of interleaved queue operations. AcceptedPackets counts
+// acceptance at each input's enqueue point, even if a later input evicts it.
+// Every live input transfers ownership, including rejected inputs returned in
+// PacketReleases.
 func (q *PacketQueue) EnqueueBatchDeferred(packets []*Packet) (BatchEnqueueResult, PacketReleases) {
 	var result BatchEnqueueResult
 	if len(packets) == 0 {
@@ -285,6 +295,69 @@ func (q *PacketQueue) EnqueueBatchDeferred(packets []*Packet) (BatchEnqueueResul
 		oldest := q.makeRoomLocked(packetCost, &dropped)
 		result.addDrop(QueueDropOldest, oldest.Packets, oldest.Bytes)
 		q.pushBackLocked(packet)
+		result.AcceptedPackets++
+	}
+	if wasEmpty && q.count != 0 {
+		q.signal()
+	}
+	q.mu.Unlock()
+	return result, PacketReleases{packets: dropped}
+}
+
+// PrependBatchDeferred restores packets removed by a single consumer to the
+// front of the queue. Input order is preserved ahead of every resident packet,
+// including packets concurrently enqueued after the original dequeue. Since
+// restored packets are older than resident packets, capacity pressure drops an
+// oldest prefix of the input instead of evicting newer resident traffic.
+// Every live input transfers ownership, including rejected inputs returned in
+// PacketReleases. AcceptedPackets counts packets retained by the final queue.
+func (q *PacketQueue) PrependBatchDeferred(packets []*Packet) (BatchEnqueueResult, PacketReleases) {
+	var result BatchEnqueueResult
+	if len(packets) == 0 {
+		return result, PacketReleases{}
+	}
+
+	valid := make([]*Packet, 0, len(packets))
+	dropped := make([]*Packet, 0, len(packets))
+	q.mu.Lock()
+	wasEmpty := q.count == 0
+	for _, packet := range packets {
+		if packet == nil {
+			result.NilPackets++
+			continue
+		}
+		if packet.Released() {
+			result.addDrop(QueueDropAlreadyReleased, 1, packet.Len())
+			continue
+		}
+		if q.closed {
+			result.addDrop(QueueDropClosed, 1, packet.Len())
+			dropped = append(dropped, packet)
+			continue
+		}
+		if packet.AccountedSize() > q.maxBytes {
+			result.addDrop(QueueDropPacketTooLarge, 1, packet.Len())
+			dropped = append(dropped, packet)
+			continue
+		}
+		valid = append(valid, packet)
+	}
+
+	var validBytes int64
+	for _, packet := range valid {
+		validBytes += int64(packet.AccountedSize())
+	}
+	firstRetained := 0
+	for firstRetained < len(valid) &&
+		(q.count+len(valid)-firstRetained > MaxQueuedPackets || int64(q.bytes)+validBytes > int64(q.maxBytes)) {
+		packet := valid[firstRetained]
+		validBytes -= int64(packet.AccountedSize())
+		result.addDrop(QueueDropOldest, 1, packet.Len())
+		dropped = append(dropped, packet)
+		firstRetained++
+	}
+	for index := len(valid) - 1; index >= firstRetained; index-- {
+		q.pushFrontLocked(valid[index])
 		result.AcceptedPackets++
 	}
 	if wasEmpty && q.count != 0 {
