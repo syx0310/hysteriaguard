@@ -1263,7 +1263,7 @@ func TestResolveEndpointAndJitterAreBounded(t *testing.T) {
 	}
 }
 
-func managerTestConfig(t *testing.T, mutate func(*config.Config)) (*config.ResolvedConfig, transport.PeerID) {
+func managerTestConfig(t testing.TB, mutate func(*config.Config)) (*config.ResolvedConfig, transport.PeerID) {
 	t.Helper()
 	var token config.SecretRef
 	if err := token.UnmarshalText([]byte("env:MANAGER_TEST_TOKEN")); err != nil {
@@ -1321,13 +1321,79 @@ func managerStrongToken(value byte) string {
 	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{value}, config.TokenRawBytes))
 }
 
-func managerTrackedPacket(t *testing.T, size int, release func()) *transport.Packet {
+func managerTrackedPacket(t testing.TB, size int, release func()) *transport.Packet {
 	t.Helper()
 	packet, err := transport.NewPacket(make([]byte, size), 0, size, release)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return packet
+}
+
+func BenchmarkManagerSendAdmission(b *testing.B) {
+	tests := []struct {
+		name      string
+		batchSize int
+		useBatch  bool
+	}{
+		{name: "single", batchSize: 1},
+		{name: "batch-1", batchSize: 1, useBatch: true},
+		{name: "batch-16", batchSize: 16, useBatch: true},
+		{name: "batch-128", batchSize: 128, useBatch: true},
+	}
+	for _, test := range tests {
+		b.Run(test.name, func(b *testing.B) {
+			resolved, peerID := managerTestConfig(b, nil)
+			manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{err: errors.New("offline")}})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = manager.Close() })
+			if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: resolved.Peers()[0].QueueBytes(), Incarnation: 1}); err != nil {
+				b.Fatal(err)
+			}
+			if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 128, RunGeneration: 1}); err != nil {
+				b.Fatal(err)
+			}
+			identity := managerCurrentSendIdentity(manager, peerID)
+			peer := manager.peers[peerID]
+			pool, err := transport.NewPacketPool(1280)
+			if err != nil {
+				b.Fatal(err)
+			}
+			packets := make([]*transport.Packet, test.batchSize)
+			dequeued := make([]*transport.Packet, test.batchSize)
+
+			b.ReportAllocs()
+			b.SetBytes(int64(1200 * test.batchSize))
+			b.ReportMetric(float64(test.batchSize), "packets/op")
+			b.ResetTimer()
+			for range b.N {
+				for index := range packets {
+					packets[index], err = pool.Acquire(1200)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if test.useBatch {
+					if result := manager.SendBatch(peerID, identity, packets); result.AcceptedPackets != len(packets) {
+						b.Fatalf("SendBatch result = %+v", result)
+					}
+				} else if result := manager.Send(peerID, identity, packets[0]); !result.Accepted() {
+					b.Fatalf("Send result = %+v", result)
+				}
+				count := peer.queue.TryDequeueBatch(dequeued)
+				if count != len(packets) {
+					b.Fatalf("dequeued = %d, want %d", count, len(packets))
+				}
+				for index := range count {
+					dequeued[index].Release()
+					dequeued[index] = nil
+					packets[index] = nil
+				}
+			}
+		})
+	}
 }
 
 func managerAwaitSignal(t *testing.T, signal <-chan struct{}, description string) {
