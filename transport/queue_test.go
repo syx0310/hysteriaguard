@@ -122,12 +122,18 @@ func TestPacketQueueMixedStorageAccountingAndPayloadDrops(t *testing.T) {
 	if packets, storage, _, _ := queue.Stats(); packets != 2 || storage != 1300 {
 		t.Fatalf("mixed stats = packets %d, storage %d; want 2, 1300", packets, storage)
 	}
+	if snapshot := queue.Snapshot(); snapshot.Packets != 2 || snapshot.Bytes != 1300 {
+		t.Fatalf("mixed snapshot = %+v", snapshot)
+	}
 	result, err := queue.SetMaxBytes(1280)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.DroppedPackets != 1 || result.DroppedBytes != 20 || exactReleases.Load() != 1 {
 		t.Fatalf("set max result = %+v, releases=%d", result, exactReleases.Load())
+	}
+	if snapshot := queue.Snapshot(); snapshot.Packets != 1 || snapshot.Bytes != 1280 {
+		t.Fatalf("snapshot after set max = %+v", snapshot)
 	}
 	result = queue.Drain()
 	if result.DroppedPackets != 1 || result.DroppedBytes != 1 {
@@ -136,10 +142,16 @@ func TestPacketQueueMixedStorageAccountingAndPayloadDrops(t *testing.T) {
 	if packets, storage, _, _ := queue.Stats(); packets != 0 || storage != 0 {
 		t.Fatalf("stats after drain = packets %d, storage %d", packets, storage)
 	}
+	if snapshot := queue.Snapshot(); snapshot != (PacketQueueSnapshot{}) {
+		t.Fatalf("snapshot after drain = %+v", snapshot)
+	}
 	queue.Enqueue(countedPacket(3, &exactReleases, 3))
 	result = queue.Close()
 	if result.DroppedPackets != 1 || result.DroppedBytes != 3 || exactReleases.Load() != 2 {
 		t.Fatalf("close result = %+v, releases=%d", result, exactReleases.Load())
+	}
+	if snapshot := queue.Snapshot(); snapshot != (PacketQueueSnapshot{}) {
+		t.Fatalf("snapshot after close = %+v", snapshot)
 	}
 }
 
@@ -160,6 +172,9 @@ func TestPacketQueueBoundsPacketCountIndependently(t *testing.T) {
 	}
 	if packets, _, _, _ := queue.Stats(); packets != MaxQueuedPackets {
 		t.Fatalf("queued packets = %d, want %d", packets, MaxQueuedPackets)
+	}
+	if snapshot := queue.Snapshot(); snapshot.Packets != MaxQueuedPackets || snapshot.Bytes != MaxQueuedPackets {
+		t.Fatalf("count-bounded snapshot = %+v", snapshot)
 	}
 	queue.Close()
 	if releases.Load() != MaxQueuedPackets+1 {
@@ -381,7 +396,7 @@ func TestPacketQueueRingGrowsAcrossWraparoundPreservesFIFO(t *testing.T) {
 	}
 }
 
-func TestPacketQueueGrowthIsAtomicToConcurrentObservers(t *testing.T) {
+func TestPacketQueueGrowthKeepsPublishedSnapshotAvailable(t *testing.T) {
 	queue, err := NewPacketQueue(64)
 	if err != nil {
 		t.Fatal(err)
@@ -404,18 +419,22 @@ func TestPacketQueueGrowthIsAtomicToConcurrentObservers(t *testing.T) {
 	}, 1)
 	go func() {
 		close(observerStarted)
-		packets, bytes, _, _ := queue.Stats()
+		snapshot := queue.Snapshot()
 		observed <- struct {
 			packets int
 			bytes   int
-		}{packets: packets, bytes: bytes}
+		}{packets: snapshot.Packets, bytes: snapshot.Bytes}
 	}()
 	<-observerStarted
 	select {
-	case <-observed:
+	case got := <-observed:
+		if got.packets != initialPacketQueueCapacity || got.bytes != initialPacketQueueCapacity {
+			queue.mu.Unlock()
+			t.Fatalf("observer stats = %+v", got)
+		}
+	case <-time.After(time.Second):
 		queue.mu.Unlock()
-		t.Fatal("observer crossed queue mutation lock")
-	case <-time.After(20 * time.Millisecond):
+		t.Fatal("observer waited for queue mutation lock")
 	}
 	queue.growLocked()
 	if cap(queue.items) != 2*initialPacketQueueCapacity || queue.head != 0 || queue.count != initialPacketQueueCapacity || queue.bytes != initialPacketQueueCapacity {
@@ -429,9 +448,6 @@ func TestPacketQueueGrowthIsAtomicToConcurrentObservers(t *testing.T) {
 		}
 	}
 	queue.mu.Unlock()
-	if got := <-observed; got.packets != initialPacketQueueCapacity || got.bytes != initialPacketQueueCapacity {
-		t.Fatalf("observer stats = %+v", got)
-	}
 	queue.Close()
 	if got := releases.Load(); got != initialPacketQueueCapacity {
 		t.Fatalf("released %d packets, want %d", got, initialPacketQueueCapacity)
@@ -918,6 +934,85 @@ func TestPacketQueueBatchDeferredCopiesReleaseExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestPacketQueueSnapshotTracksLifecycle(t *testing.T) {
+	queue, err := NewPacketQueue(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := queue.Snapshot()
+	if initial != (PacketQueueSnapshot{}) {
+		t.Fatalf("initial snapshot = %+v", initial)
+	}
+	packet := NewPacketCopy([]byte{1, 2, 3})
+	if result := queue.Enqueue(packet); !result.Accepted {
+		t.Fatalf("enqueue = %+v", result)
+	}
+	enqueued := queue.Snapshot()
+	if enqueued.Packets != 1 || enqueued.Bytes != 3 {
+		t.Fatalf("enqueued snapshot = %+v", enqueued)
+	}
+	if _, _, err := queue.SetMaxBytesDeferred(4); err != nil {
+		t.Fatal(err)
+	}
+	resized := queue.Snapshot()
+	if resized != enqueued {
+		t.Fatalf("resized snapshot = %+v", resized)
+	}
+	if _, _, maximum, closed := queue.Stats(); maximum != 4 || closed {
+		t.Fatalf("resized lifecycle stats = maximum %d, closed %t", maximum, closed)
+	}
+	dequeued, ok := queue.TryDequeue()
+	if !ok || dequeued != packet {
+		t.Fatal("dequeue did not return packet")
+	}
+	empty := queue.Snapshot()
+	if empty.Packets != 0 || empty.Bytes != 0 {
+		t.Fatalf("empty snapshot = %+v", empty)
+	}
+	dequeued.Release()
+	queue.Close()
+	closedSnapshot := queue.Snapshot()
+	if closedSnapshot != empty {
+		t.Fatalf("closed snapshot = %+v", closedSnapshot)
+	}
+	if _, _, _, closed := queue.Stats(); !closed {
+		t.Fatal("closed lifecycle stats remained open")
+	}
+}
+
+func TestPacketQueueSnapshotConcurrentMutationIsCoherent(t *testing.T) {
+	queue, err := NewPacketQueue(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := NewPacketCopy([]byte{1})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20_000 {
+			if result, releases := queue.EnqueueDeferred(packet); !result.Accepted || releases.Len() != 0 {
+				panic("test packet was not enqueued")
+			}
+			if dequeued, ok := queue.TryDequeue(); !ok || dequeued != packet {
+				panic("test packet was not dequeued")
+			}
+		}
+	}()
+	for {
+		snapshot := queue.Snapshot()
+		if snapshot.Packets < 0 || snapshot.Packets > 1 || snapshot.Bytes != snapshot.Packets {
+			t.Fatalf("incoherent snapshot = %+v", snapshot)
+		}
+		select {
+		case <-done:
+			packet.Release()
+			queue.Close()
+			return
+		default:
+		}
+	}
+}
+
 func BenchmarkPacketQueueSingle(b *testing.B) {
 	queue, err := NewPacketQueue(MaxQueuedPackets)
 	if err != nil {
@@ -938,6 +1033,27 @@ func BenchmarkPacketQueueSingle(b *testing.B) {
 	}
 	b.StopTimer()
 	packet.Release()
+	queue.Close()
+}
+
+func BenchmarkPacketQueueSnapshot(b *testing.B) {
+	queue, err := NewPacketQueue(MaxQueuedPackets)
+	if err != nil {
+		b.Fatal(err)
+	}
+	packet := NewPacketCopy([]byte{1})
+	if result := queue.Enqueue(packet); !result.Accepted {
+		b.Fatalf("enqueue = %+v", result)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		snapshot := queue.Snapshot()
+		if snapshot.Packets != 1 || snapshot.Bytes != 1 {
+			b.Fatalf("snapshot = %+v", snapshot)
+		}
+	}
+	b.StopTimer()
 	queue.Close()
 }
 

@@ -101,8 +101,14 @@ func TestManagerSendBatchAdmissionAndOwnership(t *testing.T) {
 		if queued, _, _, _ := peer.queue.Stats(); queued != len(packets) {
 			t.Fatalf("queued packets = %d, want %d", queued, len(packets))
 		}
+		if snapshot := managerPeerSnapshot(t, manager.metrics, peerID); snapshot.TxQueuePackets != int64(len(packets)) || snapshot.TxQueueBytes != int64(len(packets)*64) {
+			t.Fatalf("bound TX queue gauge = %+v", snapshot)
+		}
 		if err := manager.Stop(); err != nil {
 			t.Fatal(err)
+		}
+		if snapshot := managerPeerSnapshot(t, manager.metrics, peerID); snapshot.TxQueuePackets != 0 || snapshot.TxQueueBytes != 0 {
+			t.Fatalf("drained TX queue gauge = %+v", snapshot)
 		}
 		managerAwaitAtomicCount(t, &released, int32(len(packets)), "accepted batch releases")
 	})
@@ -644,8 +650,8 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 		t.Fatalf("short-packet queue retained packets=%d storage=%d", packets, storage)
 	}
 	metricPeer := &managedPeer{metrics: manager.metrics.peer(transport.PeerID{9}), queue: queue}
-	manager.updateQueueGauge(metricPeer)
-	manager.updateRXQueueGauge(metricPeer, queue)
+	metricPeer.metrics.txQueue.bind(queue)
+	metricPeer.metrics.rxQueue.bind(queue)
 	snapshot := managerPeerSnapshot(t, manager.metrics, transport.PeerID{9})
 	if snapshot.TxQueuePackets != 1 || snapshot.TxQueueBytes != int64(transport.MaxInnerPacketSize) ||
 		snapshot.RxQueuePackets != 1 || snapshot.RxQueueBytes != int64(transport.MaxInnerPacketSize) {
@@ -654,54 +660,80 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	queue.Close()
 }
 
-func TestQueueGaugeSerializesSnapshotBeforeStore(t *testing.T) {
-	queue, err := transport.NewPacketQueue(1024)
+func TestQueueGaugeOldGenerationCannotClearReplacement(t *testing.T) {
+	oldQueue, err := transport.NewPacketQueue(1024)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { queue.Close() })
-	peer := &managedPeer{queue: queue, metrics: new(PeerMetrics)}
-	packet := transport.NewPacketCopy([]byte{1})
-	if result := queue.Enqueue(packet); !result.Accepted {
-		t.Fatalf("enqueue = %+v", result)
+	newQueue, err := transport.NewPacketQueue(1024)
+	if err != nil {
+		t.Fatal(err)
 	}
-	firstObserved := make(chan struct{})
-	resumeFirst := make(chan struct{})
-	firstDone := make(chan struct{})
-	go func() {
-		updatePacketQueueGauge(&peer.queueGaugeMu, queue, &peer.metrics.txQueuePackets, &peer.metrics.txQueueBytes, func() {
-			close(firstObserved)
-			<-resumeFirst
-		})
-		close(firstDone)
-	}()
-	managerAwaitSignal(t, firstObserved, "first queue gauge snapshot")
-	dequeued, ok := queue.TryDequeue()
-	if !ok || dequeued != packet {
-		t.Fatal("queued packet was not dequeued")
+	t.Cleanup(func() {
+		oldQueue.Close()
+		newQueue.Close()
+	})
+	metrics := new(PeerMetrics)
+	oldBinding := metrics.rxQueue.bind(oldQueue)
+	if result := oldQueue.Enqueue(transport.NewPacketCopy([]byte{1})); !result.Accepted {
+		t.Fatalf("old enqueue = %+v", result)
 	}
-	secondObserved := make(chan struct{})
-	secondDone := make(chan struct{})
-	go func() {
-		updatePacketQueueGauge(&peer.queueGaugeMu, queue, &peer.metrics.txQueuePackets, &peer.metrics.txQueueBytes, func() {
-			close(secondObserved)
-		})
-		close(secondDone)
-	}()
-	select {
-	case <-secondObserved:
-		t.Fatal("second gauge updater observed Stats before the first Store completed")
-	case <-time.After(20 * time.Millisecond):
+	newBinding := metrics.rxQueue.bind(newQueue)
+	for range 2 {
+		if result := newQueue.Enqueue(transport.NewPacketCopy([]byte{1, 2})); !result.Accepted {
+			t.Fatalf("new enqueue = %+v", result)
+		}
 	}
-	close(resumeFirst)
-	managerAwaitSignal(t, firstDone, "first queue gauge store")
-	managerAwaitSignal(t, secondObserved, "second queue gauge snapshot")
-	managerAwaitSignal(t, secondDone, "second queue gauge store")
-	packets, bytes, _, _ := queue.Stats()
-	if packets != 0 || bytes != 0 || peer.metrics.txQueuePackets.Load() != 0 || peer.metrics.txQueueBytes.Load() != 0 {
-		t.Fatalf("idle queue/gauge = queue(%d,%d) gauge(%d,%d)", packets, bytes, peer.metrics.txQueuePackets.Load(), peer.metrics.txQueueBytes.Load())
+
+	metrics.rxQueue.clear(oldBinding)
+	if packets, bytes := metrics.rxQueue.snapshot(); packets != 2 || bytes != 4 {
+		t.Fatalf("replacement gauge after stale clear = (%d,%d), want (2,4)", packets, bytes)
 	}
-	dequeued.Release()
+	if packet, ok := oldQueue.TryDequeue(); !ok {
+		t.Fatal("old queue packet missing")
+	} else {
+		packet.Release()
+	}
+	if packets, bytes := metrics.rxQueue.snapshot(); packets != 2 || bytes != 4 {
+		t.Fatalf("replacement gauge after old mutation = (%d,%d), want (2,4)", packets, bytes)
+	}
+	metrics.rxQueue.clear(newBinding)
+	if packets, bytes := metrics.rxQueue.snapshot(); packets != 0 || bytes != 0 {
+		t.Fatalf("cleared replacement gauge = (%d,%d), want zero", packets, bytes)
+	}
+}
+
+func TestManagerQueueGaugeRebindsAfterPeerReAdd(t *testing.T) {
+	manager, peerID, _ := managerBatchFixture(t, false)
+	oldPeer := manager.peers[peerID]
+	_, _, queueBytes, _ := oldPeer.queue.Stats()
+	if result := oldPeer.queue.Enqueue(transport.NewPacketCopy(make([]byte, 32))); !result.Accepted {
+		t.Fatalf("old generation enqueue = %+v", result)
+	}
+	if snapshot := managerPeerSnapshot(t, manager.metrics, peerID); snapshot.TxQueuePackets != 1 || snapshot.TxQueueBytes != 32 {
+		t.Fatalf("old generation gauge = %+v", snapshot)
+	}
+	if err := manager.RemovePeer(peerID); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := managerPeerSnapshot(t, manager.metrics, peerID); snapshot.TxQueuePackets != 0 || snapshot.TxQueueBytes != 0 {
+		t.Fatalf("retired generation gauge = %+v", snapshot)
+	}
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 2}); err != nil {
+		t.Fatal(err)
+	}
+	newPeer := manager.peers[peerID]
+	for range 2 {
+		if result := newPeer.queue.Enqueue(transport.NewPacketCopy(make([]byte, 64))); !result.Accepted {
+			t.Fatalf("new generation enqueue = %+v", result)
+		}
+	}
+	if snapshot := managerPeerSnapshot(t, manager.metrics, peerID); snapshot.TxQueuePackets != 2 || snapshot.TxQueueBytes != 128 {
+		t.Fatalf("new generation gauge = %+v", snapshot)
+	}
+	if snapshot := oldPeer.queue.Snapshot(); snapshot != (transport.PacketQueueSnapshot{}) {
+		t.Fatalf("retired queue snapshot = %+v", snapshot)
+	}
 }
 
 func TestQueueGaugeConcurrentChurnEndsAtCurrentStats(t *testing.T) {
@@ -709,8 +741,8 @@ func TestQueueGaugeConcurrentChurnEndsAtCurrentStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peer := &managedPeer{queue: queue, metrics: new(PeerMetrics)}
-	manager := new(Manager)
+	metrics := new(PeerMetrics)
+	metrics.txQueue.bind(queue)
 	var workers sync.WaitGroup
 	for worker := range 16 {
 		workers.Add(1)
@@ -722,13 +754,12 @@ func TestQueueGaugeConcurrentChurnEndsAtCurrentStats(t *testing.T) {
 				} else if packet, ok := queue.TryDequeue(); ok {
 					packet.Release()
 				}
-				manager.updateQueueGauge(peer)
 			}
 		}(worker)
 	}
 	workers.Wait()
 	packets, bytes, _, _ := queue.Stats()
-	if gotPackets, gotBytes := peer.metrics.txQueuePackets.Load(), peer.metrics.txQueueBytes.Load(); gotPackets != int64(packets) || gotBytes != int64(bytes) {
+	if gotPackets, gotBytes := metrics.txQueue.snapshot(); gotPackets != int64(packets) || gotBytes != int64(bytes) {
 		t.Fatalf("final queue(%d,%d) gauge(%d,%d)", packets, bytes, gotPackets, gotBytes)
 	}
 	queue.Close()

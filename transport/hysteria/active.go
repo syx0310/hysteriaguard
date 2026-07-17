@@ -377,6 +377,8 @@ func (m *Manager) runIsCurrent(run *managerRun) bool {
 
 func (m *Manager) serveActiveSession(active *activeSession) error {
 	defer close(active.done)
+	rxQueueGauge := active.peer.metrics.rxQueue.bind(active.rxQueue)
+	defer active.peer.metrics.rxQueue.clear(rxQueueGauge)
 	mtu := int(active.innerMTU.Load())
 	if mtu < pmtu.MinimumIPv6InnerMTU {
 		active.cancel()
@@ -429,7 +431,6 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	active.peer.metrics.active.Store(false)
 	active.peer.metrics.innerMTU.Store(0)
 	active.peer.metrics.rttNanos.Store(0)
-	m.updateRXQueueGauge(active.peer, active.rxQueue)
 	m.emitLifecycle(transport.Event{
 		PeerID:        active.peer.id,
 		RunGeneration: active.run.device.RunGeneration,
@@ -477,7 +478,6 @@ func (a *activeSession) sendPackets() {
 		if count == 0 {
 			return
 		}
-		a.manager.updateQueueGauge(a.peer)
 		if !a.sendOutboundBatch(packets[:count], payloads[:count]) {
 			clear(packets[:count])
 			return
@@ -589,7 +589,6 @@ func (a *activeSession) requeueOutbound(packets []*transport.Packet) {
 	result, releases := a.peer.queue.PrependBatchDeferred(packets)
 	callbacks := releases.ReleaseDeferred()
 	a.manager.recordTXBatchQueueDrops(a.peer.metrics, result)
-	a.manager.updateQueueGauge(a.peer)
 	a.manager.submitCallbacks(callbacks)
 }
 
@@ -649,7 +648,6 @@ func (a *activeSession) receivePackets() {
 			a.peer.metrics.rxQueueDrops.Add(uint64(result.DroppedPackets))
 			a.peer.metrics.rxQueueDropBytes.Add(uint64(result.DroppedBytes))
 		}
-		a.manager.updateRXQueueGauge(a.peer, a.rxQueue)
 		a.manager.submitCallbacks(callbacks)
 		if !result.Accepted {
 			return
@@ -663,7 +661,6 @@ func (a *activeSession) dispatchPackets() {
 		if !ok {
 			return
 		}
-		a.manager.updateRXQueueGauge(a.peer, a.rxQueue)
 		if !a.current() {
 			callbacks, _ := packet.ReleaseDeferred()
 			a.manager.submitCallbacks(callbacks)

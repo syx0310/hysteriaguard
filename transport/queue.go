@@ -9,11 +9,19 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 var ErrInvalidQueueLimit = errors.New("packet queue byte limit must be positive")
 
-const initialPacketQueueCapacity = 16
+const (
+	initialPacketQueueCapacity  = 16
+	queueSnapshotPacketBits     = 13 // MaxQueuedPackets is 4096.
+	queueSnapshotPacketMask     = 1<<queueSnapshotPacketBits - 1
+	queueSnapshotMaximumBytes   = ^uint64(0) >> queueSnapshotPacketBits
+	queueSnapshotOverflowMarker = ^uint64(0)
+	_                           = uint(queueSnapshotPacketMask - MaxQueuedPackets)
+)
 
 type QueueDropReason uint8
 
@@ -34,6 +42,14 @@ type EnqueueResult struct {
 
 // QueueDropStats reports dropped packet count and visible payload bytes.
 type QueueDropStats struct {
+	Packets int
+	Bytes   int
+}
+
+// PacketQueueSnapshot is a coherent view of occupancy published by a queue
+// mutation before releasing the queue lock. Production-sized queues read it
+// without locking.
+type PacketQueueSnapshot struct {
 	Packets int
 	Bytes   int
 }
@@ -113,6 +129,8 @@ type PacketQueue struct {
 	maxBytes int
 	closed   bool
 	notify   chan struct{}
+
+	snapshot atomic.Uint64
 }
 
 func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
@@ -124,6 +142,35 @@ func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
 		maxBytes: maxBytes,
 		notify:   make(chan struct{}, 1),
 	}, nil
+}
+
+// publishSnapshotLocked packs the bounded packet count and byte occupancy into
+// one atomic word. The overflow marker preserves correctness for theoretical
+// queues above the packed range by making readers fall back to the queue lock.
+func (q *PacketQueue) publishSnapshotLocked() {
+	if uint64(q.bytes) > queueSnapshotMaximumBytes {
+		q.snapshot.Store(queueSnapshotOverflowMarker)
+		return
+	}
+	q.snapshot.Store(uint64(q.bytes)<<queueSnapshotPacketBits | uint64(q.count))
+}
+
+// Snapshot returns the latest coherent state without acquiring the queue lock.
+func (q *PacketQueue) Snapshot() PacketQueueSnapshot {
+	if q == nil {
+		return PacketQueueSnapshot{}
+	}
+	packed := q.snapshot.Load()
+	if packed != queueSnapshotOverflowMarker {
+		return PacketQueueSnapshot{
+			Packets: int(packed & queueSnapshotPacketMask),
+			Bytes:   int(packed >> queueSnapshotPacketBits),
+		}
+	}
+	q.mu.Lock()
+	snapshot := PacketQueueSnapshot{Packets: q.count, Bytes: q.bytes}
+	q.mu.Unlock()
+	return snapshot
 }
 
 func (q *PacketQueue) signal() {
@@ -242,6 +289,7 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 	var dropped []*Packet
 	dropStats := q.makeRoomLocked(packetCost, &dropped)
 	q.pushBackLocked(packet)
+	q.publishSnapshotLocked()
 	if wasEmpty {
 		q.signal()
 	}
@@ -299,6 +347,9 @@ func (q *PacketQueue) EnqueueBatchDeferred(packets []*Packet) (BatchEnqueueResul
 	}
 	if wasEmpty && q.count != 0 {
 		q.signal()
+	}
+	if result.AcceptedPackets != 0 {
+		q.publishSnapshotLocked()
 	}
 	q.mu.Unlock()
 	return result, PacketReleases{packets: dropped}
@@ -363,6 +414,9 @@ func (q *PacketQueue) PrependBatchDeferred(packets []*Packet) (BatchEnqueueResul
 	if wasEmpty && q.count != 0 {
 		q.signal()
 	}
+	if result.AcceptedPackets != 0 {
+		q.publishSnapshotLocked()
+	}
 	q.mu.Unlock()
 	return result, PacketReleases{packets: dropped}
 }
@@ -391,6 +445,7 @@ func (q *PacketQueue) DequeueBatch(ctx context.Context, dst []*Packet) int {
 			for index := 0; index < count; index++ {
 				dst[index] = q.popFrontLocked()
 			}
+			q.publishSnapshotLocked()
 			q.mu.Unlock()
 			return count
 		}
@@ -426,6 +481,9 @@ func (q *PacketQueue) TryDequeueBatch(dst []*Packet) int {
 	for index := 0; index < count; index++ {
 		dst[index] = q.popFrontLocked()
 	}
+	if count != 0 {
+		q.publishSnapshotLocked()
+	}
 	q.mu.Unlock()
 	return count
 }
@@ -451,6 +509,9 @@ func (q *PacketQueue) SetMaxBytesDeferred(maxBytes int) (EnqueueResult, PacketRe
 		old := q.popFrontLocked()
 		droppedBytes += old.Len()
 		dropped = append(dropped, old)
+	}
+	if len(dropped) != 0 {
+		q.publishSnapshotLocked()
 	}
 	q.mu.Unlock()
 	result := EnqueueResult{
@@ -486,6 +547,9 @@ func (q *PacketQueue) drainLocked() ([]*Packet, int) {
 func (q *PacketQueue) DrainDeferred() (EnqueueResult, PacketReleases) {
 	q.mu.Lock()
 	packets, droppedBytes := q.drainLocked()
+	if len(packets) != 0 {
+		q.publishSnapshotLocked()
+	}
 	q.mu.Unlock()
 	return EnqueueResult{
 		Reason:         QueueDropClosed,
@@ -510,6 +574,9 @@ func (q *PacketQueue) CloseDeferred() (EnqueueResult, PacketReleases) {
 	}
 	q.closed = true
 	packets, droppedBytes := q.drainLocked()
+	if len(packets) != 0 {
+		q.publishSnapshotLocked()
+	}
 	q.signal()
 	q.mu.Unlock()
 	return EnqueueResult{

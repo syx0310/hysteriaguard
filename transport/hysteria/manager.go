@@ -149,7 +149,6 @@ type managedPeer struct {
 	markers *connectip.SessionMarkerSet
 
 	installMu        sync.Mutex
-	queueGaugeMu     sync.Mutex
 	mu               sync.Mutex
 	config           transport.PeerConfig
 	spec             config.ResolvedPeer
@@ -735,7 +734,6 @@ func (m *Manager) stopLocked() transport.PacketReleaseCallbacks {
 		result, releases := peer.queue.DrainDeferred()
 		callbacks.Append(releases.ReleaseDeferred())
 		m.recordTXQueueDrops(peer.metrics, result)
-		m.updateQueueGauge(peer)
 	}
 	return callbacks
 }
@@ -787,15 +785,17 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 		queue.Close()
 		return markerErr
 	}
+	peerMetrics := m.metrics.peer(id)
 	peer := &managedPeer{
 		id:      id,
 		queue:   queue,
-		metrics: m.metrics.peer(id),
+		metrics: peerMetrics,
 		markers: markers,
 		config:  peerConfig,
 		spec:    spec,
 		setup:   make(chan struct{}, 1),
 	}
+	peerMetrics.txQueue.bind(queue)
 	peer.lifetime, peer.lifetimeCancel = context.WithCancel(context.Background())
 	m.peers[id] = peer
 	run := m.run
@@ -869,7 +869,6 @@ func (m *Manager) UpdatePeer(id transport.PeerID, peerConfig transport.PeerConfi
 	peer.spec = spec
 	peer.mu.Unlock()
 	m.recordTXQueueDrops(peer.metrics, result)
-	m.updateQueueGauge(peer)
 	m.opMu.Unlock()
 	m.submitCallbacks(callbacks)
 	return nil
@@ -975,7 +974,6 @@ func (m *Manager) Send(id transport.PeerID, identity transport.SendIdentity, pac
 	result, releases := peer.queue.EnqueueDeferred(packet)
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXQueueDrops(peer.metrics, result)
-	m.updateQueueGauge(peer)
 	epoch.inFlight.Done()
 	m.mu.Unlock()
 	m.submitCallbacks(callbacks)
@@ -1049,9 +1047,6 @@ func (m *Manager) SendBatch(id transport.PeerID, identity transport.SendIdentity
 	queueResult, releases := peer.queue.EnqueueBatchDeferred(packets)
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXBatchQueueDrops(peer.metrics, queueResult)
-	if queueResult.AcceptedPackets != 0 || queueResult.Oldest.Packets != 0 {
-		m.updateQueueGauge(peer)
-	}
 	epoch.inFlight.Done()
 	m.mu.Unlock()
 	m.submitCallbacks(callbacks)
@@ -1108,20 +1103,6 @@ func (m *Manager) recordTXBatchQueueDrops(metrics *PeerMetrics, result transport
 	droppedBytes := result.Oldest.Bytes + result.PacketTooLarge.Bytes + result.Closed.Bytes
 	metrics.txQueueDrops.Add(uint64(droppedPackets))
 	metrics.txQueueDropBytes.Add(uint64(droppedBytes))
-}
-
-func (m *Manager) updateQueueGauge(peer *managedPeer) {
-	if peer == nil || peer.metrics == nil || peer.queue == nil {
-		return
-	}
-	updatePacketQueueGauge(&peer.queueGaugeMu, peer.queue, &peer.metrics.txQueuePackets, &peer.metrics.txQueueBytes, nil)
-}
-
-func (m *Manager) updateRXQueueGauge(peer *managedPeer, queue *transport.PacketQueue) {
-	if peer == nil || peer.metrics == nil || queue == nil {
-		return
-	}
-	updatePacketQueueGauge(&peer.queueGaugeMu, queue, &peer.metrics.rxQueuePackets, &peer.metrics.rxQueueBytes, nil)
 }
 
 func (m *Manager) emitContext(ctx context.Context, event transport.Event) bool {

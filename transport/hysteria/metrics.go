@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	defaultMaxMetricPeers = 4096
-	maximumMetricPeers    = 65_536
+	defaultMaxMetricPeers  = 4096
+	maximumMetricPeers     = 65_536
+	queueGaugeReadAttempts = 4
 )
 
 var ErrInvalidMetricsLimit = errors.New("invalid peer metrics limit")
@@ -33,6 +34,59 @@ type Metrics struct {
 	peers        map[transport.PeerID]*PeerMetrics
 	overflow     PeerMetrics
 	overflowUsed bool
+}
+
+type packetQueueGaugeBinding struct {
+	queue *transport.PacketQueue
+}
+
+// packetQueueGauge binds metrics to one queue generation. Sampling validates
+// the binding after reading the queue so a retired or replaced generation
+// cannot publish a late snapshot. clear uses the binding identity for the same
+// reason when sessions overlap during teardown.
+type packetQueueGauge struct {
+	current atomic.Pointer[packetQueueGaugeBinding]
+}
+
+func (g *packetQueueGauge) bind(queue *transport.PacketQueue) *packetQueueGaugeBinding {
+	if g == nil || queue == nil {
+		return nil
+	}
+	binding := &packetQueueGaugeBinding{queue: queue}
+	g.current.Store(binding)
+	return binding
+}
+
+func (g *packetQueueGauge) clear(binding *packetQueueGaugeBinding) {
+	if g == nil || binding == nil {
+		return
+	}
+	g.current.CompareAndSwap(binding, nil)
+}
+
+func (g *packetQueueGauge) reset() {
+	if g != nil {
+		g.current.Store(nil)
+	}
+}
+
+func (g *packetQueueGauge) snapshot() (packets, bytes int64) {
+	if g == nil {
+		return 0, 0
+	}
+	for range queueGaugeReadAttempts {
+		binding := g.current.Load()
+		if binding == nil {
+			return 0, 0
+		}
+		snapshot := binding.queue.Snapshot()
+		if g.current.Load() == binding {
+			return int64(snapshot.Packets), int64(snapshot.Bytes)
+		}
+	}
+	// Continuous generation replacement is a lifecycle boundary. Prefer a
+	// bounded zero sample over either spinning or returning a known-stale queue.
+	return 0, 0
 }
 
 type PeerMetrics struct {
@@ -53,10 +107,8 @@ type PeerMetrics struct {
 	reconnects       atomic.Uint64
 	sessionStarts    atomic.Uint64
 	sessionFailures  atomic.Uint64
-	txQueuePackets   atomic.Int64
-	txQueueBytes     atomic.Int64 // Immutable Packet.AccountedSize charge.
-	rxQueuePackets   atomic.Int64
-	rxQueueBytes     atomic.Int64 // Immutable Packet.AccountedSize charge.
+	txQueue          packetQueueGauge // Immutable Packet.AccountedSize charge.
+	rxQueue          packetQueueGauge // Immutable Packet.AccountedSize charge.
 	innerMTU         atomic.Int64
 	rttNanos         atomic.Int64
 	cwndBytes        atomic.Int64
@@ -191,6 +243,8 @@ func (m *Metrics) snapshot() MetricsSnapshot {
 func (m *Metrics) Snapshot() MetricsSnapshot { return m.snapshot() }
 
 func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
+	txQueuePackets, txQueueBytes := p.txQueue.snapshot()
+	rxQueuePackets, rxQueueBytes := p.rxQueue.snapshot()
 	return PeerMetricsSnapshot{
 		PeerID:           id,
 		TxPackets:        p.txPackets.Load(),
@@ -210,10 +264,10 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 		Reconnects:       p.reconnects.Load(),
 		SessionStarts:    p.sessionStarts.Load(),
 		SessionFailures:  p.sessionFailures.Load(),
-		TxQueuePackets:   p.txQueuePackets.Load(),
-		TxQueueBytes:     p.txQueueBytes.Load(),
-		RxQueuePackets:   p.rxQueuePackets.Load(),
-		RxQueueBytes:     p.rxQueueBytes.Load(),
+		TxQueuePackets:   txQueuePackets,
+		TxQueueBytes:     txQueueBytes,
+		RxQueuePackets:   rxQueuePackets,
+		RxQueueBytes:     rxQueueBytes,
 		InnerMTU:         p.innerMTU.Load(),
 		RTTNanos:         p.rttNanos.Load(),
 		CWNDBytes:        p.cwndBytes.Load(),
@@ -254,28 +308,12 @@ func (p *PeerMetrics) retireGauges() {
 	if p == nil {
 		return
 	}
-	p.txQueueBytes.Store(0)
-	p.txQueuePackets.Store(0)
-	p.rxQueueBytes.Store(0)
-	p.rxQueuePackets.Store(0)
+	p.txQueue.reset()
+	p.rxQueue.reset()
 	p.innerMTU.Store(0)
 	p.rttNanos.Store(0)
 	p.cwndBytes.Store(0)
 	p.active.Store(false)
-}
-
-func updatePacketQueueGauge(lock *sync.Mutex, queue *transport.PacketQueue, packetGauge, byteGauge *atomic.Int64, afterStatsForTest func()) {
-	if lock == nil || queue == nil || packetGauge == nil || byteGauge == nil {
-		return
-	}
-	lock.Lock()
-	defer lock.Unlock()
-	packets, bytes, _, _ := queue.Stats()
-	if afterStatsForTest != nil {
-		afterStatsForTest()
-	}
-	packetGauge.Store(int64(packets))
-	byteGauge.Store(int64(bytes))
 }
 
 // WritePrometheus writes a deterministic text exposition snapshot. Dedicated

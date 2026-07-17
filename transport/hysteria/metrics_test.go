@@ -7,10 +7,27 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/transport"
 )
+
+func bindMetricQueue(t *testing.T, gauge *packetQueueGauge, packets, packetBytes int) *transport.PacketQueue {
+	t.Helper()
+	queue, err := transport.NewPacketQueue(max(packets*packetBytes, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range packets {
+		if result := queue.Enqueue(transport.NewPacketCopy(make([]byte, packetBytes))); !result.Accepted {
+			t.Fatalf("enqueue metric packet = %+v", result)
+		}
+	}
+	gauge.bind(queue)
+	t.Cleanup(func() { queue.Close() })
+	return queue
+}
 
 func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	metrics := NewMetrics()
@@ -23,10 +40,8 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	first.outerTXBytes.Add(400)
 	first.outerRXPackets.Add(5)
 	first.outerRXBytes.Add(500)
-	first.txQueuePackets.Store(6)
-	first.txQueueBytes.Store(600)
-	first.rxQueuePackets.Store(7)
-	first.rxQueueBytes.Store(700)
+	bindMetricQueue(t, &first.txQueue, 6, 100)
+	bindMetricQueue(t, &first.rxQueue, 7, 100)
 	first.innerMTU.Store(1280)
 	first.cwndBytes.Store(42_000)
 	first.active.Store(true)
@@ -115,17 +130,14 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	firstMetrics.txPackets.Add(1)
 	firstMetrics.outerTXBytes.Add(10)
 	firstMetrics.outerRXPackets.Add(11)
-	firstMetrics.txQueuePackets.Store(1)
-	firstMetrics.txQueueBytes.Store(100)
-	firstMetrics.rxQueuePackets.Store(2)
-	firstMetrics.rxQueueBytes.Store(200)
+	bindMetricQueue(t, &firstMetrics.txQueue, 1, 100)
+	bindMetricQueue(t, &firstMetrics.rxQueue, 2, 100)
 	firstMetrics.cwndBytes.Store(300)
 	firstMetrics.innerMTU.Store(1280)
 	firstMetrics.active.Store(true)
 	metrics.peer(second).txPackets.Add(2)
 	overflow := metrics.peer(third)
 	overflow.txPackets.Add(4)
-	overflow.txQueueBytes.Store(200)
 	if snapshot := metrics.Snapshot(); len(snapshot.Peers) != 2 || snapshot.Overflow == nil || snapshot.Overflow.TxPackets != 4 {
 		t.Fatalf("bounded snapshot did not expose overflow: %+v", snapshot)
 	}
@@ -176,4 +188,77 @@ func TestMetricsPropagatesWriterFailure(t *testing.T) {
 	if err := NewMetrics().WritePrometheus(failingWriter{}); err == nil {
 		t.Fatal("writer failure ignored")
 	}
+}
+
+func TestPacketQueueGaugeSnapshotRemainsBoundedDuringReplacement(t *testing.T) {
+	first := bindMetricQueue(t, new(packetQueueGauge), 1, 1)
+	second := bindMetricQueue(t, new(packetQueueGauge), 2, 2)
+	firstBinding := &packetQueueGaugeBinding{queue: first}
+	secondBinding := &packetQueueGaugeBinding{queue: second}
+	var gauge packetQueueGauge
+	gauge.current.Store(firstBinding)
+	stop := make(chan struct{})
+	var wait sync.WaitGroup
+	wait.Add(1)
+	go func() {
+		defer wait.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				gauge.current.Store(firstBinding)
+				gauge.current.Store(secondBinding)
+			}
+		}
+	}()
+	for range 100_000 {
+		packets, bytes := gauge.snapshot()
+		if !((packets == 0 && bytes == 0) || (packets == 1 && bytes == 1) || (packets == 2 && bytes == 4)) {
+			close(stop)
+			wait.Wait()
+			t.Fatalf("cross-generation gauge = (%d,%d)", packets, bytes)
+		}
+	}
+	close(stop)
+	wait.Wait()
+	gauge.current.Store(secondBinding)
+	if packets, bytes := gauge.snapshot(); packets != 2 || bytes != 4 {
+		t.Fatalf("settled replacement gauge = (%d,%d)", packets, bytes)
+	}
+}
+
+func BenchmarkPacketQueueGauge(b *testing.B) {
+	queue, err := transport.NewPacketQueue(1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if result := queue.Enqueue(transport.NewPacketCopy([]byte{1})); !result.Accepted {
+		b.Fatalf("enqueue = %+v", result)
+	}
+	var gauge packetQueueGauge
+	gauge.bind(queue)
+	b.Run("AtomicBinding", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			packets, bytes := gauge.snapshot()
+			if packets != 1 || bytes != 1 {
+				b.Fatalf("gauge = (%d,%d)", packets, bytes)
+			}
+		}
+	})
+	b.Run("LegacyDoubleLock", func(b *testing.B) {
+		var gaugeLock sync.Mutex
+		var packetGauge atomic.Int64
+		var byteGauge atomic.Int64
+		b.ReportAllocs()
+		for b.Loop() {
+			gaugeLock.Lock()
+			packets, bytes, _, _ := queue.Stats()
+			packetGauge.Store(int64(packets))
+			byteGauge.Store(int64(bytes))
+			gaugeLock.Unlock()
+		}
+	})
+	queue.Close()
 }
