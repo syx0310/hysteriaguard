@@ -1238,6 +1238,86 @@ func TestRawDeviceRechecksQueuedPacketGenerationBeforeTUNWrite(t *testing.T) {
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("queued stale packet released %d times, want 1", got)
 	}
+	if snapshot := devices[1].MetricsSnapshot(); snapshot.TUNRejectedPackets != 1 || snapshot.TUNRejectedBytes != uint64(len(packetBytes)) ||
+		snapshot.TUNStalePackets != 1 || snapshot.TUNStaleBytes != uint64(len(packetBytes)) || snapshot.TUNNotRunningPackets != 0 {
+		t.Fatalf("stale final-stage metrics = %+v", snapshot)
+	}
+}
+
+func TestRawDeviceAccountsDequeuedPacketRejectedWhileDown(t *testing.T) {
+	queue, err := newRawInboundQueue(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &RawDevice{inbound: queue}
+	var releases atomic.Int32
+	packet := newRawReleasePacket(t, make([]byte, 64), transport.PacketHeadroom, func() { releases.Add(1) })
+	writeItems, bufs, callbacks := device.beginTUNWrite([]rawInboundPacket{{packet: packet}}, nil)
+	if len(writeItems) != 0 || len(bufs) != 0 || !packet.Released() || callbacks.Len() != 1 {
+		t.Fatalf("down final stage items=%d bufs=%d released=%v callbacks=%d", len(writeItems), len(bufs), packet.Released(), callbacks.Len())
+	}
+	snapshot := device.MetricsSnapshot()
+	if snapshot.TUNRejectedPackets != 1 || snapshot.TUNRejectedBytes != 64 || snapshot.TUNNotRunningPackets != 1 || snapshot.TUNNotRunningBytes != 64 || snapshot.TUNStalePackets != 0 {
+		t.Fatalf("down final-stage metrics = %+v", snapshot)
+	}
+	callbacks.Run()
+	waitRawReleaseCount(t, &releases, 1)
+}
+
+func TestRawDeviceAccountsPartialTUNWriteAndReleasesOnce(t *testing.T) {
+	queue, err := newRawInboundQueue(4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &RawDevice{inbound: queue}
+	items := make([]rawInboundPacket, 3)
+	var releases [3]atomic.Int32
+	for index, size := range []int{20, 30, 40} {
+		items[index].packet = newRawReleasePacket(t, make([]byte, size), transport.PacketHeadroom, func() { releases[index].Add(1) })
+	}
+	callbacks := device.completeTUNWrite(items, 1, errors.New("injected partial write"), transport.PacketReleaseCallbacks{})
+	for index, item := range items {
+		if !item.packet.Released() || releases[index].Load() != 0 {
+			t.Fatalf("packet %d released=%v callback count=%d", index, item.packet.Released(), releases[index].Load())
+		}
+	}
+	snapshot := device.MetricsSnapshot()
+	if snapshot.TUNDeliveredPackets != 1 || snapshot.TUNDeliveredBytes != 20 || snapshot.TUNWriteDroppedPackets != 2 || snapshot.TUNWriteDroppedBytes != 70 {
+		t.Fatalf("partial TUN write metrics = %+v", snapshot)
+	}
+	callbacks.Run()
+	callbacks.Run()
+	for index := range releases {
+		if got := releases[index].Load(); got != 1 {
+			t.Fatalf("packet %d callback count = %d, want 1", index, got)
+		}
+	}
+}
+
+func TestNormalizeTUNWrittenPackets(t *testing.T) {
+	injected := errors.New("injected")
+	for _, test := range []struct {
+		name      string
+		written   int
+		submitted int
+		err       error
+		want      int
+	}{
+		{name: "negative", written: -1, submitted: 3, want: 0},
+		{name: "full", written: 3, submitted: 3, want: 3},
+		{name: "partial", written: 1, submitted: 3, want: 1},
+		{name: "partial with error", written: 1, submitted: 3, err: injected, want: 1},
+		{name: "error before write", written: 0, submitted: 3, err: injected, want: 0},
+		{name: "full with error", written: 3, submitted: 3, err: injected, want: 3},
+		{name: "legacy successful bytes", written: 300, submitted: 3, want: 3},
+		{name: "invalid with error", written: 300, submitted: 3, err: injected, want: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := normalizeTUNWrittenPackets(test.written, test.submitted, test.err); got != test.want {
+				t.Fatalf("normalizeTUNWrittenPackets(%d, %d, %v) = %d, want %d", test.written, test.submitted, test.err, got, test.want)
+			}
+		})
+	}
 }
 
 func TestRawDeviceIgnoresSessionEventsFromPreviousRun(t *testing.T) {
@@ -2091,11 +2171,22 @@ func TestRawDeviceInboundQueueMetricsAccountEvictionAndDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot = device.MetricsSnapshot()
-	if snapshot.InboundQueueDroppedPackets != 2 || snapshot.InboundQueueClosedPackets != 1 ||
-		snapshot.InboundQueueClosedBytes != uint64(len(data)) || snapshot.InboundQueuePackets != 0 || snapshot.InboundQueueBytes != 0 {
+	if snapshot.InboundQueueDroppedPackets != 2 || snapshot.InboundQueueNotRunningPackets != 1 ||
+		snapshot.InboundQueueNotRunningBytes != uint64(len(data)) || snapshot.InboundQueueClosedPackets != 0 ||
+		snapshot.InboundQueueLifecyclePackets != 0 || snapshot.InboundQueuePackets != 0 || snapshot.InboundQueueBytes != 0 {
 		t.Fatalf("drain metrics = %+v", snapshot)
 	}
 	waitRawReleaseCount(t, &releases[2], 1)
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitRawReleaseCount(t, &releases[0], 1)
+	snapshot = device.MetricsSnapshot()
+	if snapshot.TUNDeliveredPackets != 0 || snapshot.TUNWriteDroppedPackets != 1 || snapshot.TUNWriteDroppedBytes != uint64(len(data)) ||
+		snapshot.InboundQueueAcceptedPackets != snapshot.InboundQueueDroppedPackets+snapshot.TUNRejectedPackets+
+			snapshot.TUNWriteDroppedPackets+snapshot.TUNDeliveredPackets {
+		t.Fatalf("final-stage accounting = %+v", snapshot)
+	}
 }
 
 func TestRawDeviceTUNDownDrainCallbackMayClose(t *testing.T) {

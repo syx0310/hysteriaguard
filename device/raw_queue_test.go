@@ -5,6 +5,7 @@ package device
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,7 +113,7 @@ func TestRawInboundQueueMixedAccountingTruncateDrainAndClose(t *testing.T) {
 	}
 
 	mutation, callbacks := queue.drainDeferred()
-	if mutation.Closed.Packets != 2 || mutation.Closed.Bytes != 6 {
+	if mutation.NotRunning.Packets != 2 || mutation.NotRunning.Bytes != 6 {
 		t.Fatalf("drain mutation = %+v", mutation)
 	}
 	if !custom.Released() || !pooled.Released() || callbacks.Len() != 1 || releases.Load() != 0 {
@@ -135,7 +136,7 @@ func TestRawInboundQueueMixedAccountingTruncateDrainAndClose(t *testing.T) {
 		t.Fatalf("post-drain enqueue mutation=%+v callbacks=%d", mutation, callbacks.Len())
 	}
 	mutation, callbacks = queue.closeDeferred()
-	if mutation.Closed.Packets != 1 || mutation.Closed.Bytes != 3 {
+	if mutation.Lifecycle.Packets != 1 || mutation.Lifecycle.Bytes != 3 {
 		t.Fatalf("close mutation = %+v", mutation)
 	}
 	if !final.Released() || callbacks.Len() != 1 || releases.Load() != 1 {
@@ -304,6 +305,83 @@ func TestRawInboundQueueRingWrapGrowthPreservesFIFO(t *testing.T) {
 	}
 }
 
+func TestRawQueuePackedStateBoundaries(t *testing.T) {
+	for _, test := range []struct {
+		packets int
+		bytes   int
+	}{
+		{},
+		{packets: transport.MaxQueuedPackets, bytes: 64 << 20},
+	} {
+		state := packRawQueueState(test.packets, test.bytes)
+		packets, bytes := unpackRawQueueState(state)
+		if packets != uint64(test.packets) || bytes != uint64(test.bytes) {
+			t.Fatalf("packed state packets=%d bytes=%d, want packets=%d bytes=%d", packets, bytes, test.packets, test.bytes)
+		}
+	}
+	if rawQueuePacketMask < transport.MaxQueuedPackets {
+		t.Fatalf("packet mask %d cannot represent queue limit %d", rawQueuePacketMask, transport.MaxQueuedPackets)
+	}
+	if strconv.IntSize == 64 {
+		maximum := int(maxRawQueuePublishedBytes)
+		state := packRawQueueState(transport.MaxQueuedPackets, maximum)
+		packets, bytes := unpackRawQueueState(state)
+		if packets != transport.MaxQueuedPackets || bytes != maxRawQueuePublishedBytes {
+			t.Fatalf("maximum packed state packets=%d bytes=%d", packets, bytes)
+		}
+		if _, err := newRawInboundQueue(maximum); err != nil {
+			t.Fatalf("maximum packed byte limit rejected: %v", err)
+		}
+		if _, err := newRawInboundQueue(maximum + 1); err == nil {
+			t.Fatal("queue accepted a byte limit that cannot be published")
+		}
+	}
+}
+
+func TestRawDeviceMetricsSeparateQueueLifecycleReasons(t *testing.T) {
+	queue, err := newRawInboundQueue(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &RawDevice{inbound: queue}
+	var releases atomic.Int32
+	newPacket := func() *transport.Packet {
+		return newRawReleasePacket(t, []byte{1}, 0, func() { releases.Add(1) })
+	}
+
+	first := newPacket()
+	mutation, callbacks := queue.enqueueDeferred(rawInboundPacket{packet: first})
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+	mutation, callbacks = queue.drainDeferred()
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+
+	second := newPacket()
+	mutation, callbacks = queue.enqueueDeferred(rawInboundPacket{packet: second})
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+	mutation, callbacks = queue.closeDeferred()
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+
+	third := newPacket()
+	mutation, callbacks = queue.enqueueDeferred(rawInboundPacket{packet: third})
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+
+	snapshot := device.MetricsSnapshot()
+	if snapshot.InboundQueueDroppedPackets != 3 || snapshot.InboundQueueDroppedBytes != 3 ||
+		snapshot.InboundQueueNotRunningPackets != 1 || snapshot.InboundQueueNotRunningBytes != 1 ||
+		snapshot.InboundQueueLifecyclePackets != 1 || snapshot.InboundQueueLifecycleBytes != 1 ||
+		snapshot.InboundQueueClosedPackets != 1 || snapshot.InboundQueueClosedBytes != 1 {
+		t.Fatalf("queue lifecycle metrics = %+v", snapshot)
+	}
+	if got := releases.Load(); got != 3 {
+		t.Fatalf("queue lifecycle releases = %d, want 3", got)
+	}
+}
+
 func TestRawInboundQueueConcurrentBatchOwnershipAndMetrics(t *testing.T) {
 	const (
 		batchSize = 16
@@ -389,7 +467,8 @@ func TestRawInboundQueueConcurrentBatchOwnershipAndMetrics(t *testing.T) {
 	if snapshot.InboundQueueAcceptedPackets != uint64(want) || snapshot.InboundQueueDroppedPackets+uint64(consumed.Load()) != uint64(want) {
 		t.Fatalf("final accounting = %+v consumed=%d want=%d", snapshot, consumed.Load(), want)
 	}
-	if snapshot.InboundQueueDroppedPackets != snapshot.InboundQueueEvictedPackets+snapshot.InboundQueueOversizePackets+snapshot.InboundQueueClosedPackets {
+	if snapshot.InboundQueueDroppedPackets != snapshot.InboundQueueEvictedPackets+snapshot.InboundQueueOversizePackets+
+		snapshot.InboundQueueClosedPackets+snapshot.InboundQueueNotRunningPackets+snapshot.InboundQueueLifecyclePackets {
 		t.Fatalf("final reason accounting = %+v", snapshot)
 	}
 }

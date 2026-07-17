@@ -1122,15 +1122,14 @@ func (d *RawDevice) writeTUN(worker *rawWorker) {
 		var writeItems []rawInboundPacket
 		var callbacks transport.PacketReleaseCallbacks
 		writeItems, bufs, callbacks = d.beginTUNWrite(items[:count], bufs)
+		written := 0
 		var err error
 		if len(bufs) != 0 {
-			_, err = d.tun.Write(bufs, transport.PacketHeadroom)
+			written, err = d.tun.Write(bufs, transport.PacketHeadroom)
 		}
+		callbacks = d.completeTUNWrite(writeItems, written, err, callbacks)
 		if err != nil && !d.isClosing() && !errors.Is(err, os.ErrClosed) {
 			d.log.Errorf("Failed to write raw packet to TUN device: %v", err)
-		}
-		for _, item := range writeItems {
-			appendPacketRelease(&callbacks, item.packet)
 		}
 		clear(items[:count])
 		bufs = bufs[:0]
@@ -1148,6 +1147,7 @@ func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]ra
 	d.writeGate.Lock()
 	d.generationMu.RLock()
 	var callbacks transport.PacketReleaseCallbacks
+	var stalePackets, staleBytes, notRunningPackets, notRunningBytes int
 	writeItems := items[:0]
 	if !d.closing.Load() && d.deviceState() == rawDeviceUp {
 		for _, item := range items {
@@ -1156,11 +1156,15 @@ func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]ra
 				d.generations[item.peerID] == item.generation && item.generation != 0 {
 				writeItems = append(writeItems, item)
 			} else {
+				stalePackets++
+				staleBytes += item.packet.Len()
 				appendPacketRelease(&callbacks, item.packet)
 			}
 		}
 	} else {
 		for _, item := range items {
+			notRunningPackets++
+			notRunningBytes += item.packet.Len()
 			appendPacketRelease(&callbacks, item.packet)
 		}
 	}
@@ -1173,7 +1177,52 @@ func (d *RawDevice) beginTUNWrite(items []rawInboundPacket, bufs [][]byte) ([]ra
 	}
 	d.generationMu.RUnlock()
 	d.writeGate.Unlock()
+	d.metrics.observeTUNRejected(stalePackets, staleBytes, notRunningPackets, notRunningBytes)
 	return writeItems, bufs, callbacks
+}
+
+// completeTUNWrite accounts the leading packets consumed under tun.Device's
+// Write contract, then releases every submitted Packet exactly once. A legacy
+// implementation returning bytes instead of packets is accepted only for a
+// successful full write; an out-of-range result paired with an error is treated
+// conservatively as writing no packets.
+func (d *RawDevice) completeTUNWrite(items []rawInboundPacket, written int, writeErr error, callbacks transport.PacketReleaseCallbacks) transport.PacketReleaseCallbacks {
+	written = normalizeTUNWrittenPackets(written, len(items), writeErr)
+	deliveredPackets, deliveredBytes := rawInboundPacketStats(items[:written])
+	droppedPackets, droppedBytes := rawInboundPacketStats(items[written:])
+	d.metrics.observeTUNWrite(deliveredPackets, deliveredBytes, droppedPackets, droppedBytes)
+	for _, item := range items {
+		appendPacketRelease(&callbacks, item.packet)
+	}
+	return callbacks
+}
+
+func normalizeTUNWrittenPackets(written, submitted int, writeErr error) int {
+	if written < 0 {
+		return 0
+	}
+	if written <= submitted {
+		return written
+	}
+	if writeErr == nil {
+		// Upstream tun_linux currently returns a successful byte count rather
+		// than the Device contract's packet count. With an error, GRO prevents
+		// reconstructing which original buffers were written, so that case is
+		// deliberately handled by the conservative return below.
+		return submitted
+	}
+	return 0
+}
+
+func rawInboundPacketStats(items []rawInboundPacket) (packets, bytes int) {
+	for _, item := range items {
+		if item.packet == nil {
+			continue
+		}
+		packets++
+		bytes += item.packet.Len()
+	}
+	return packets, bytes
 }
 
 func parseRawIPPacket(packet []byte) (source, destination netip.Addr, length int, err error) {

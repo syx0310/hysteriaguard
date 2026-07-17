@@ -16,7 +16,16 @@ import (
 const (
 	initialRawInboundQueueCapacity = 16
 	rawQueuePacketBits             = 13
+	rawQueuePacketMask             = (1 << rawQueuePacketBits) - 1
 	maxRawQueuePublishedBytes      = (1 << (64 - rawQueuePacketBits)) - 1
+)
+
+// Keep packed queue gauges wide enough for every permitted resident count.
+// Both expressions become invalid array lengths if MaxQueuedPackets outgrows
+// the selected bit width or the width is increased unnecessarily.
+var (
+	_ [rawQueuePacketMask - transport.MaxQueuedPackets]struct{}
+	_ [transport.MaxQueuedPackets - (1 << (rawQueuePacketBits - 1))]struct{}
 )
 
 type rawInboundPacket struct {
@@ -26,6 +35,13 @@ type rawInboundPacket struct {
 	generation    uint64
 	packet        *transport.Packet
 }
+
+type rawQueueDrainReason uint8
+
+const (
+	rawQueueDrainNotRunning rawQueueDrainReason = iota
+	rawQueueDrainLifecycle
+)
 
 // RawQueueDropStats reports dropped packet count and visible payload bytes.
 type RawQueueDropStats struct {
@@ -38,6 +54,8 @@ type RawQueueDropStats struct {
 // it. CurrentBytes and HighWaterBytes are immutable Packet storage charges;
 // accepted and dropped byte counters are visible inner payload bytes. Rejected
 // reports inputs with no transferable ownership and is not an ownership drop.
+// NotRunning is a reusable Down drain, Lifecycle is terminal close drain, and
+// Closed is a live packet submitted after terminal close.
 type RawQueueMutation struct {
 	AcceptedPackets  int
 	AcceptedBytes    int
@@ -46,6 +64,8 @@ type RawQueueMutation struct {
 	Evicted          RawQueueDropStats
 	Oversize         RawQueueDropStats
 	Closed           RawQueueDropStats
+	NotRunning       RawQueueDropStats
+	Lifecycle        RawQueueDropStats
 	Rejected         RawQueueDropStats
 	CurrentPackets   int
 	CurrentBytes     int
@@ -160,14 +180,11 @@ func (q *rawInboundQueue) finishMutationLocked(mutation *RawQueueMutation) {
 }
 
 func packRawQueueState(packets, bytes int) uint64 {
-	if packets < 0 || packets > transport.MaxQueuedPackets || bytes < 0 || uint64(bytes) > maxRawQueuePublishedBytes {
-		panic("raw inbound queue state exceeds packed metric bounds")
-	}
 	return uint64(bytes)<<rawQueuePacketBits | uint64(packets)
 }
 
 func unpackRawQueueState(state uint64) (packets, bytes uint64) {
-	return state & ((1 << rawQueuePacketBits) - 1), state >> rawQueuePacketBits
+	return state & rawQueuePacketMask, state >> rawQueuePacketBits
 }
 
 func (q *rawInboundQueue) publishStateLocked() {
@@ -326,12 +343,16 @@ func (q *rawInboundQueue) drain() RawQueueMutation {
 	return mutation
 }
 
-func (q *rawInboundQueue) drainLocked() (RawQueueMutation, transport.PacketReleaseCallbacks) {
+func (q *rawInboundQueue) drainLocked(reason rawQueueDrainReason) (RawQueueMutation, transport.PacketReleaseCallbacks) {
 	var mutation RawQueueMutation
 	var callbacks transport.PacketReleaseCallbacks
+	dropStats := &mutation.NotRunning
+	if reason == rawQueueDrainLifecycle {
+		dropStats = &mutation.Lifecycle
+	}
 	for q.count != 0 {
 		item, _ := q.popFrontLocked()
-		mutation.addDrop(&mutation.Closed, 1, item.packet.Len())
+		mutation.addDrop(dropStats, 1, item.packet.Len())
 		deferred, _ := item.packet.ReleaseDeferred()
 		callbacks.Append(deferred)
 	}
@@ -342,7 +363,7 @@ func (q *rawInboundQueue) drainLocked() (RawQueueMutation, transport.PacketRelea
 
 func (q *rawInboundQueue) drainDeferred() (RawQueueMutation, transport.PacketReleaseCallbacks) {
 	q.mu.Lock()
-	mutation, callbacks := q.drainLocked()
+	mutation, callbacks := q.drainLocked(rawQueueDrainNotRunning)
 	q.mu.Unlock()
 	return mutation, callbacks
 }
@@ -362,7 +383,7 @@ func (q *rawInboundQueue) closeDeferred() (RawQueueMutation, transport.PacketRel
 		return mutation, transport.PacketReleaseCallbacks{}
 	}
 	q.closed = true
-	mutation, callbacks := q.drainLocked()
+	mutation, callbacks := q.drainLocked(rawQueueDrainLifecycle)
 	q.signal()
 	q.mu.Unlock()
 	return mutation, callbacks

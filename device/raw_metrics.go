@@ -11,38 +11,67 @@ import "sync/atomic"
 // transport receive queues. Byte counters report visible inner payload bytes;
 // queue gauges report Packet storage charges used to enforce the byte bound.
 // Rejected inputs had no transferable ownership and are excluded from Dropped.
+// TUN counters account packets after final generation and device-state checks.
 type RawDeviceMetricsSnapshot struct {
-	InboundQueueAcceptedPackets  uint64
-	InboundQueueAcceptedBytes    uint64
-	InboundQueueDroppedPackets   uint64
-	InboundQueueDroppedBytes     uint64
-	InboundQueueEvictedPackets   uint64
-	InboundQueueEvictedBytes     uint64
-	InboundQueueOversizePackets  uint64
-	InboundQueueOversizeBytes    uint64
-	InboundQueueClosedPackets    uint64
-	InboundQueueClosedBytes      uint64
-	InboundQueueRejectedPackets  uint64
-	InboundQueueRejectedBytes    uint64
-	InboundQueuePackets          uint64
-	InboundQueueBytes            uint64
-	InboundQueueHighWaterPackets uint64
-	InboundQueueHighWaterBytes   uint64
+	InboundQueueAcceptedPackets   uint64
+	InboundQueueAcceptedBytes     uint64
+	InboundQueueDroppedPackets    uint64
+	InboundQueueDroppedBytes      uint64
+	InboundQueueEvictedPackets    uint64
+	InboundQueueEvictedBytes      uint64
+	InboundQueueOversizePackets   uint64
+	InboundQueueOversizeBytes     uint64
+	InboundQueueClosedPackets     uint64
+	InboundQueueClosedBytes       uint64
+	InboundQueueNotRunningPackets uint64
+	InboundQueueNotRunningBytes   uint64
+	InboundQueueLifecyclePackets  uint64
+	InboundQueueLifecycleBytes    uint64
+	InboundQueueRejectedPackets   uint64
+	InboundQueueRejectedBytes     uint64
+	InboundQueuePackets           uint64
+	InboundQueueBytes             uint64
+	InboundQueueHighWaterPackets  uint64
+	InboundQueueHighWaterBytes    uint64
+	TUNRejectedPackets            uint64
+	TUNRejectedBytes              uint64
+	TUNStalePackets               uint64
+	TUNStaleBytes                 uint64
+	TUNNotRunningPackets          uint64
+	TUNNotRunningBytes            uint64
+	TUNWriteDroppedPackets        uint64
+	TUNWriteDroppedBytes          uint64
+	TUNDeliveredPackets           uint64
+	TUNDeliveredBytes             uint64
 }
 
 type rawDeviceMetrics struct {
-	inboundQueueAcceptedPackets atomic.Uint64
-	inboundQueueAcceptedBytes   atomic.Uint64
-	inboundQueueDroppedPackets  atomic.Uint64
-	inboundQueueDroppedBytes    atomic.Uint64
-	inboundQueueEvictedPackets  atomic.Uint64
-	inboundQueueEvictedBytes    atomic.Uint64
-	inboundQueueOversizePackets atomic.Uint64
-	inboundQueueOversizeBytes   atomic.Uint64
-	inboundQueueClosedPackets   atomic.Uint64
-	inboundQueueClosedBytes     atomic.Uint64
-	inboundQueueRejectedPackets atomic.Uint64
-	inboundQueueRejectedBytes   atomic.Uint64
+	inboundQueueAcceptedPackets   atomic.Uint64
+	inboundQueueAcceptedBytes     atomic.Uint64
+	inboundQueueDroppedPackets    atomic.Uint64
+	inboundQueueDroppedBytes      atomic.Uint64
+	inboundQueueEvictedPackets    atomic.Uint64
+	inboundQueueEvictedBytes      atomic.Uint64
+	inboundQueueOversizePackets   atomic.Uint64
+	inboundQueueOversizeBytes     atomic.Uint64
+	inboundQueueClosedPackets     atomic.Uint64
+	inboundQueueClosedBytes       atomic.Uint64
+	inboundQueueNotRunningPackets atomic.Uint64
+	inboundQueueNotRunningBytes   atomic.Uint64
+	inboundQueueLifecyclePackets  atomic.Uint64
+	inboundQueueLifecycleBytes    atomic.Uint64
+	inboundQueueRejectedPackets   atomic.Uint64
+	inboundQueueRejectedBytes     atomic.Uint64
+	tunRejectedPackets            atomic.Uint64
+	tunRejectedBytes              atomic.Uint64
+	tunStalePackets               atomic.Uint64
+	tunStaleBytes                 atomic.Uint64
+	tunNotRunningPackets          atomic.Uint64
+	tunNotRunningBytes            atomic.Uint64
+	tunWriteDroppedPackets        atomic.Uint64
+	tunWriteDroppedBytes          atomic.Uint64
+	tunDeliveredPackets           atomic.Uint64
+	tunDeliveredBytes             atomic.Uint64
 }
 
 func (m *rawDeviceMetrics) observeInboundQueue(mutation RawQueueMutation) {
@@ -54,7 +83,26 @@ func (m *rawDeviceMetrics) observeInboundQueue(mutation RawQueueMutation) {
 	addRawQueueMetric(&m.inboundQueueEvictedPackets, &m.inboundQueueEvictedBytes, mutation.Evicted.Packets, mutation.Evicted.Bytes)
 	addRawQueueMetric(&m.inboundQueueOversizePackets, &m.inboundQueueOversizeBytes, mutation.Oversize.Packets, mutation.Oversize.Bytes)
 	addRawQueueMetric(&m.inboundQueueClosedPackets, &m.inboundQueueClosedBytes, mutation.Closed.Packets, mutation.Closed.Bytes)
+	addRawQueueMetric(&m.inboundQueueNotRunningPackets, &m.inboundQueueNotRunningBytes, mutation.NotRunning.Packets, mutation.NotRunning.Bytes)
+	addRawQueueMetric(&m.inboundQueueLifecyclePackets, &m.inboundQueueLifecycleBytes, mutation.Lifecycle.Packets, mutation.Lifecycle.Bytes)
 	addRawQueueMetric(&m.inboundQueueRejectedPackets, &m.inboundQueueRejectedBytes, mutation.Rejected.Packets, mutation.Rejected.Bytes)
+}
+
+func (m *rawDeviceMetrics) observeTUNRejected(stalePackets, staleBytes, notRunningPackets, notRunningBytes int) {
+	if m == nil {
+		return
+	}
+	addRawQueueMetric(&m.tunRejectedPackets, &m.tunRejectedBytes, stalePackets+notRunningPackets, staleBytes+notRunningBytes)
+	addRawQueueMetric(&m.tunStalePackets, &m.tunStaleBytes, stalePackets, staleBytes)
+	addRawQueueMetric(&m.tunNotRunningPackets, &m.tunNotRunningBytes, notRunningPackets, notRunningBytes)
+}
+
+func (m *rawDeviceMetrics) observeTUNWrite(deliveredPackets, deliveredBytes, droppedPackets, droppedBytes int) {
+	if m == nil {
+		return
+	}
+	addRawQueueMetric(&m.tunDeliveredPackets, &m.tunDeliveredBytes, deliveredPackets, deliveredBytes)
+	addRawQueueMetric(&m.tunWriteDroppedPackets, &m.tunWriteDroppedBytes, droppedPackets, droppedBytes)
 }
 
 func addRawQueueMetric(packetsMetric, bytesMetric *atomic.Uint64, packets, bytes int) {
@@ -71,21 +119,35 @@ func (m *rawDeviceMetrics) snapshot(inbound *rawInboundQueue) RawDeviceMetricsSn
 	}
 	packets, bytes, highWaterPackets, highWaterBytes := inbound.atomicStats()
 	return RawDeviceMetricsSnapshot{
-		InboundQueueAcceptedPackets:  m.inboundQueueAcceptedPackets.Load(),
-		InboundQueueAcceptedBytes:    m.inboundQueueAcceptedBytes.Load(),
-		InboundQueueDroppedPackets:   m.inboundQueueDroppedPackets.Load(),
-		InboundQueueDroppedBytes:     m.inboundQueueDroppedBytes.Load(),
-		InboundQueueEvictedPackets:   m.inboundQueueEvictedPackets.Load(),
-		InboundQueueEvictedBytes:     m.inboundQueueEvictedBytes.Load(),
-		InboundQueueOversizePackets:  m.inboundQueueOversizePackets.Load(),
-		InboundQueueOversizeBytes:    m.inboundQueueOversizeBytes.Load(),
-		InboundQueueClosedPackets:    m.inboundQueueClosedPackets.Load(),
-		InboundQueueClosedBytes:      m.inboundQueueClosedBytes.Load(),
-		InboundQueueRejectedPackets:  m.inboundQueueRejectedPackets.Load(),
-		InboundQueueRejectedBytes:    m.inboundQueueRejectedBytes.Load(),
-		InboundQueuePackets:          packets,
-		InboundQueueBytes:            bytes,
-		InboundQueueHighWaterPackets: highWaterPackets,
-		InboundQueueHighWaterBytes:   highWaterBytes,
+		InboundQueueAcceptedPackets:   m.inboundQueueAcceptedPackets.Load(),
+		InboundQueueAcceptedBytes:     m.inboundQueueAcceptedBytes.Load(),
+		InboundQueueDroppedPackets:    m.inboundQueueDroppedPackets.Load(),
+		InboundQueueDroppedBytes:      m.inboundQueueDroppedBytes.Load(),
+		InboundQueueEvictedPackets:    m.inboundQueueEvictedPackets.Load(),
+		InboundQueueEvictedBytes:      m.inboundQueueEvictedBytes.Load(),
+		InboundQueueOversizePackets:   m.inboundQueueOversizePackets.Load(),
+		InboundQueueOversizeBytes:     m.inboundQueueOversizeBytes.Load(),
+		InboundQueueClosedPackets:     m.inboundQueueClosedPackets.Load(),
+		InboundQueueClosedBytes:       m.inboundQueueClosedBytes.Load(),
+		InboundQueueNotRunningPackets: m.inboundQueueNotRunningPackets.Load(),
+		InboundQueueNotRunningBytes:   m.inboundQueueNotRunningBytes.Load(),
+		InboundQueueLifecyclePackets:  m.inboundQueueLifecyclePackets.Load(),
+		InboundQueueLifecycleBytes:    m.inboundQueueLifecycleBytes.Load(),
+		InboundQueueRejectedPackets:   m.inboundQueueRejectedPackets.Load(),
+		InboundQueueRejectedBytes:     m.inboundQueueRejectedBytes.Load(),
+		InboundQueuePackets:           packets,
+		InboundQueueBytes:             bytes,
+		InboundQueueHighWaterPackets:  highWaterPackets,
+		InboundQueueHighWaterBytes:    highWaterBytes,
+		TUNRejectedPackets:            m.tunRejectedPackets.Load(),
+		TUNRejectedBytes:              m.tunRejectedBytes.Load(),
+		TUNStalePackets:               m.tunStalePackets.Load(),
+		TUNStaleBytes:                 m.tunStaleBytes.Load(),
+		TUNNotRunningPackets:          m.tunNotRunningPackets.Load(),
+		TUNNotRunningBytes:            m.tunNotRunningBytes.Load(),
+		TUNWriteDroppedPackets:        m.tunWriteDroppedPackets.Load(),
+		TUNWriteDroppedBytes:          m.tunWriteDroppedBytes.Load(),
+		TUNDeliveredPackets:           m.tunDeliveredPackets.Load(),
+		TUNDeliveredBytes:             m.tunDeliveredBytes.Load(),
 	}
 }
