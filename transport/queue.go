@@ -13,6 +13,8 @@ import (
 
 var ErrInvalidQueueLimit = errors.New("packet queue byte limit must be positive")
 
+const initialPacketQueueCapacity = 16
+
 type QueueDropReason uint8
 
 const (
@@ -96,11 +98,12 @@ func (r PacketReleases) Len() int { return len(r.packets) }
 
 // PacketQueue is a single-consumer FIFO bounded by payload backing storage and
 // packet count. Pool packets are charged at their full reusable payload
-// capacity rather than their visible payload length. The fixed ring separately
-// bounds Packet objects and queue slots at MaxQueuedPackets. Enqueue takes
-// ownership of every live packet. Already released packets are rejected without
-// touching their potentially reused backing buffer. When capacity is exhausted,
-// old packets are released first so recent traffic is retained.
+// capacity rather than their visible payload length. The ring grows lazily up
+// to MaxQueuedPackets, which separately bounds Packet objects and queue slots.
+// Enqueue takes ownership of every live packet. Already released packets are
+// rejected without touching their potentially reused backing buffer. When
+// capacity is exhausted, old packets are released first so recent traffic is
+// retained.
 type PacketQueue struct {
 	mu       sync.Mutex
 	items    []*Packet
@@ -117,7 +120,7 @@ func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
 		return nil, ErrInvalidQueueLimit
 	}
 	return &PacketQueue{
-		items:    make([]*Packet, MaxQueuedPackets),
+		items:    make([]*Packet, initialPacketQueueCapacity),
 		maxBytes: maxBytes,
 		notify:   make(chan struct{}, 1),
 	}, nil
@@ -137,7 +140,21 @@ func (q *PacketQueue) drainSignal() {
 	}
 }
 
+func (q *PacketQueue) growLocked() {
+	if q.count < len(q.items) || len(q.items) >= MaxQueuedPackets {
+		return
+	}
+	capacity := min(len(q.items)*2, MaxQueuedPackets)
+	items := make([]*Packet, capacity)
+	for index := range q.count {
+		items[index] = q.items[(q.head+index)%len(q.items)]
+	}
+	q.items = items
+	q.head = 0
+}
+
 func (q *PacketQueue) pushBackLocked(packet *Packet) {
+	q.growLocked()
 	index := (q.head + q.count) % len(q.items)
 	q.items[index] = packet
 	q.count++

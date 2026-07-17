@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func countedPacket(size int, releases *atomic.Int32, fill byte) *Packet {
@@ -318,60 +319,122 @@ func TestPacketQueueDeferredReleasePaths(t *testing.T) {
 	})
 }
 
-func TestPacketQueueRingWraparoundPreservesFIFO(t *testing.T) {
-	queue, err := NewPacketQueue(MaxQueuedPackets)
+func TestPacketQueueRingGrowsAcrossWraparoundPreservesFIFO(t *testing.T) {
+	queue, err := NewPacketQueue(512)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Start next to the physical end so a small batch exercises both sides.
-	queue.head = MaxQueuedPackets - 2
-
-	var releases [6]atomic.Int32
-	first := make([]*Packet, 4)
-	for index := range first {
-		first[index] = countedPacket(1, &releases[index], byte(index+1))
+	if got := cap(queue.items); got != initialPacketQueueCapacity {
+		t.Fatalf("initial ring capacity = %d, want %d", got, initialPacketQueueCapacity)
 	}
-	result, deferred := queue.EnqueueBatchDeferred(first)
-	if result.AcceptedPackets != len(first) || result.Dropped.Packets != 0 || deferred.Len() != 0 {
-		t.Fatalf("first batch result = %+v, releases=%d", result, deferred.Len())
-	}
-
-	dequeued := make([]*Packet, 4)
-	if count := queue.TryDequeueBatch(dequeued[:2]); count != 2 {
-		t.Fatalf("first dequeue count = %d, want 2", count)
-	}
-	for index := range 2 {
-		if got := dequeued[index].Bytes()[0]; got != byte(index+1) {
-			t.Fatalf("first dequeue packet %d = %d", index, got)
+	var releases atomic.Int32
+	enqueueRange := func(start, end int) {
+		t.Helper()
+		packets := make([]*Packet, end-start)
+		for index := range packets {
+			packets[index] = countedPacket(1, &releases, byte(start+index))
 		}
-		dequeued[index].Release()
+		result, deferred := queue.EnqueueBatchDeferred(packets)
+		if result.AcceptedPackets != len(packets) || result.Dropped.Packets != 0 || deferred.Len() != 0 {
+			t.Fatalf("enqueue [%d,%d) = %+v, releases=%d", start, end, result, deferred.Len())
+		}
+	}
+	dequeueRange := func(start, count int) {
+		t.Helper()
+		packets := make([]*Packet, count)
+		if got := queue.TryDequeueBatch(packets); got != count {
+			t.Fatalf("dequeue [%d,%d) count = %d", start, start+count, got)
+		}
+		for index, packet := range packets {
+			if got := packet.Bytes()[0]; got != byte(start+index) {
+				t.Fatalf("dequeue packet %d = %d, want %d", index, got, byte(start+index))
+			}
+			packet.Release()
+		}
 	}
 
-	second := make([]*Packet, 2)
-	for index := range second {
-		second[index] = countedPacket(1, &releases[index+4], byte(index+5))
+	enqueueRange(0, 12)
+	dequeueRange(0, 10)
+	// The ring is wrapped when it grows through 32 and 64 slots.
+	enqueueRange(12, 50)
+	if got := cap(queue.items); got != 64 {
+		t.Fatalf("first high-water capacity = %d, want 64", got)
 	}
-	result, deferred = queue.EnqueueBatchDeferred(second)
-	if result.AcceptedPackets != len(second) || result.Dropped.Packets != 0 || deferred.Len() != 0 {
-		t.Fatalf("second batch result = %+v, releases=%d", result, deferred.Len())
+	dequeueRange(10, 25)
+	// Wrap again, then cross the next growth boundary.
+	enqueueRange(50, 150)
+	if got := cap(queue.items); got != 128 {
+		t.Fatalf("second high-water capacity = %d, want 128", got)
 	}
-	if count := queue.TryDequeueBatch(dequeued); count != 4 {
-		t.Fatalf("second dequeue count = %d, want 4", count)
-	}
-	for index := range 4 {
-		if got := dequeued[index].Bytes()[0]; got != byte(index+3) {
-			t.Fatalf("second dequeue packet %d = %d", index, got)
-		}
-		dequeued[index].Release()
-	}
+	dequeueRange(35, 115)
 	if packets, bytes, _, _ := queue.Stats(); packets != 0 || bytes != 0 {
 		t.Fatalf("empty queue stats = packets %d, bytes %d", packets, bytes)
 	}
+	if got := cap(queue.items); got != 128 {
+		t.Fatalf("empty queue discarded high-water capacity: %d", got)
+	}
+	enqueueRange(150, 151)
+	dequeueRange(150, 1)
 	queue.Close()
-	for index := range releases {
-		if got := releases[index].Load(); got != 1 {
-			t.Fatalf("packet %d released %d times, want 1", index, got)
+	if got := releases.Load(); got != 151 {
+		t.Fatalf("released %d packets, want 151", got)
+	}
+}
+
+func TestPacketQueueGrowthIsAtomicToConcurrentObservers(t *testing.T) {
+	queue, err := NewPacketQueue(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releases atomic.Int32
+	for value := range initialPacketQueueCapacity {
+		if result := queue.Enqueue(countedPacket(1, &releases, byte(value))); !result.Accepted {
+			t.Fatalf("enqueue %d = %+v", value, result)
 		}
+	}
+	if cap(queue.items) != initialPacketQueueCapacity || queue.count != initialPacketQueueCapacity {
+		t.Fatalf("full initial ring = capacity %d, count %d", cap(queue.items), queue.count)
+	}
+
+	queue.mu.Lock()
+	observerStarted := make(chan struct{})
+	observed := make(chan struct {
+		packets int
+		bytes   int
+	}, 1)
+	go func() {
+		close(observerStarted)
+		packets, bytes, _, _ := queue.Stats()
+		observed <- struct {
+			packets int
+			bytes   int
+		}{packets: packets, bytes: bytes}
+	}()
+	<-observerStarted
+	select {
+	case <-observed:
+		queue.mu.Unlock()
+		t.Fatal("observer crossed queue mutation lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+	queue.growLocked()
+	if cap(queue.items) != 2*initialPacketQueueCapacity || queue.head != 0 || queue.count != initialPacketQueueCapacity || queue.bytes != initialPacketQueueCapacity {
+		queue.mu.Unlock()
+		t.Fatalf("grown ring = capacity %d, head %d, count %d, bytes %d", cap(queue.items), queue.head, queue.count, queue.bytes)
+	}
+	for index, packet := range queue.items[:queue.count] {
+		if packet == nil || packet.Bytes()[0] != byte(index) {
+			queue.mu.Unlock()
+			t.Fatalf("grown ring packet %d = %v", index, packet)
+		}
+	}
+	queue.mu.Unlock()
+	if got := <-observed; got.packets != initialPacketQueueCapacity || got.bytes != initialPacketQueueCapacity {
+		t.Fatalf("observer stats = %+v", got)
+	}
+	queue.Close()
+	if got := releases.Load(); got != initialPacketQueueCapacity {
+		t.Fatalf("released %d packets, want %d", got, initialPacketQueueCapacity)
 	}
 }
 
@@ -703,6 +766,10 @@ func BenchmarkPacketQueueBatch(b *testing.B) {
 			dequeued := make([]*Packet, size)
 			for index := range packets {
 				packets[index] = NewPacketCopy([]byte{byte(index)})
+			}
+			warmup, deferred := queue.EnqueueBatchDeferred(packets)
+			if warmup.AcceptedPackets != size || deferred.Len() != 0 || queue.TryDequeueBatch(dequeued) != size {
+				b.Fatalf("warmup = %+v, releases=%d", warmup, deferred.Len())
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
