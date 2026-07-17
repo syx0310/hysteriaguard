@@ -544,7 +544,7 @@ func (a *activeSession) emitOutboundTooLarge(packet *transport.Packet, mtu int, 
 
 func (a *activeSession) receivePackets() {
 	for {
-		data, err := a.session.ReceivePacket(a.ctx)
+		data, err := a.session.ReceivePacketBorrowed(a.ctx)
 		if err != nil {
 			if a.ctx.Err() == nil {
 				_ = a.session.Close()

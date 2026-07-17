@@ -184,6 +184,72 @@ func TestSessionPacketValidationAndOwnership(t *testing.T) {
 	_ = session.Close()
 }
 
+func TestSessionSendPacketsStopsAtFirstError(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxPacketBytes = 128
+	limits.MaxDatagramBytes = 129
+	stream := newFakeStream()
+	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	t.Cleanup(func() { _ = session.Close() })
+
+	first := testIPv4Packet([]byte{1})
+	second := testIPv4Packet([]byte{2})
+	malformed := []byte{0x45}
+	sent, err := session.SendPackets(context.Background(), [][]byte{first, second, malformed, first})
+	if sent != 2 || !errors.Is(err, connectip.ErrMalformed) {
+		t.Fatalf("SendPackets = (%d, %v), want (2, malformed)", sent, err)
+	}
+	for index, want := range [][]byte{first, second} {
+		wire := <-stream.sent
+		if !reflect.DeepEqual(wire[1:], want) {
+			t.Fatalf("packet %d = %x, want %x", index, wire[1:], want)
+		}
+	}
+	select {
+	case wire := <-stream.sent:
+		t.Fatalf("packet after first error was sent: %x", wire)
+	default:
+	}
+	if sent, err := session.SendPackets(context.Background(), nil); sent != 0 || err != nil {
+		t.Fatalf("empty SendPackets = (%d, %v)", sent, err)
+	}
+	if sent, err := session.SendPackets(nil, [][]byte{first}); sent != 0 || err == nil {
+		t.Fatalf("nil-context SendPackets = (%d, %v)", sent, err)
+	}
+}
+
+func TestSessionReceivePacketBorrowedAvoidsCopy(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxPacketBytes = 128
+	limits.MaxDatagramBytes = 129
+	stream := newFakeStream()
+	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.start()
+	t.Cleanup(func() { _ = session.Close() })
+
+	packet := testIPv4Packet([]byte{1, 2, 3, 4})
+	wire, err := connectip.AppendIPDatagram(nil, packet, limits.MaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.received <- wire
+	borrowed, err := session.ReceivePacketBorrowed(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire[1] ^= 0x0f
+	if borrowed[0] != wire[1] {
+		t.Fatal("borrowed receive unexpectedly copied the transport buffer")
+	}
+}
+
 func TestProbeDatagramBoundariesAndError(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxDatagramBytes = 32

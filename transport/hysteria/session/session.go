@@ -36,11 +36,6 @@ const (
 
 var transportCeilingProbe [AbsoluteMaxDatagramBytes]byte
 
-type datagramSendRequest struct {
-	payload []byte
-	result  chan error
-}
-
 type sessionStream interface {
 	io.ReadWriteCloser
 	CancelRead(quic.StreamErrorCode)
@@ -85,12 +80,12 @@ type Session struct {
 	decoder *connectip.Decoder
 	encoder *connectip.Encoder
 
-	datagramRequests chan datagramSendRequest
-	capsules         chan connectip.Capsule
-	sendDatagram     chan struct{}
-	recvDatagram     chan struct{}
-	sendCapsule      chan struct{}
-	recvCapsule      chan struct{}
+	capsules     chan connectip.Capsule
+	sendDatagram chan struct{}
+	recvDatagram chan struct{}
+	sendCapsule  chan struct{}
+	recvCapsule  chan struct{}
+	wireBuffers  sync.Pool
 
 	done      chan struct{}
 	closed    atomic.Bool
@@ -115,22 +110,25 @@ func newSession(conn *quic.Conn, stream sessionStream, limits Limits, peerID con
 	request.Auth = ""
 	request.Padding = ""
 	s := &Session{
-		conn:             conn,
-		stream:           stream,
-		limits:           limits,
-		peerID:           peerID,
-		request:          request,
-		response:         response,
-		decoder:          decoder,
-		encoder:          encoder,
-		datagramRequests: make(chan datagramSendRequest),
-		capsules:         make(chan connectip.Capsule, limits.MaxPendingCapsules),
-		sendDatagram:     make(chan struct{}, 1),
-		recvDatagram:     make(chan struct{}, 1),
-		sendCapsule:      make(chan struct{}, 1),
-		recvCapsule:      make(chan struct{}, 1),
-		done:             make(chan struct{}),
-		onClose:          onClose,
+		conn:         conn,
+		stream:       stream,
+		limits:       limits,
+		peerID:       peerID,
+		request:      request,
+		response:     response,
+		decoder:      decoder,
+		encoder:      encoder,
+		capsules:     make(chan connectip.Capsule, limits.MaxPendingCapsules),
+		sendDatagram: make(chan struct{}, 1),
+		recvDatagram: make(chan struct{}, 1),
+		sendCapsule:  make(chan struct{}, 1),
+		recvCapsule:  make(chan struct{}, 1),
+		done:         make(chan struct{}),
+		onClose:      onClose,
+	}
+	s.wireBuffers.New = func() any {
+		buffer := make([]byte, 0, limits.MaxDatagramBytes)
+		return &buffer
 	}
 	s.sendDatagram <- struct{}{}
 	s.recvDatagram <- struct{}{}
@@ -141,10 +139,9 @@ func newSession(conn *quic.Conn, stream sessionStream, limits Limits, peerID con
 
 func (s *Session) start() {
 	s.startOnce.Do(func() {
-		s.workers.Add(3)
+		s.workers.Add(2)
 		go s.runWorker(s.watchStream)
 		go s.runWorker(s.readCapsules)
-		go s.runWorker(s.sendDatagrams)
 	})
 }
 
@@ -172,26 +169,84 @@ func (s *Session) Err() error {
 }
 
 func (s *Session) SendPacket(ctx context.Context, packet []byte) error {
+	batch := [1][]byte{packet}
+	_, err := s.SendPackets(ctx, batch[:])
+	return err
+}
+
+// SendPackets validates and submits packets in order while acquiring the
+// datagram send gate only once. The returned count is the number of packets
+// accepted by the underlying HTTP/3 stream before the first error.
+func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (sent int, resultErr error) {
 	if ctx == nil {
-		return fmt.Errorf("send packet: nil context")
+		return 0, fmt.Errorf("send packets: nil context")
 	}
-	if _, err := connectip.ParseIPPacket(packet, connectip.IPParseLimits{
-		MaxPacketBytes:      s.limits.MaxPacketBytes,
-		MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
-	}); err != nil {
-		return fmt.Errorf("send packet: %w", err)
+	if len(packets) == 0 {
+		return 0, nil
 	}
-	wire, err := connectip.AppendIPDatagram(nil, packet, s.limits.MaxPacketBytes)
-	if err != nil {
-		return fmt.Errorf("send packet: %w", err)
+	if err := s.acquire(ctx, s.sendDatagram); err != nil {
+		return 0, err
 	}
-	if len(wire) > s.limits.MaxDatagramBytes {
-		return fmt.Errorf("send packet: %w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
+	defer s.release(s.sendDatagram)
+	if err := s.checkOpen(); err != nil {
+		return 0, err
 	}
-	if err := s.sendDatagramPayload(ctx, wire); err != nil {
-		return fmt.Errorf("send packet: %w", err)
+	buffer := s.wireBuffers.Get().(*[]byte)
+	wire := (*buffer)[:0]
+	defer func() {
+		*buffer = wire[:0]
+		s.wireBuffers.Put(buffer)
+	}()
+	var stopCancellation func() bool
+	if ctx.Done() != nil {
+		stopCancellation = context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
+		defer func() {
+			if !stopCancellation() {
+				// sync.Once waits for an already-running finish callback.
+				s.finish(ctx.Err())
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				resultErr = ctxErr
+			} else if s.closed.Load() {
+				resultErr = s.checkOpen()
+			}
+		}()
 	}
-	return nil
+	for index, packet := range packets {
+		if _, err := connectip.ParseIPPacket(packet, connectip.IPParseLimits{
+			MaxPacketBytes:      s.limits.MaxPacketBytes,
+			MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
+		}); err != nil {
+			return index, fmt.Errorf("send packet %d: %w", index, err)
+		}
+		var err error
+		wire, err = connectip.AppendIPDatagram(wire[:0], packet, s.limits.MaxPacketBytes)
+		if err != nil {
+			return index, fmt.Errorf("send packet %d: %w", index, err)
+		}
+		if len(wire) > s.limits.MaxDatagramBytes {
+			return index, fmt.Errorf("send packet %d: %w: datagram is %d bytes, limit is %d", index, connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
+		}
+		if err := s.stream.SendDatagram(wire); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				s.finish(ctxErr)
+				return sent, ctxErr
+			}
+			if s.closed.Load() {
+				return sent, s.checkOpen()
+			}
+			return index, fmt.Errorf("send packet %d: %w", index, err)
+		}
+		sent = index + 1
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			s.finish(ctxErr)
+			return sent, ctxErr
+		}
+		if s.closed.Load() {
+			return sent, s.checkOpen()
+		}
+	}
+	return sent, nil
 }
 
 // ProbeDatagram sends an HTTP Datagram of exactly totalPayloadBytes bytes.
@@ -312,6 +367,21 @@ func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError)
 }
 
 func (s *Session) ReceivePacket(ctx context.Context) ([]byte, error) {
+	packet, err := s.receivePacket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), packet...), nil
+}
+
+// ReceivePacketBorrowed returns the transport-owned packet buffer without an
+// additional copy. The caller must copy or consume it before making another
+// receive call and must not retain or modify it.
+func (s *Session) ReceivePacketBorrowed(ctx context.Context) ([]byte, error) {
+	return s.receivePacket(ctx)
+}
+
+func (s *Session) receivePacket(ctx context.Context) ([]byte, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("receive packet: nil context")
 	}
@@ -343,7 +413,7 @@ func (s *Session) ReceivePacket(ctx context.Context) ([]byte, error) {
 		}); err != nil {
 			return nil, fmt.Errorf("receive packet: %w", err)
 		}
-		return append([]byte(nil), packet...), nil
+		return packet, nil
 	}
 }
 
@@ -413,6 +483,10 @@ func (s *Session) ReceiveCapsule(ctx context.Context) (connectip.Capsule, error)
 
 func (s *Session) Close() error {
 	s.finish(ErrClosed)
+	// A blocked SendDatagram owns this token until closing the stream wakes it.
+	// Taking it here preserves Close's guarantee that no sender is left behind.
+	<-s.sendDatagram
+	s.release(s.sendDatagram)
 	s.workers.Wait()
 	return nil
 }
@@ -452,17 +526,6 @@ func (s *Session) readCapsules() {
 	}
 }
 
-func (s *Session) sendDatagrams() {
-	for {
-		select {
-		case request := <-s.datagramRequests:
-			request.result <- s.stream.SendDatagram(request.payload)
-		case <-s.done:
-			return
-		}
-	}
-}
-
 func (s *Session) sendDatagramPayload(ctx context.Context, payload []byte) error {
 	if err := s.acquire(ctx, s.sendDatagram); err != nil {
 		return err
@@ -471,33 +534,34 @@ func (s *Session) sendDatagramPayload(ctx context.Context, payload []byte) error
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	request := datagramSendRequest{payload: payload, result: make(chan error, 1)}
-	select {
-	case s.datagramRequests <- request:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		return s.checkOpen()
-	}
-	select {
-	case err := <-request.result:
+	return s.sendDatagramPayloadLocked(ctx, payload)
+}
+
+// The pinned fork copies payload before SendDatagram returns. A cancellation
+// closes the session from a separate goroutine so a full fork queue cannot
+// leave the synchronous call blocked.
+func (s *Session) sendDatagramPayloadLocked(ctx context.Context, payload []byte) error {
+	if ctx.Done() == nil {
+		err := s.stream.SendDatagram(payload)
 		if s.closed.Load() {
 			return s.checkOpen()
 		}
 		return err
-	case <-ctx.Done():
-		select {
-		case err := <-request.result:
-			return err
-		default:
-		}
+	}
+	stopCancellation := context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
+	err := s.stream.SendDatagram(payload)
+	if !stopCancellation() {
+		// sync.Once waits for an already-running finish callback to complete.
 		s.finish(ctx.Err())
-		<-request.result // Never leave a blocked fork SendDatagram behind.
-		return ctx.Err()
-	case <-s.done:
-		<-request.result
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		s.finish(ctxErr)
+		return ctxErr
+	}
+	if s.closed.Load() {
 		return s.checkOpen()
 	}
+	return err
 }
 
 func (s *Session) finish(err error) {
