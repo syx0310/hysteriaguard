@@ -127,6 +127,7 @@ type RawDevice struct {
 	pool       *transport.PacketPool
 	tunAcquire rawTUNPacketAcquire
 	inbound    *rawInboundQueue
+	metrics    rawDeviceMetrics
 	icmp       *icmp.Limiter
 	localIPv4  netip.Addr
 	localIPv6  netip.Addr
@@ -487,7 +488,8 @@ func (d *RawDevice) downDeferred() (transport.PacketReleaseCallbacks, error) {
 	d.clearGenerationsLocked()
 	d.writeGate.Unlock()
 	err := d.transport.Stop()
-	callbacks := d.inbound.drainDeferred()
+	mutation, callbacks := d.inbound.drainDeferred()
+	d.metrics.observeInboundQueue(mutation)
 	d.state.Unlock()
 	return callbacks, err
 }
@@ -1017,13 +1019,14 @@ func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGenerat
 	if err != nil {
 		return callbacks
 	}
-	_, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
+	mutation, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
 		peerID:        id,
 		runGeneration: runGeneration,
 		incarnation:   incarnation,
 		generation:    generation,
 		packet:        control,
 	})
+	d.metrics.observeInboundQueue(mutation)
 	callbacks.Append(queueCallbacks)
 	return callbacks
 }
@@ -1060,13 +1063,14 @@ func (d *RawDevice) acceptTransportPacket(event transport.Event) (callbacks tran
 		}
 		packet = copyPacket
 	}
-	_, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
+	mutation, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
 		peerID:        event.PeerID,
 		runGeneration: event.RunGeneration,
 		incarnation:   event.Incarnation,
 		generation:    event.Generation,
 		packet:        packet,
 	})
+	d.metrics.observeInboundQueue(mutation)
 	callbacks.Append(queueCallbacks)
 	return callbacks
 }
@@ -1107,25 +1111,17 @@ func (d *RawDevice) clearGenerationsLocked() {
 func (d *RawDevice) writeTUN(worker *rawWorker) {
 	defer worker.finish()
 	batchSize := d.BatchSize()
-	items := make([]rawInboundPacket, 0, batchSize)
+	items := make([]rawInboundPacket, batchSize)
 	bufs := make([][]byte, 0, batchSize)
 	for {
-		item, ok := d.inbound.dequeue(d.ctx)
-		if !ok {
+		count := d.inbound.dequeueBatch(d.ctx, items)
+		if count == 0 {
 			return
-		}
-		items = append(items, item)
-		for len(items) < batchSize {
-			item, ok = d.inbound.tryDequeue()
-			if !ok {
-				break
-			}
-			items = append(items, item)
 		}
 
 		var writeItems []rawInboundPacket
 		var callbacks transport.PacketReleaseCallbacks
-		writeItems, bufs, callbacks = d.beginTUNWrite(items, bufs)
+		writeItems, bufs, callbacks = d.beginTUNWrite(items[:count], bufs)
 		var err error
 		if len(bufs) != 0 {
 			_, err = d.tun.Write(bufs, transport.PacketHeadroom)
@@ -1136,7 +1132,7 @@ func (d *RawDevice) writeTUN(worker *rawWorker) {
 		for _, item := range writeItems {
 			appendPacketRelease(&callbacks, item.packet)
 		}
-		items = items[:0]
+		clear(items[:count])
 		bufs = bufs[:0]
 		if !worker.submitCallbacks(callbacks) {
 			return
@@ -1241,7 +1237,9 @@ func (d *RawDevice) Close() error {
 			d.closeErr = errors.Join(d.closeErr, err)
 		}
 		d.cancel()
-		_, _ = d.submitCallbacks(d.inbound.closeDeferred())
+		mutation, callbacks := d.inbound.closeDeferred()
+		d.metrics.observeInboundQueue(mutation)
+		_, _ = d.submitCallbacks(callbacks)
 		d.configMu.Lock()
 		d.catalogMu.Lock()
 		d.state.Lock()
@@ -1265,3 +1263,12 @@ func (d *RawDevice) Close() error {
 }
 
 func (d *RawDevice) Wait() <-chan struct{} { return d.closed }
+
+// MetricsSnapshot returns a lock-free snapshot of final inbound queue
+// admission, drop reasons, occupancy, and lifetime high-water marks.
+func (d *RawDevice) MetricsSnapshot() RawDeviceMetricsSnapshot {
+	if d == nil {
+		return RawDeviceMetricsSnapshot{}
+	}
+	return d.metrics.snapshot(d.inbound)
+}

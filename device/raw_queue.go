@@ -6,11 +6,17 @@
 package device
 
 import (
-	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"golang.zx2c4.com/wireguard/transport"
+)
+
+const (
+	initialRawInboundQueueCapacity = 16
+	rawQueuePacketBits             = 13
+	maxRawQueuePublishedBytes      = (1 << (64 - rawQueuePacketBits)) - 1
 )
 
 type rawInboundPacket struct {
@@ -21,25 +27,76 @@ type rawInboundPacket struct {
 	packet        *transport.Packet
 }
 
+// RawQueueDropStats reports dropped packet count and visible payload bytes.
+type RawQueueDropStats struct {
+	Packets int
+	Bytes   int
+}
+
+// RawQueueMutation reports one queue operation. Accepted counts admission at
+// each input's enqueue point, even when a later input in the same batch evicts
+// it. CurrentBytes and HighWaterBytes are immutable Packet storage charges;
+// accepted and dropped byte counters are visible inner payload bytes. Rejected
+// reports inputs with no transferable ownership and is not an ownership drop.
+type RawQueueMutation struct {
+	AcceptedPackets  int
+	AcceptedBytes    int
+	DroppedPackets   int
+	DroppedBytes     int
+	Evicted          RawQueueDropStats
+	Oversize         RawQueueDropStats
+	Closed           RawQueueDropStats
+	Rejected         RawQueueDropStats
+	CurrentPackets   int
+	CurrentBytes     int
+	HighWaterPackets int
+	HighWaterBytes   int
+}
+
+func (m *RawQueueMutation) addDrop(reason *RawQueueDropStats, packets, bytes int) {
+	if packets == 0 {
+		return
+	}
+	reason.Packets += packets
+	reason.Bytes += bytes
+	m.DroppedPackets += packets
+	m.DroppedBytes += bytes
+}
+
+func (m *RawQueueMutation) addRejected(packets, bytes int) {
+	m.Rejected.Packets += packets
+	m.Rejected.Bytes += bytes
+}
+
 // rawInboundQueue retains session identity until the final TUN write. The
 // generic transport queue intentionally carries packets only, so stale-session
 // filtering remains a Device responsibility. Capacity is charged by immutable
 // packet backing storage rather than visible payload length, with an independent
 // packet-count bound for per-packet overhead.
 type rawInboundQueue struct {
-	mu       sync.Mutex
-	items    list.List
-	bytes    int
-	maxBytes int
-	closed   bool
-	notify   chan struct{}
+	mu                 sync.Mutex
+	items              []rawInboundPacket
+	head               int
+	count              int
+	bytes              int
+	maxBytes           int
+	highWaterPackets   int
+	highWaterBytes     int
+	closed             bool
+	notify             chan struct{}
+	publishedState     atomic.Uint64
+	publishedHighWater atomic.Uint64
 }
 
 func newRawInboundQueue(maxBytes int) (*rawInboundQueue, error) {
-	if maxBytes <= 0 {
+	if maxBytes <= 0 || uint64(maxBytes) > maxRawQueuePublishedBytes {
 		return nil, transport.ErrInvalidQueueLimit
 	}
-	return &rawInboundQueue{maxBytes: maxBytes, notify: make(chan struct{}, 1)}, nil
+	return &rawInboundQueue{
+		items:    make([]rawInboundPacket, initialRawInboundQueueCapacity),
+		maxBytes: maxBytes,
+		notify:   make(chan struct{}, 1),
+	}, nil
 }
 
 func (q *rawInboundQueue) signal() {
@@ -49,126 +106,276 @@ func (q *rawInboundQueue) signal() {
 	}
 }
 
-// enqueue always takes ownership of item.packet.
-func (q *rawInboundQueue) enqueue(item rawInboundPacket) bool {
-	accepted, callbacks := q.enqueueDeferred(item)
-	callbacks.Run()
-	return accepted
+func (q *rawInboundQueue) drainSignal() {
+	select {
+	case <-q.notify:
+	default:
+	}
 }
 
-// enqueueDeferred takes ownership without invoking packet callbacks.
-func (q *rawInboundQueue) enqueueDeferred(item rawInboundPacket) (bool, transport.PacketReleaseCallbacks) {
-	if item.packet == nil {
-		return false, transport.PacketReleaseCallbacks{}
+func (q *rawInboundQueue) growLocked() {
+	if q.count < len(q.items) || len(q.items) >= transport.MaxQueuedPackets {
+		return
 	}
-	if item.packet.Released() {
-		return false, transport.PacketReleaseCallbacks{}
+	capacity := min(len(q.items)*2, transport.MaxQueuedPackets)
+	items := make([]rawInboundPacket, capacity)
+	for index := range q.count {
+		items[index] = q.items[(q.head+index)%len(q.items)]
 	}
-	packetCost := item.packet.AccountedSize()
-	q.mu.Lock()
-	if q.closed || packetCost > q.maxBytes {
-		callbacks, _ := item.packet.ReleaseDeferred()
-		q.mu.Unlock()
-		return false, callbacks
+	q.items = items
+	q.head = 0
+}
+
+func (q *rawInboundQueue) pushBackLocked(item rawInboundPacket) {
+	q.growLocked()
+	index := (q.head + q.count) % len(q.items)
+	q.items[index] = item
+	q.count++
+	q.bytes += item.packet.AccountedSize()
+	q.highWaterPackets = max(q.highWaterPackets, q.count)
+	q.highWaterBytes = max(q.highWaterBytes, q.bytes)
+}
+
+func (q *rawInboundQueue) popFrontLocked() (rawInboundPacket, bool) {
+	if q.count == 0 {
+		return rawInboundPacket{}, false
 	}
-	var callbacks transport.PacketReleaseCallbacks
-	for q.bytes > q.maxBytes-packetCost || q.items.Len() >= transport.MaxQueuedPackets {
-		front := q.items.Front()
-		if front == nil {
+	item := q.items[q.head]
+	q.items[q.head] = rawInboundPacket{}
+	q.head = (q.head + 1) % len(q.items)
+	q.count--
+	q.bytes -= item.packet.AccountedSize()
+	if q.count == 0 {
+		q.head = 0
+	}
+	return item, true
+}
+
+func (q *rawInboundQueue) finishMutationLocked(mutation *RawQueueMutation) {
+	mutation.CurrentPackets = q.count
+	mutation.CurrentBytes = q.bytes
+	mutation.HighWaterPackets = q.highWaterPackets
+	mutation.HighWaterBytes = q.highWaterBytes
+	q.publishStateLocked()
+}
+
+func packRawQueueState(packets, bytes int) uint64 {
+	if packets < 0 || packets > transport.MaxQueuedPackets || bytes < 0 || uint64(bytes) > maxRawQueuePublishedBytes {
+		panic("raw inbound queue state exceeds packed metric bounds")
+	}
+	return uint64(bytes)<<rawQueuePacketBits | uint64(packets)
+}
+
+func unpackRawQueueState(state uint64) (packets, bytes uint64) {
+	return state & ((1 << rawQueuePacketBits) - 1), state >> rawQueuePacketBits
+}
+
+func (q *rawInboundQueue) publishStateLocked() {
+	q.publishedHighWater.Store(packRawQueueState(q.highWaterPackets, q.highWaterBytes))
+	q.publishedState.Store(packRawQueueState(q.count, q.bytes))
+}
+
+func (q *rawInboundQueue) makeRoomLocked(packetCost int, mutation *RawQueueMutation, callbacks *transport.PacketReleaseCallbacks) {
+	for q.bytes > q.maxBytes-packetCost || q.count >= transport.MaxQueuedPackets {
+		old, ok := q.popFrontLocked()
+		if !ok {
 			break
 		}
-		old := front.Value.(rawInboundPacket)
-		q.items.Remove(front)
-		q.bytes -= old.packet.AccountedSize()
+		mutation.addDrop(&mutation.Evicted, 1, old.packet.Len())
 		deferred, _ := old.packet.ReleaseDeferred()
 		callbacks.Append(deferred)
 	}
-	q.items.PushBack(item)
-	q.bytes += packetCost
-	q.signal()
-	q.mu.Unlock()
-	return true, callbacks
 }
 
+// enqueue always takes ownership of item.packet when it is live.
+func (q *rawInboundQueue) enqueue(item rawInboundPacket) RawQueueMutation {
+	mutation, callbacks := q.enqueueDeferred(item)
+	callbacks.Run()
+	return mutation
+}
+
+// enqueueDeferred takes ownership of a live packet without invoking its user
+// callback. A nil or already released packet has no transferable ownership.
+func (q *rawInboundQueue) enqueueDeferred(item rawInboundPacket) (RawQueueMutation, transport.PacketReleaseCallbacks) {
+	var items [1]rawInboundPacket
+	items[0] = item
+	return q.enqueueBatchDeferred(items[:])
+}
+
+// enqueueBatchDeferred enqueues items in input order under one queue lock. Its
+// final queue and drop-oldest behavior match sequential enqueueDeferred calls
+// in the absence of interleaved operations.
+func (q *rawInboundQueue) enqueueBatchDeferred(items []rawInboundPacket) (RawQueueMutation, transport.PacketReleaseCallbacks) {
+	var mutation RawQueueMutation
+	if len(items) == 0 {
+		q.mu.Lock()
+		q.finishMutationLocked(&mutation)
+		q.mu.Unlock()
+		return mutation, transport.PacketReleaseCallbacks{}
+	}
+
+	var callbacks transport.PacketReleaseCallbacks
+	q.mu.Lock()
+	wasEmpty := q.count == 0
+	for _, item := range items {
+		if item.packet == nil {
+			continue
+		}
+		if item.packet.Released() {
+			mutation.addRejected(1, item.packet.Len())
+			continue
+		}
+		if q.closed {
+			mutation.addDrop(&mutation.Closed, 1, item.packet.Len())
+			deferred, _ := item.packet.ReleaseDeferred()
+			callbacks.Append(deferred)
+			continue
+		}
+		packetCost := item.packet.AccountedSize()
+		if packetCost > q.maxBytes {
+			mutation.addDrop(&mutation.Oversize, 1, item.packet.Len())
+			deferred, _ := item.packet.ReleaseDeferred()
+			callbacks.Append(deferred)
+			continue
+		}
+
+		q.makeRoomLocked(packetCost, &mutation, &callbacks)
+		q.pushBackLocked(item)
+		mutation.AcceptedPackets++
+		mutation.AcceptedBytes += item.packet.Len()
+	}
+	if wasEmpty && q.count != 0 {
+		q.signal()
+	}
+	q.finishMutationLocked(&mutation)
+	q.mu.Unlock()
+	return mutation, callbacks
+}
+
+// dequeue blocks until an item is available, the queue closes, or ctx ends.
 func (q *rawInboundQueue) dequeue(ctx context.Context) (rawInboundPacket, bool) {
+	var items [1]rawInboundPacket
+	if q.dequeueBatch(ctx, items[:]) == 0 {
+		return rawInboundPacket{}, false
+	}
+	return items[0], true
+}
+
+// dequeueBatch blocks until at least one item is available, then transfers up
+// to len(dst) items in FIFO order under one lock.
+func (q *rawInboundQueue) dequeueBatch(ctx context.Context, dst []rawInboundPacket) int {
+	if len(dst) == 0 {
+		return 0
+	}
 	for {
 		q.mu.Lock()
-		front := q.items.Front()
-		if front != nil {
-			item := front.Value.(rawInboundPacket)
-			q.items.Remove(front)
-			q.bytes -= item.packet.AccountedSize()
-			if q.items.Len() != 0 {
-				q.signal()
+		if q.count != 0 {
+			count := min(len(dst), q.count)
+			for index := 0; index < count; index++ {
+				dst[index], _ = q.popFrontLocked()
 			}
+			if q.count == 0 {
+				q.drainSignal()
+			}
+			q.publishStateLocked()
 			q.mu.Unlock()
-			return item, true
+			return count
 		}
 		closed := q.closed
 		q.mu.Unlock()
 		if closed {
-			return rawInboundPacket{}, false
+			return 0
 		}
 		select {
 		case <-ctx.Done():
-			return rawInboundPacket{}, false
+			return 0
 		case <-q.notify:
 		}
 	}
 }
 
 func (q *rawInboundQueue) tryDequeue() (rawInboundPacket, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	front := q.items.Front()
-	if front == nil {
+	var items [1]rawInboundPacket
+	if q.tryDequeueBatch(items[:]) == 0 {
 		return rawInboundPacket{}, false
 	}
-	item := front.Value.(rawInboundPacket)
-	q.items.Remove(front)
-	q.bytes -= item.packet.AccountedSize()
-	if q.items.Len() != 0 {
-		q.signal()
+	return items[0], true
+}
+
+// tryDequeueBatch immediately transfers up to len(dst) items in FIFO order.
+func (q *rawInboundQueue) tryDequeueBatch(dst []rawInboundPacket) int {
+	if len(dst) == 0 {
+		return 0
 	}
-	return item, true
-}
-
-func (q *rawInboundQueue) drain() {
-	q.drainDeferred().Run()
-}
-
-func (q *rawInboundQueue) drainDeferred() transport.PacketReleaseCallbacks {
 	q.mu.Lock()
+	count := min(len(dst), q.count)
+	for index := 0; index < count; index++ {
+		dst[index], _ = q.popFrontLocked()
+	}
+	if q.count == 0 {
+		q.drainSignal()
+	}
+	q.publishStateLocked()
+	q.mu.Unlock()
+	return count
+}
+
+func (q *rawInboundQueue) drain() RawQueueMutation {
+	mutation, callbacks := q.drainDeferred()
+	callbacks.Run()
+	return mutation
+}
+
+func (q *rawInboundQueue) drainLocked() (RawQueueMutation, transport.PacketReleaseCallbacks) {
+	var mutation RawQueueMutation
 	var callbacks transport.PacketReleaseCallbacks
-	for elem := q.items.Front(); elem != nil; elem = elem.Next() {
-		deferred, _ := elem.Value.(rawInboundPacket).packet.ReleaseDeferred()
+	for q.count != 0 {
+		item, _ := q.popFrontLocked()
+		mutation.addDrop(&mutation.Closed, 1, item.packet.Len())
+		deferred, _ := item.packet.ReleaseDeferred()
 		callbacks.Append(deferred)
 	}
-	q.items.Init()
-	q.bytes = 0
+	q.drainSignal()
+	q.finishMutationLocked(&mutation)
+	return mutation, callbacks
+}
+
+func (q *rawInboundQueue) drainDeferred() (RawQueueMutation, transport.PacketReleaseCallbacks) {
+	q.mu.Lock()
+	mutation, callbacks := q.drainLocked()
 	q.mu.Unlock()
-	return callbacks
+	return mutation, callbacks
 }
 
-func (q *rawInboundQueue) close() {
-	q.closeDeferred().Run()
+func (q *rawInboundQueue) close() RawQueueMutation {
+	mutation, callbacks := q.closeDeferred()
+	callbacks.Run()
+	return mutation
 }
 
-func (q *rawInboundQueue) closeDeferred() transport.PacketReleaseCallbacks {
+func (q *rawInboundQueue) closeDeferred() (RawQueueMutation, transport.PacketReleaseCallbacks) {
 	q.mu.Lock()
 	if q.closed {
+		var mutation RawQueueMutation
+		q.finishMutationLocked(&mutation)
 		q.mu.Unlock()
-		return transport.PacketReleaseCallbacks{}
+		return mutation, transport.PacketReleaseCallbacks{}
 	}
 	q.closed = true
-	var callbacks transport.PacketReleaseCallbacks
-	for elem := q.items.Front(); elem != nil; elem = elem.Next() {
-		deferred, _ := elem.Value.(rawInboundPacket).packet.ReleaseDeferred()
-		callbacks.Append(deferred)
-	}
-	q.items.Init()
-	q.bytes = 0
+	mutation, callbacks := q.drainLocked()
 	q.signal()
 	q.mu.Unlock()
-	return callbacks
+	return mutation, callbacks
+}
+
+func (q *rawInboundQueue) stats() (packets, bytes, highWaterPackets, highWaterBytes int, closed bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.count, q.bytes, q.highWaterPackets, q.highWaterBytes, q.closed
+}
+
+func (q *rawInboundQueue) atomicStats() (packets, bytes, highWaterPackets, highWaterBytes uint64) {
+	packets, bytes = unpackRawQueueState(q.publishedState.Load())
+	highWaterPackets, highWaterBytes = unpackRawQueueState(q.publishedHighWater.Load())
+	return packets, bytes, highWaterPackets, highWaterBytes
 }
