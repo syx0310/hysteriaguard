@@ -18,6 +18,7 @@ import (
 	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
+	"golang.zx2c4.com/wireguard/transport/hysteria/session"
 )
 
 type activeBatchCall struct {
@@ -225,13 +226,13 @@ func TestActiveSessionPermanentPacketErrorDropsOnlyPoison(t *testing.T) {
 		{
 			name:       "batch head malformed",
 			prefixSent: 0,
-			err:        fmt.Errorf("local validation: %w", connectip.ErrMalformed),
+			err:        fmt.Errorf("%w: local validation: %w", session.ErrPacketValidation, connectip.ErrMalformed),
 			wantSecond: []byte{2, 3, 4},
 		},
 		{
 			name:       "batch middle limit",
 			prefixSent: 2,
-			err:        fmt.Errorf("local validation: %w", connectip.ErrLimitExceeded),
+			err:        fmt.Errorf("%w: local validation: %w", session.ErrPacketValidation, connectip.ErrLimitExceeded),
 			wantSecond: []byte{4},
 		},
 	}
@@ -284,6 +285,58 @@ func TestActiveSessionPermanentPacketErrorDropsOnlyPoison(t *testing.T) {
 			if count, _, _, _ := active.peer.queue.Stats(); count != 0 {
 				t.Fatalf("queue retained %d packets", count)
 			}
+			active.peer.queue.Close()
+		})
+	}
+}
+
+func TestActiveSessionClosedValidationCauseRequeuesPackets(t *testing.T) {
+	tests := []struct {
+		name  string
+		cause error
+	}{
+		{name: "malformed capsule", cause: connectip.ErrMalformed},
+		{name: "capsule limit", cause: connectip.ErrLimitExceeded},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sender := new(activeBatchSender)
+			active, cancel := newActiveBatchFixture(t, sender, 1280, 64<<10)
+			defer cancel()
+			var releases [3]atomic.Int32
+			packets := activeBatchPackets(t, len(releases), 1200, releases[:])
+			sender.send = func(context.Context, int, [][]byte) (int, error) {
+				terminal := fmt.Errorf("capsule failure: %w", test.cause)
+				return 0, fmt.Errorf("%w: %w", session.ErrClosed, terminal)
+			}
+
+			var payloads [transport.MaxTUNBatchSize][]byte
+			if active.sendOutboundBatch(packets, payloads[:len(packets)]) {
+				t.Fatal("closed session remained active")
+			}
+			if got := sender.closeCalls.Load(); got != 1 {
+				t.Fatalf("close calls = %d, want 1", got)
+			}
+			if got := active.peer.metrics.quicDrops.Load(); got != 0 {
+				t.Fatalf("QUIC drops = %d, want 0", got)
+			}
+			if got := active.peer.metrics.txPackets.Load(); got != 0 {
+				t.Fatalf("tx packets = %d, want 0", got)
+			}
+			dequeued := make([]*transport.Packet, len(packets))
+			if count := active.peer.queue.TryDequeueBatch(dequeued); count != len(dequeued) {
+				t.Fatalf("requeued packets = %d, want %d", count, len(dequeued))
+			}
+			for index, packet := range dequeued {
+				if packet != packets[index] {
+					t.Fatalf("requeued packet %d changed order", index)
+				}
+				if packet.Released() || releases[index].Load() != 0 {
+					t.Fatalf("requeued packet %d was released", index)
+				}
+				packet.Release()
+			}
+			requireActiveBatchReleaseCounts(t, releases[:])
 			active.peer.queue.Close()
 		})
 	}

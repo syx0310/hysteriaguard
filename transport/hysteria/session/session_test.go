@@ -200,7 +200,7 @@ func TestSessionSendPacketsStopsAtFirstError(t *testing.T) {
 	second := testIPv4Packet([]byte{2})
 	malformed := []byte{0x45}
 	sent, err := session.SendPackets(context.Background(), [][]byte{first, second, malformed, first})
-	if sent != 2 || !errors.Is(err, connectip.ErrMalformed) {
+	if sent != 2 || !errors.Is(err, ErrPacketValidation) || !errors.Is(err, connectip.ErrMalformed) {
 		t.Fatalf("SendPackets = (%d, %v), want (2, malformed)", sent, err)
 	}
 	for index, want := range [][]byte{first, second} {
@@ -213,6 +213,11 @@ func TestSessionSendPacketsStopsAtFirstError(t *testing.T) {
 	case wire := <-stream.sent:
 		t.Fatalf("packet after first error was sent: %x", wire)
 	default:
+	}
+	oversized := testIPv4Packet(make([]byte, limits.MaxPacketBytes-19))
+	if sent, err := session.SendPackets(context.Background(), [][]byte{oversized}); sent != 0 ||
+		!errors.Is(err, ErrPacketValidation) || !errors.Is(err, connectip.ErrLimitExceeded) {
+		t.Fatalf("oversized SendPackets = (%d, %v), want packet validation and limit errors", sent, err)
 	}
 	if sent, err := session.SendPackets(context.Background(), nil); sent != 0 || err != nil {
 		t.Fatalf("empty SendPackets = (%d, %v)", sent, err)

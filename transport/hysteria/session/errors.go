@@ -13,6 +13,10 @@ var (
 	ErrDuplicateSession    = errors.New("connect-ip session: connection already has an active CONNECT-IP stream")
 	ErrPeerIdentityChanged = errors.New("connect-ip session: connection peer identity changed")
 	ErrAuthentication      = errors.New("connect-ip session: authentication failed")
+	// ErrPacketValidation marks an outbound packet rejected locally before it
+	// reached the HTTP/3 stream. The wrapped CONNECT-IP error remains available
+	// through errors.Is.
+	ErrPacketValidation = errors.New("connect-ip session: outbound packet validation failed")
 )
 
 // ResponseError reports a CONNECT response that was not a valid 233 success.

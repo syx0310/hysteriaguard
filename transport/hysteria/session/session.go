@@ -218,15 +218,16 @@ func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (sent int, 
 			MaxPacketBytes:      s.limits.MaxPacketBytes,
 			MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
 		}); err != nil {
-			return index, fmt.Errorf("send packet %d: %w", index, err)
+			return index, outboundPacketValidationError(index, err)
 		}
 		var err error
 		wire, err = connectip.AppendIPDatagram(wire[:0], packet, s.limits.MaxPacketBytes)
 		if err != nil {
-			return index, fmt.Errorf("send packet %d: %w", index, err)
+			return index, outboundPacketValidationError(index, err)
 		}
 		if len(wire) > s.limits.MaxDatagramBytes {
-			return index, fmt.Errorf("send packet %d: %w: datagram is %d bytes, limit is %d", index, connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
+			err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
+			return index, outboundPacketValidationError(index, err)
 		}
 		if err := s.stream.SendDatagram(wire); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -248,6 +249,10 @@ func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (sent int, 
 		}
 	}
 	return sent, nil
+}
+
+func outboundPacketValidationError(index int, err error) error {
+	return fmt.Errorf("send packet %d: %w: %w", index, ErrPacketValidation, err)
 }
 
 // ProbeDatagram sends an HTTP Datagram of exactly totalPayloadBytes bytes.
