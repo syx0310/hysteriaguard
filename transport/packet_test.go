@@ -156,3 +156,36 @@ func TestPacketPoolHeadroomAndBounds(t *testing.T) {
 		t.Fatal("oversize allocation unexpectedly succeeded")
 	}
 }
+
+func BenchmarkPacketPoolAcquireRelease1500(b *testing.B) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for range b.N {
+		packet, err := pool.Acquire(1500)
+		if err != nil {
+			b.Fatal(err)
+		}
+		packet.Release()
+	}
+}
+
+func BenchmarkPacketPoolCopy1200(b *testing.B) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 1200)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		packet, err := pool.Copy(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		packet.Release()
+	}
+}

@@ -22,6 +22,8 @@ type Packet struct {
 	offset        int
 	size          int
 	accountedSize int
+	pool          *PacketPool
+	pooledBuffer  *[]byte
 	reclaim       func()
 	release       func()
 	released      atomic.Bool
@@ -160,6 +162,9 @@ func (p *Packet) ReleaseDeferred() (PacketReleaseCallbacks, bool) {
 	}
 	if p.reclaim != nil {
 		p.reclaim()
+	} else if p.pool != nil && p.pooledBuffer != nil {
+		*p.pooledBuffer = p.buffer
+		p.pool.buffers.Put(p.pooledBuffer)
 	}
 	if p.release == nil {
 		return PacketReleaseCallbacks{}, true
@@ -188,7 +193,8 @@ func NewPacketPool(maxPacketSize int) (*PacketPool, error) {
 	}
 	pool := &PacketPool{maxPacketSize: maxPacketSize}
 	pool.buffers.New = func() any {
-		return make([]byte, PacketHeadroom+maxPacketSize)
+		buffer := make([]byte, PacketHeadroom+maxPacketSize)
+		return &buffer
 	}
 	return pool, nil
 }
@@ -199,15 +205,15 @@ func (p *PacketPool) Acquire(size int) (*Packet, error) {
 	if size < 0 || size > p.maxPacketSize {
 		return nil, fmt.Errorf("packet size %d exceeds pool maximum %d: %w", size, p.maxPacketSize, ErrInvalidPacketBuffer)
 	}
-	buffer := p.buffers.Get().([]byte)
-	packet, err := newPacket(buffer, PacketHeadroom, size, p.maxPacketSize, func() {
-		p.buffers.Put(buffer)
-	}, nil)
-	if err != nil {
-		p.buffers.Put(buffer)
-		return nil, err
-	}
-	return packet, nil
+	pooledBuffer := p.buffers.Get().(*[]byte)
+	return &Packet{
+		buffer:        *pooledBuffer,
+		offset:        PacketHeadroom,
+		size:          size,
+		accountedSize: p.maxPacketSize,
+		pool:          p,
+		pooledBuffer:  pooledBuffer,
+	}, nil
 }
 
 func (p *PacketPool) Copy(data []byte) (*Packet, error) {
