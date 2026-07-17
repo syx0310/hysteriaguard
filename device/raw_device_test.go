@@ -1377,6 +1377,35 @@ func TestRawDeviceSendsOneManagerBatchPerTUNPeerRun(t *testing.T) {
 	}
 }
 
+func TestRawOutboundPacketBatchPreservesNonContiguousKeyOrder(t *testing.T) {
+	baseManager := transporttest.NewManager(transporttest.Options{})
+	t.Cleanup(func() { _ = baseManager.Close() })
+	manager := &recordingBatchManager{Manager: baseManager, batches: make(chan recordedRawBatch, 3)}
+	batch := rawOutboundPacketBatch{sender: manager, packets: make([]*transport.Packet, 0, 3)}
+	firstID := rawPeerID(1)
+	secondID := rawPeerID(2)
+	firstIdentity := transport.SendIdentity{RunGeneration: 1, Incarnation: 1}
+	secondIdentity := transport.SendIdentity{RunGeneration: 1, Incarnation: 2}
+
+	batch.send(firstID, firstIdentity, transport.NewPacketCopy([]byte{1}))
+	batch.send(secondID, secondIdentity, transport.NewPacketCopy([]byte{2}))
+	batch.send(firstID, firstIdentity, transport.NewPacketCopy([]byte{3}))
+	batch.flush()
+
+	wantIDs := []transport.PeerID{firstID, secondID, firstID}
+	wantIdentities := []transport.SendIdentity{firstIdentity, secondIdentity, firstIdentity}
+	for index := range wantIDs {
+		select {
+		case recorded := <-manager.batches:
+			if recorded.peerID != wantIDs[index] || recorded.identity != wantIdentities[index] || len(recorded.packets) != 1 || len(recorded.packets[0]) != 1 || recorded.packets[0][0] != byte(index+1) {
+				t.Fatalf("batch %d = peer %x identity %+v packets %x", index, recorded.peerID[0], recorded.identity, recorded.packets)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for batch %d", index)
+		}
+	}
+}
+
 func TestRawTUNReadBatchRetainsUnusedSlots(t *testing.T) {
 	tracker := newRawTUNAcquireTracker()
 	batch := newRawTUNReadBatch(128)
