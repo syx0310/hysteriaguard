@@ -144,12 +144,15 @@ func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
 	}, nil
 }
 
-// MaxBytes returns the immutable backing-storage capacity enforced by q.
+// MaxBytes returns the current backing-storage capacity enforced by q.
 func (q *PacketQueue) MaxBytes() int {
 	if q == nil {
 		return 0
 	}
-	return q.maxBytes
+	q.mu.Lock()
+	maxBytes := q.maxBytes
+	q.mu.Unlock()
+	return maxBytes
 }
 
 // publishSnapshotLocked packs the bounded packet count and byte occupancy into

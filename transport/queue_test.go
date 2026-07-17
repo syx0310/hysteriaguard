@@ -980,6 +980,83 @@ func TestPacketQueueSnapshotTracksLifecycle(t *testing.T) {
 	}
 }
 
+func TestPacketQueueMaxBytesConcurrentResize(t *testing.T) {
+	const iterations = 20_000
+	capacities := [...]int{1, 17, 4096, 1 << 20}
+	queue, err := NewPacketQueue(capacities[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+
+	valid := func(capacity int) bool {
+		for _, allowed := range capacities {
+			if capacity == allowed {
+				return true
+			}
+		}
+		return false
+	}
+	start := make(chan struct{})
+	done := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		<-start
+		for index := range iterations {
+			if _, err := queue.SetMaxBytes(capacities[index%len(capacities)]); err != nil {
+				writerErr <- err
+				close(done)
+				return
+			}
+		}
+		close(done)
+	}()
+
+	var readers sync.WaitGroup
+	var reads atomic.Int64
+	var invalidSeen atomic.Bool
+	var invalidValue atomic.Int64
+	for range 4 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			<-start
+			for {
+				capacity := queue.MaxBytes()
+				reads.Add(1)
+				if !valid(capacity) {
+					if invalidSeen.CompareAndSwap(false, true) {
+						invalidValue.Store(int64(capacity))
+					}
+					return
+				}
+				select {
+				case <-done:
+					return
+				default:
+				}
+			}
+		}()
+	}
+	close(start)
+	readers.Wait()
+	<-done
+	select {
+	case err := <-writerErr:
+		t.Fatal(err)
+	default:
+	}
+	if invalidSeen.Load() {
+		t.Fatalf("MaxBytes returned invalid concurrent capacity %d", invalidValue.Load())
+	}
+	if reads.Load() == 0 {
+		t.Fatal("concurrent readers made no progress")
+	}
+	if got := queue.MaxBytes(); !valid(got) {
+		t.Fatalf("final MaxBytes = %d, want one configured capacity", got)
+	}
+}
+
 func TestPacketQueueSnapshotConcurrentMutationIsCoherent(t *testing.T) {
 	queue, err := NewPacketQueue(1)
 	if err != nil {
