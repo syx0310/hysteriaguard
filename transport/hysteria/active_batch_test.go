@@ -4,7 +4,9 @@ package hysteria
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	quic "github.com/apernet/quic-go"
 
 	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
 )
 
@@ -210,6 +213,80 @@ func TestActiveSessionPartialErrorRestoresTailAheadOfConcurrentEnqueue(t *testin
 	}
 	requireActiveBatchReleaseCounts(t, releases[:])
 	active.peer.queue.Close()
+}
+
+func TestActiveSessionPermanentPacketErrorDropsOnlyPoison(t *testing.T) {
+	tests := []struct {
+		name       string
+		prefixSent int
+		err        error
+		wantSecond []byte
+	}{
+		{
+			name:       "batch head malformed",
+			prefixSent: 0,
+			err:        fmt.Errorf("local validation: %w", connectip.ErrMalformed),
+			wantSecond: []byte{2, 3, 4},
+		},
+		{
+			name:       "batch middle limit",
+			prefixSent: 2,
+			err:        fmt.Errorf("local validation: %w", connectip.ErrLimitExceeded),
+			wantSecond: []byte{4},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sender := new(activeBatchSender)
+			active, cancel := newActiveBatchFixture(t, sender, 1280, 64<<10)
+			defer cancel()
+			var releases [4]atomic.Int32
+			packets := activeBatchPackets(t, len(releases), 1200, releases[:])
+			sender.send = func(_ context.Context, call int, payloads [][]byte) (int, error) {
+				if call == 0 {
+					return test.prefixSent, test.err
+				}
+				if call != 1 {
+					t.Fatalf("unexpected send call %d", call)
+				}
+				return len(payloads), nil
+			}
+
+			var payloads [transport.MaxTUNBatchSize][]byte
+			if !active.sendOutboundBatch(packets, payloads[:len(packets)]) {
+				t.Fatal("permanent packet error ended the session")
+			}
+			if got := sender.closeCalls.Load(); got != 0 {
+				t.Fatalf("close calls = %d, want 0", got)
+			}
+			calls := sender.snapshotCalls()
+			if len(calls) != 2 {
+				t.Fatalf("send calls = %d, want 2", len(calls))
+			}
+			if got := calls[1].identities; !reflect.DeepEqual(got, test.wantSecond) {
+				t.Fatalf("second send identities = %v, want %v", got, test.wantSecond)
+			}
+			if got := active.peer.metrics.txPackets.Load(); got != uint64(len(packets)-1) {
+				t.Fatalf("tx packets = %d, want %d", got, len(packets)-1)
+			}
+			if got := active.peer.metrics.txBytes.Load(); got != uint64((len(packets)-1)*1200) {
+				t.Fatalf("tx bytes = %d, want %d", got, (len(packets)-1)*1200)
+			}
+			if got := active.peer.metrics.quicDrops.Load(); got != 1 {
+				t.Fatalf("QUIC drops = %d, want 1", got)
+			}
+			for index, packet := range packets {
+				if !packet.Released() {
+					t.Fatalf("packet %d retained after send", index)
+				}
+			}
+			requireActiveBatchReleaseCounts(t, releases[:])
+			if count, _, _, _ := active.peer.queue.Stats(); count != 0 {
+				t.Fatalf("queue retained %d packets", count)
+			}
+			active.peer.queue.Close()
+		})
+	}
 }
 
 func TestActiveSessionPMTUErrorConsumesOnlyFailingPacket(t *testing.T) {

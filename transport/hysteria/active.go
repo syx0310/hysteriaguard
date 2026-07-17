@@ -537,6 +537,17 @@ func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads 
 		if err == nil {
 			err = errors.New("packet batch sender returned a partial success without an error")
 		}
+		if first < last && (errors.Is(err, connectip.ErrMalformed) || errors.Is(err, connectip.ErrLimitExceeded)) {
+			// The sender validates one packet at a time, so first identifies the
+			// permanently invalid packet after the accepted prefix. Consuming only
+			// that packet prevents it from poisoning the front of a replacement
+			// session while preserving the unsent tail's order.
+			a.peer.metrics.quicDrops.Add(1)
+			callbacks, _ := packets[first].ReleaseDeferred()
+			a.manager.submitCallbacks(callbacks)
+			first++
+			continue
+		}
 		var tooLarge *quic.DatagramTooLargeError
 		if errors.As(err, &tooLarge) && first < last {
 			a.peer.metrics.quicDrops.Add(1)
