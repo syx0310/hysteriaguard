@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"io"
+	"strconv"
 	"testing"
 	"time"
 
@@ -15,6 +16,10 @@ type discardDatagramStream struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	recv   []byte
+}
+
+type nativeDiscardDatagramStream struct {
+	*discardDatagramStream
 }
 
 func newDiscardDatagramStream() *discardDatagramStream {
@@ -52,14 +57,35 @@ func (s *discardDatagramStream) ReceiveDatagram(ctx context.Context) ([]byte, er
 	}
 }
 
-func benchmarkReceiveSession(b *testing.B) *Session {
+func (s *nativeDiscardDatagramStream) SendDatagramsBatch(ctx context.Context, payloads [][]byte) (int, error) {
+	if cause := context.Cause(ctx); cause != nil {
+		return 0, cause
+	}
+	return len(payloads), nil
+}
+
+func (s *nativeDiscardDatagramStream) ReceiveDatagramsBatch(ctx context.Context, dst [][]byte) (int, error) {
+	if cause := context.Cause(ctx); cause != nil {
+		return 0, cause
+	}
+	for index := range dst {
+		dst[index] = s.recv
+	}
+	return len(dst), nil
+}
+
+func benchmarkReceiveSession(b *testing.B, nativeBatch bool) *Session {
 	b.Helper()
-	stream := newDiscardDatagramStream()
+	baseStream := newDiscardDatagramStream()
 	packet := testIPv4Packet(make([]byte, 1180))
 	var err error
-	stream.recv, err = connectip.AppendIPDatagram(nil, packet, DefaultLimits().MaxPacketBytes)
+	baseStream.recv, err = connectip.AppendIPDatagram(nil, packet, DefaultLimits().MaxPacketBytes)
 	if err != nil {
 		b.Fatal(err)
+	}
+	var stream sessionStream = baseStream
+	if nativeBatch {
+		stream = &nativeDiscardDatagramStream{discardDatagramStream: baseStream}
 	}
 	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
 	if err != nil {
@@ -70,7 +96,7 @@ func benchmarkReceiveSession(b *testing.B) *Session {
 }
 
 func BenchmarkSessionReceivePacket1200(b *testing.B) {
-	s := benchmarkReceiveSession(b)
+	s := benchmarkReceiveSession(b, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	b.Cleanup(cancel)
 	b.ReportAllocs()
@@ -84,7 +110,7 @@ func BenchmarkSessionReceivePacket1200(b *testing.B) {
 }
 
 func BenchmarkSessionReceivePacketBorrowed1200(b *testing.B) {
-	s := benchmarkReceiveSession(b)
+	s := benchmarkReceiveSession(b, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	b.Cleanup(cancel)
 	b.ReportAllocs()
@@ -94,6 +120,43 @@ func BenchmarkSessionReceivePacketBorrowed1200(b *testing.B) {
 		if _, err := s.ReceivePacketBorrowed(ctx); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func benchmarkSessionReceivePacketsBorrowedBatch(b *testing.B, nativeBatch bool, batchSize int) {
+	b.Helper()
+	s := benchmarkReceiveSession(b, nativeBatch)
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
+	dst := make([][]byte, batchSize)
+	b.ReportAllocs()
+	b.SetBytes(int64(1200 * batchSize))
+	b.ResetTimer()
+	for range b.N {
+		received := 0
+		for received < batchSize {
+			count, err := s.ReceivePacketsBorrowedBatch(ctx, dst[received:])
+			if err != nil {
+				b.Fatal(err)
+			}
+			received += count
+		}
+	}
+}
+
+func BenchmarkSessionReceivePacketsBorrowedBatchFallback(b *testing.B) {
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
+			benchmarkSessionReceivePacketsBorrowedBatch(b, false, batchSize)
+		})
+	}
+}
+
+func BenchmarkSessionReceivePacketsBorrowedBatchNative(b *testing.B) {
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
+			benchmarkSessionReceivePacketsBorrowedBatch(b, true, batchSize)
+		})
 	}
 }
 
@@ -142,5 +205,52 @@ func BenchmarkSessionSendPackets16x1200(b *testing.B) {
 		if sent, err := s.SendPackets(ctx, packets); err != nil || sent != len(packets) {
 			b.Fatalf("SendPackets = (%d, %v)", sent, err)
 		}
+	}
+}
+
+func benchmarkSessionSendPackets(b *testing.B, nativeBatch bool, batchSize int) {
+	b.Helper()
+	baseStream := newDiscardDatagramStream()
+	var stream sessionStream = baseStream
+	if nativeBatch {
+		stream = &nativeDiscardDatagramStream{discardDatagramStream: baseStream}
+	}
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.start()
+	b.Cleanup(func() { _ = s.Close() })
+	packet := testIPv4Packet(make([]byte, 1180))
+	packets := make([][]byte, batchSize)
+	for index := range packets {
+		packets[index] = packet
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(packet) * len(packets)))
+	b.ResetTimer()
+	for range b.N {
+		if sent, err := s.SendPackets(ctx, packets); err != nil || sent != len(packets) {
+			b.Fatalf("SendPackets = (%d, %v)", sent, err)
+		}
+	}
+}
+
+func BenchmarkSessionSendPacketsFallback(b *testing.B) {
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
+			benchmarkSessionSendPackets(b, false, batchSize)
+		})
+	}
+}
+
+func BenchmarkSessionSendPacketsNative(b *testing.B) {
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
+			benchmarkSessionSendPackets(b, true, batchSize)
+		})
 	}
 }
