@@ -95,6 +95,18 @@ func TestConnectIPEndToEnd(t *testing.T) {
 			t.Fatalf("server to client packet = %x, want %x", got, packet)
 		}
 	}
+	clientDatagrams := clientSession.DatagramStats()
+	serverDatagrams := serverSession.DatagramStats()
+	if clientDatagrams.QUIC.SendSubmitted < uint64(len(packets)) ||
+		clientDatagrams.QUIC.ReceiveAccepted < uint64(len(packets)) ||
+		clientDatagrams.HTTP3.ReceiveAccepted < uint64(len(packets)) {
+		t.Fatalf("client datagram stats = %+v", clientDatagrams)
+	}
+	if serverDatagrams.QUIC.SendSubmitted < uint64(len(packets)) ||
+		serverDatagrams.QUIC.ReceiveAccepted < uint64(len(packets)) ||
+		serverDatagrams.HTTP3.ReceiveAccepted < uint64(len(packets)) {
+		t.Fatalf("server datagram stats = %+v", serverDatagrams)
+	}
 
 	clientCapsule := &connectip.AddressRequest{Addresses: []connectip.Address{{
 		RequestID: 7,
