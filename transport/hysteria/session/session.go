@@ -376,6 +376,11 @@ func (s *Session) sendPacketsNativeLocked(ctx context.Context, stream nativeBatc
 }
 
 func (s *Session) releaseNativeBatchWireBuffer(buffer *nativeBatchWireBuffer) {
+	resetNativeBatchWireBuffer(buffer)
+	s.batchBuffers.Put(buffer)
+}
+
+func resetNativeBatchWireBuffer(buffer *nativeBatchWireBuffer) {
 	for index := range buffer.payloads {
 		buffer.payloads[index] = nil
 	}
@@ -385,7 +390,6 @@ func (s *Session) releaseNativeBatchWireBuffer(buffer *nativeBatchWireBuffer) {
 		// A legal jumbo batch can approach 2 MiB. Don't retain it per session.
 		buffer.data = nil
 	}
-	s.batchBuffers.Put(buffer)
 }
 
 func outboundPacketValidationError(index int, err error) error {
