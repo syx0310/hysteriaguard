@@ -1078,18 +1078,8 @@ func (d *RawDevice) acceptTransportPackets(event transport.Event, packets []*tra
 		}
 		return callbacks
 	}
-	for index, packet := range packets {
+	for _, packet := range packets {
 		if packet == nil || packet.Released() {
-			continue
-		}
-		duplicate := false
-		for _, previous := range packets[:index] {
-			if packet == previous {
-				duplicate = true
-				break
-			}
-		}
-		if duplicate {
 			continue
 		}
 		info, err := connectip.ParseIPPacket(packet.Bytes(), connectip.IPParseLimits{

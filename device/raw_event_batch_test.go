@@ -4,6 +4,7 @@ package device
 
 import (
 	"bytes"
+	"fmt"
 	"net/netip"
 	"sync/atomic"
 	"testing"
@@ -49,28 +50,6 @@ func TestRawDevicePacketBatchPreservesValidOrderAndAccountsOnce(t *testing.T) {
 	if snapshot.InboundQueueAcceptedPackets != 2 || snapshot.InboundQueueAcceptedBytes != wantBytes ||
 		snapshot.InboundQueueDroppedPackets != 0 || snapshot.TUNConsumedPackets != 2 || snapshot.TUNConsumedBytes != wantBytes {
 		t.Fatalf("mixed packet batch metrics = %+v", snapshot)
-	}
-}
-
-func TestRawDevicePacketBatchDeduplicatesRepeatedPointer(t *testing.T) {
-	devices, tuns, managers, ids := newRawDevicePair(t)
-	device := devices[1]
-	data := ipv4UDPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 32)
-	var releases atomic.Int32
-	packet := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases.Add(1) })
-	if !injectRawEvent(t, device, managers[1], transport.Event{
-		PeerID: ids[0], RunGeneration: 1, Generation: 1,
-		Type: transport.EventPacketBatch, Packets: []*transport.Packet{packet, packet},
-	}) {
-		t.Fatal("repeated-pointer packet batch was not injected")
-	}
-	if got := receiveRawPacket(t, tuns[1]); !bytes.Equal(got, data) {
-		t.Fatalf("deduplicated packet = %x, want %x", got, data)
-	}
-	expectNoRawPacket(t, tuns[1])
-	waitRawReleaseCount(t, &releases, 1)
-	if snapshot := device.MetricsSnapshot(); snapshot.InboundQueueAcceptedPackets != 1 || snapshot.TUNConsumedPackets != 1 {
-		t.Fatalf("repeated-pointer packet batch metrics = %+v", snapshot)
 	}
 }
 
@@ -252,27 +231,66 @@ func TestRawDevicePacketBatchGenerationRaceRejectsWholeWrite(t *testing.T) {
 	}
 }
 
-func TestRawDeviceMalformedMetadataEventReleasesBatchAndUpdatesState(t *testing.T) {
-	devices, _, _, ids := newRawDevicePair(t)
-	device := devices[1]
-	peerID := ids[0]
-	incarnation := currentIncarnation(t, device, peerID)
-	var releases [2]atomic.Int32
-	packet := newRawReleasePacket(t, []byte{1}, 0, func() { releases[0].Add(1) })
-	batchPacket := newRawReleasePacket(t, []byte{2}, 0, func() { releases[1].Add(1) })
-	callbacks := device.handleTransportEvent(transport.Event{
-		PeerID: peerID, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
-		Type: transport.EventPathMTUChanged, Packet: packet, Packets: []*transport.Packet{batchPacket}, InnerMTU: 1400,
-	})
-	callbacks.Run()
-	for index := range releases {
-		if got := releases[index].Load(); got != 1 {
-			t.Fatalf("metadata packet %d released %d times", index, got)
-		}
+func TestRawDeviceMalformedControlEventsReleaseMixedFields(t *testing.T) {
+	tests := []struct {
+		name       string
+		type_      transport.EventType
+		generation uint64
+		innerMTU   int
+	}{
+		{name: "session-up", type_: transport.EventSessionUp, generation: 2, innerMTU: 1400},
+		{name: "session-down", type_: transport.EventSessionDown, generation: 1},
+		{name: "path-mtu", type_: transport.EventPathMTUChanged, generation: 1, innerMTU: 1400},
+		{name: "outbound-too-large", type_: transport.EventOutboundPacketTooLarge, generation: 1, innerMTU: 1280},
 	}
-	_, _, innerMTU := device.activeSession(peerID)
-	if innerMTU != 1400 {
-		t.Fatalf("path MTU = %d, want 1400", innerMTU)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			devices, tuns, _, ids := newRawDevicePair(t)
+			device := devices[1]
+			peerID := ids[0]
+			incarnation := currentIncarnation(t, device, peerID)
+			primaryData := []byte{1}
+			if test.type_ == transport.EventOutboundPacketTooLarge {
+				primaryData = ipv4UDPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 1400)
+			}
+			var releases [2]atomic.Int32
+			primary := newRawReleasePacket(t, primaryData, transport.PacketHeadroom, func() { releases[0].Add(1) })
+			extra := newRawReleasePacket(t, []byte{2}, 0, func() { releases[1].Add(1) })
+			callbacks := device.handleTransportEvent(transport.Event{
+				PeerID: peerID, RunGeneration: 1, Incarnation: incarnation, Generation: test.generation,
+				Type: test.type_, Packet: primary, Packets: []*transport.Packet{primary, extra, primary}, InnerMTU: test.innerMTU,
+			})
+			if !primary.Released() || !extra.Released() || releases[0].Load() != 0 || releases[1].Load() != 0 {
+				t.Fatalf("mixed-field deferred release state: primary=%v extra=%v callbacks=%d/%d", primary.Released(), extra.Released(), releases[0].Load(), releases[1].Load())
+			}
+			if got := callbacks.Len(); got != 2 {
+				t.Fatalf("mixed-field callbacks = %d, want 2", got)
+			}
+			callbacks.Run()
+			callbacks.Run()
+			for index := range releases {
+				if got := releases[index].Load(); got != 1 {
+					t.Fatalf("control packet %d released %d times, want 1", index, got)
+				}
+			}
+			switch test.type_ {
+			case transport.EventSessionUp:
+				if !device.generationActive(peerID, 2) {
+					t.Fatal("SessionUp metadata was not applied")
+				}
+			case transport.EventSessionDown:
+				if device.generationActive(peerID, 1) {
+					t.Fatal("SessionDown metadata was not applied")
+				}
+			case transport.EventPathMTUChanged:
+				_, _, innerMTU := device.activeSession(peerID)
+				if innerMTU != 1400 {
+					t.Fatalf("path MTU = %d, want 1400", innerMTU)
+				}
+			case transport.EventOutboundPacketTooLarge:
+				expectNoRawPacket(t, tuns[1])
+			}
+		})
 	}
 }
 
@@ -323,5 +341,100 @@ func TestRawDevicePacketBatchCallbacksAreDeferredUntilAfterQueueUnlock(t *testin
 	if snapshot.InboundQueueAcceptedPackets != 3 || snapshot.InboundQueueEvictedPackets != 1 ||
 		snapshot.InboundQueueLifecyclePackets != 1 || snapshot.InboundQueueDroppedPackets != 2 {
 		t.Fatalf("batch eviction metrics = %+v", snapshot)
+	}
+}
+
+func newRawAcceptBenchmarkDevice(b *testing.B) (*RawDevice, transport.Event) {
+	b.Helper()
+	pool, err := transport.NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	inbound, err := newRawInboundQueue(transport.MaxQueuedPackets * 64)
+	if err != nil {
+		b.Fatal(err)
+	}
+	peerID := rawPeerID(1)
+	prepared, err := prepareRawPolicy(rawTestPeerConfig())
+	if err != nil {
+		b.Fatal(err)
+	}
+	device := &RawDevice{
+		config:             RawDeviceConfig{MaxInnerPacketSize: 1500},
+		pool:               pool,
+		inbound:            inbound,
+		generations:        map[transport.PeerID]uint64{peerID: 1},
+		activeIncarnations: map[transport.PeerID]uint64{peerID: 1},
+	}
+	device.policies.installPreparedPeer(peerID, prepared)
+	device.activeRunGeneration.Store(1)
+	device.state.value.Store(uint32(rawDeviceUp))
+	return device, transport.Event{
+		PeerID: peerID, RunGeneration: 1, Incarnation: 1, Generation: 1,
+	}
+}
+
+func BenchmarkRawDeviceAcceptPacketEvents(b *testing.B) {
+	tests := []struct {
+		name  string
+		batch bool
+	}{
+		{name: "sequential"},
+		{name: "batch", batch: true},
+	}
+	for _, size := range []int{1, 16, transport.MaxTUNBatchSize} {
+		for _, test := range tests {
+			b.Run(fmt.Sprintf("packets-%d/%s", size, test.name), func(b *testing.B) {
+				b.StopTimer()
+				device, baseEvent := newRawAcceptBenchmarkDevice(b)
+				data := ipv4UDPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 32)
+				dequeued := make([]rawInboundPacket, size)
+				newPackets := func() []*transport.Packet {
+					packets := make([]*transport.Packet, size)
+					for index := range packets {
+						packets[index] = transport.NewPacketCopy(data)
+					}
+					return packets
+				}
+				admit := func(packets []*transport.Packet) {
+					if test.batch {
+						event := baseEvent
+						event.Type = transport.EventPacketBatch
+						event.Packets = packets
+						device.acceptTransportPacketBatch(event)
+						return
+					}
+					event := baseEvent
+					event.Type = transport.EventPacket
+					for _, packet := range packets {
+						event.Packet = packet
+						device.acceptTransportPacket(event)
+					}
+				}
+				drain := func() {
+					if count := device.inbound.tryDequeueBatch(dequeued); count != size {
+						b.Fatalf("dequeued %d packets, want %d", count, size)
+					}
+					for index := range dequeued {
+						dequeued[index].packet.Release()
+						dequeued[index] = rawInboundPacket{}
+					}
+				}
+
+				// Warm policy locks and grow the batch queue before measurement.
+				admit(newPackets())
+				drain()
+				b.ReportAllocs()
+				b.ReportMetric(float64(size), "packets/op")
+				b.ResetTimer()
+				for range b.N {
+					packets := newPackets()
+					b.StartTimer()
+					admit(packets)
+					b.StopTimer()
+					drain()
+				}
+			})
+		}
 	}
 }

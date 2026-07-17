@@ -165,34 +165,45 @@ func TestActiveSessionDispatchPacketBatchDropsReplacedSessionAndContinues(t *tes
 func BenchmarkActiveSessionDispatchPacketBatch(b *testing.B) {
 	for _, size := range []int{1, 16, transport.MaxTUNBatchSize} {
 		b.Run(fmt.Sprintf("packets-%d", size), func(b *testing.B) {
+			b.StopTimer()
 			active, rxQueue, cancel := newActiveEventBatchFixture(b, size, 1)
-			defer cancel()
-			defer rxQueue.Close()
-			packets := make([]*transport.Packet, size)
-			for index := range packets {
-				packets[index] = transport.NewPacketCopy(make([]byte, 64))
-			}
-			b.Cleanup(func() {
-				for _, packet := range packets {
-					packet.Release()
-				}
-			})
 			b.ReportAllocs()
 			b.ReportMetric(float64(size), "packets/op")
 			b.ResetTimer()
-			for range b.N {
-				if !active.dispatchPacketBatch(packets) {
-					b.Fatal("packet batch dispatch failed")
-				}
-				event := <-active.manager.events
-				if size == 1 {
-					if event.Type != transport.EventPacket || event.Packet != packets[0] || event.Packets != nil {
-						b.Fatalf("single event = %+v", event)
+			const preparedPackets = 4096
+			completed := 0
+			for completed < b.N {
+				iterations := min(b.N-completed, max(1, preparedPackets/size))
+				packetBatches := make([][]*transport.Packet, iterations)
+				for iteration := range packetBatches {
+					packets := make([]*transport.Packet, size)
+					for index := range packets {
+						packets[index] = transport.NewPacketCopy(make([]byte, 64))
 					}
-				} else if event.Type != transport.EventPacketBatch || len(event.Packets) != size {
-					b.Fatalf("batch event = %+v, want %d packets", event, size)
+					packetBatches[iteration] = packets
 				}
+				b.StartTimer()
+				for _, packets := range packetBatches {
+					if !active.dispatchPacketBatch(packets) {
+						b.Fatal("packet batch dispatch failed")
+					}
+					event := <-active.manager.events
+					if size == 1 {
+						if event.Type != transport.EventPacket || event.Packet != packets[0] || event.Packets != nil {
+							event.Release()
+							b.Fatalf("single event = %+v", event)
+						}
+					} else if event.Type != transport.EventPacketBatch || len(event.Packets) != size {
+						event.Release()
+						b.Fatalf("batch event = %+v, want %d packets", event, size)
+					}
+					event.Release()
+				}
+				b.StopTimer()
+				completed += iterations
 			}
+			cancel()
+			rxQueue.Close()
 		})
 	}
 }
