@@ -206,6 +206,7 @@ func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (sent int, 
 				s.finish(ctx.Err())
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
+				s.finish(ctxErr)
 				resultErr = ctxErr
 			} else if s.closed.Load() {
 				resultErr = s.checkOpen()

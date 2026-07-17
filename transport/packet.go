@@ -163,7 +163,6 @@ func (p *Packet) ReleaseDeferred() (PacketReleaseCallbacks, bool) {
 	if p.reclaim != nil {
 		p.reclaim()
 	} else if p.pool != nil && p.pooledBuffer != nil {
-		*p.pooledBuffer = p.buffer
 		p.pool.buffers.Put(p.pooledBuffer)
 	}
 	if p.release == nil {

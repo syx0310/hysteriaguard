@@ -71,7 +71,8 @@ func benchmarkReceiveSession(b *testing.B) *Session {
 
 func BenchmarkSessionReceivePacket1200(b *testing.B) {
 	s := benchmarkReceiveSession(b)
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
 	b.ReportAllocs()
 	b.SetBytes(1200)
 	b.ResetTimer()
@@ -84,7 +85,8 @@ func BenchmarkSessionReceivePacket1200(b *testing.B) {
 
 func BenchmarkSessionReceivePacketBorrowed1200(b *testing.B) {
 	s := benchmarkReceiveSession(b)
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
 	b.ReportAllocs()
 	b.SetBytes(1200)
 	b.ResetTimer()
@@ -104,7 +106,8 @@ func BenchmarkSessionSendPacket1200(b *testing.B) {
 	s.start()
 	b.Cleanup(func() { _ = s.Close() })
 	packet := testIPv4Packet(make([]byte, 1180))
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(packet)))
@@ -129,7 +132,8 @@ func BenchmarkSessionSendPackets16x1200(b *testing.B) {
 	for index := range packets {
 		packets[index] = packet
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	b.Cleanup(cancel)
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(packet) * len(packets)))

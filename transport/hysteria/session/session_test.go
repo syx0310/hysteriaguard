@@ -512,6 +512,7 @@ func TestBlockedDatagramSendExitsBeforeCancellationReturns(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("canceled SendPacket remained blocked")
 	}
+	waitDone(t, session.Done())
 	select {
 	case <-stream.sendFinished:
 	default:

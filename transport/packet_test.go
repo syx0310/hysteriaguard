@@ -4,6 +4,8 @@ package transport
 
 import (
 	"bytes"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -157,6 +159,170 @@ func TestPacketPoolHeadroomAndBounds(t *testing.T) {
 	}
 }
 
+func TestPacketPoolConcurrentReleaseReturnsBufferOnce(t *testing.T) {
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	oldGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGCPercent)
+
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var successful atomic.Int32
+	var wait sync.WaitGroup
+	for range 64 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if packet.Release() {
+				successful.Add(1)
+			}
+		}()
+	}
+	wait.Wait()
+	if got := successful.Load(); got != 1 {
+		t.Fatalf("successful concurrent releases = %d, want 1", got)
+	}
+	first, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstBuffer, _ := first.Buffer()
+	secondBuffer, _ := second.Buffer()
+	if &firstBuffer[0] == &secondBuffer[0] {
+		t.Fatal("two live packets received the same pooled backing")
+	}
+	first.Release()
+	second.Release()
+}
+
+func TestPacketPoolStaleReleaseCannotReclaimCurrentLease(t *testing.T) {
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	oldGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGCPercent)
+
+	pool, err := NewPacketPool(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stale, current *Packet
+	for range 100 {
+		stale, err = pool.Acquire(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleBuffer, _ := stale.Buffer()
+		staleAddress := &staleBuffer[0]
+		stale.Release()
+		current, err = pool.Acquire(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentBuffer, _ := current.Buffer()
+		if &currentBuffer[0] == staleAddress {
+			break
+		}
+		current.Release()
+		current = nil
+	}
+	if current == nil {
+		t.Fatal("PacketPool did not reuse a backing in 100 attempts")
+	}
+	currentBuffer, _ := current.Buffer()
+	copy(current.Bytes(), []byte("live"))
+	if stale.Release() {
+		t.Fatal("stale packet released a current lease")
+	}
+	other, err := pool.Acquire(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBuffer, _ := other.Buffer()
+	if &otherBuffer[0] == &currentBuffer[0] {
+		t.Fatal("stale release duplicated a live pooled backing")
+	}
+	if string(current.Bytes()) != "live" {
+		t.Fatalf("stale release changed current payload: %q", current.Bytes())
+	}
+	current.Release()
+	other.Release()
+}
+
+func TestPacketPoolHolderKeepsCanonicalBufferAcrossRelease(t *testing.T) {
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	oldGCPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGCPercent)
+
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holder := packet.pooledBuffer
+	packet.buffer = packet.buffer[:PacketHeadroom+1]
+	packet.Release()
+	if len(*holder) != PacketHeadroom+1280 {
+		t.Fatalf("canonical holder length = %d, want %d", len(*holder), PacketHeadroom+1280)
+	}
+	next, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Release()
+}
+
+func TestPacketPoolReleaseAcrossGCAndParallelUse(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Acquire(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet.Release()
+	runtime.GC()
+
+	var wait sync.WaitGroup
+	for range 16 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for range 1000 {
+				first, firstErr := pool.Acquire(1280)
+				second, secondErr := pool.Acquire(1280)
+				if firstErr != nil || secondErr != nil {
+					t.Errorf("parallel Acquire errors = %v, %v", firstErr, secondErr)
+					return
+				}
+				firstBuffer, _ := first.Buffer()
+				secondBuffer, _ := second.Buffer()
+				if &firstBuffer[0] == &secondBuffer[0] {
+					t.Error("parallel outstanding packets shared a backing")
+					return
+				}
+				first.Release()
+				second.Release()
+			}
+		}()
+	}
+	wait.Wait()
+}
+
 func BenchmarkPacketPoolAcquireRelease1500(b *testing.B) {
 	pool, err := NewPacketPool(1500)
 	if err != nil {
@@ -188,4 +354,22 @@ func BenchmarkPacketPoolCopy1200(b *testing.B) {
 		}
 		packet.Release()
 	}
+}
+
+func BenchmarkPacketPoolAcquireReleaseParallel(b *testing.B) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(parallel *testing.PB) {
+		for parallel.Next() {
+			packet, err := pool.Acquire(1500)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			packet.Release()
+		}
+	})
 }
