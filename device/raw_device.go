@@ -886,24 +886,37 @@ func (d *RawDevice) readTransportEvents(worker *rawWorker) {
 func (d *RawDevice) handleTransportEvent(event transport.Event) transport.PacketReleaseCallbacks {
 	var callbacks transport.PacketReleaseCallbacks
 	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() {
-		appendPacketRelease(&callbacks, event.Packet)
-		return callbacks
+		return event.ReleaseDeferred()
 	}
 	switch event.Type {
 	case transport.EventSessionUp:
-		appendPacketRelease(&callbacks, event.Packet)
+		callbacks.Append(event.ReleaseDeferred())
 		d.acceptSessionUp(event)
 	case transport.EventSessionDown:
-		appendPacketRelease(&callbacks, event.Packet)
+		callbacks.Append(event.ReleaseDeferred())
 		d.acceptSessionDown(event)
 	case transport.EventPacket:
-		callbacks.Append(d.acceptTransportPacket(event))
+		if len(event.Packets) != 0 {
+			callbacks.Append(event.ReleaseDeferred())
+		} else {
+			callbacks.Append(d.acceptTransportPacket(event))
+		}
+	case transport.EventPacketBatch:
+		if event.Packet != nil {
+			callbacks.Append(event.ReleaseDeferred())
+		} else {
+			callbacks.Append(d.acceptTransportPacketBatch(event))
+		}
 	case transport.EventPathMTUChanged:
 		callbacks.Append(d.acceptPathMTU(event))
 	case transport.EventOutboundPacketTooLarge:
-		callbacks.Append(d.acceptOutboundPacketTooLarge(event))
+		if len(event.Packets) != 0 {
+			callbacks.Append(event.ReleaseDeferred())
+		} else {
+			callbacks.Append(d.acceptOutboundPacketTooLarge(event))
+		}
 	default:
-		appendPacketRelease(&callbacks, event.Packet)
+		callbacks.Append(event.ReleaseDeferred())
 	}
 	return callbacks
 }
@@ -965,8 +978,7 @@ func validInnerMTU(innerMTU, maximum int) bool {
 }
 
 func (d *RawDevice) acceptPathMTU(event transport.Event) transport.PacketReleaseCallbacks {
-	var callbacks transport.PacketReleaseCallbacks
-	appendPacketRelease(&callbacks, event.Packet)
+	callbacks := event.ReleaseDeferred()
 	d.updatePathMTU(event)
 	return callbacks
 }
@@ -1032,44 +1044,87 @@ func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGenerat
 }
 
 func (d *RawDevice) acceptTransportPacket(event transport.Event) (callbacks transport.PacketReleaseCallbacks) {
-	packet := event.Packet
-	if packet == nil {
-		return callbacks
-	}
-	if packet.Released() {
-		return callbacks
-	}
-	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() || d.isClosing() || d.deviceState() != rawDeviceUp || !d.sessionActive(event.PeerID, event.Incarnation, event.Generation) {
-		appendPacketRelease(&callbacks, packet)
-		return callbacks
-	}
-	info, err := connectip.ParseIPPacket(packet.Bytes(), connectip.IPParseLimits{
-		MaxPacketBytes:      d.config.MaxInnerPacketSize,
-		MaxExtensionHeaders: 16,
-	})
-	if err != nil || !d.policies.permitsPacket(event.PeerID, info) {
-		appendPacketRelease(&callbacks, packet)
-		return callbacks
-	}
-	if err := packet.Truncate(info.TotalLength); err != nil {
-		appendPacketRelease(&callbacks, packet)
-		return callbacks
-	}
-	if packet.Headroom() != transport.PacketHeadroom {
-		copyPacket, err := d.pool.Copy(packet.Bytes())
-		appendPacketRelease(&callbacks, packet)
-		if err != nil {
-			return callbacks
+	var packets [1]*transport.Packet
+	packets[0] = event.Packet
+	callbacks.Append(d.acceptTransportPackets(event, packets[:]))
+	return callbacks
+}
+
+func (d *RawDevice) acceptTransportPacketBatch(event transport.Event) (callbacks transport.PacketReleaseCallbacks) {
+	if len(event.Packets) == 0 || len(event.Packets) > transport.MaxTUNBatchSize {
+		for _, packet := range event.Packets {
+			appendPacketRelease(&callbacks, packet)
 		}
-		packet = copyPacket
+		return callbacks
 	}
-	mutation, queueCallbacks := d.inbound.enqueueDeferred(rawInboundPacket{
-		peerID:        event.PeerID,
-		runGeneration: event.RunGeneration,
-		incarnation:   event.Incarnation,
-		generation:    event.Generation,
-		packet:        packet,
-	})
+	callbacks.Append(d.acceptTransportPackets(event, event.Packets))
+	return callbacks
+}
+
+// acceptTransportPackets validates the shared session identity once, then
+// consumes every packet independently before one raw queue admission.
+func (d *RawDevice) acceptTransportPackets(event transport.Event, packets []*transport.Packet) (callbacks transport.PacketReleaseCallbacks) {
+	if event.RunGeneration == 0 || event.RunGeneration != d.activeRunGeneration.Load() || d.isClosing() || d.deviceState() != rawDeviceUp || !d.sessionActive(event.PeerID, event.Incarnation, event.Generation) {
+		for _, packet := range packets {
+			appendPacketRelease(&callbacks, packet)
+		}
+		return callbacks
+	}
+	var accepted [transport.MaxTUNBatchSize]rawInboundPacket
+	acceptedCount := 0
+	if len(packets) > len(accepted) {
+		for _, packet := range packets {
+			appendPacketRelease(&callbacks, packet)
+		}
+		return callbacks
+	}
+	for index, packet := range packets {
+		if packet == nil || packet.Released() {
+			continue
+		}
+		duplicate := false
+		for _, previous := range packets[:index] {
+			if packet == previous {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		info, err := connectip.ParseIPPacket(packet.Bytes(), connectip.IPParseLimits{
+			MaxPacketBytes:      d.config.MaxInnerPacketSize,
+			MaxExtensionHeaders: 16,
+		})
+		if err != nil || !d.policies.permitsPacket(event.PeerID, info) {
+			appendPacketRelease(&callbacks, packet)
+			continue
+		}
+		if err := packet.Truncate(info.TotalLength); err != nil {
+			appendPacketRelease(&callbacks, packet)
+			continue
+		}
+		if packet.Headroom() != transport.PacketHeadroom {
+			copyPacket, err := d.pool.Copy(packet.Bytes())
+			appendPacketRelease(&callbacks, packet)
+			if err != nil {
+				continue
+			}
+			packet = copyPacket
+		}
+		accepted[acceptedCount] = rawInboundPacket{
+			peerID:        event.PeerID,
+			runGeneration: event.RunGeneration,
+			incarnation:   event.Incarnation,
+			generation:    event.Generation,
+			packet:        packet,
+		}
+		acceptedCount++
+	}
+	if acceptedCount == 0 {
+		return callbacks
+	}
+	mutation, queueCallbacks := d.inbound.enqueueBatchDeferred(accepted[:acceptedCount])
 	d.metrics.observeInboundQueue(mutation)
 	callbacks.Append(queueCallbacks)
 	return callbacks

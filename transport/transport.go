@@ -135,10 +135,17 @@ const (
 	// raced a reduced session ceiling. The Device must generate any ICMP
 	// feedback, then release Packet exactly once.
 	EventOutboundPacketTooLarge
+	// EventPacketBatch transfers an ordered batch of received packets that share
+	// the Event peer and session identity.
+	EventPacketBatch
 )
 
 // EventPacket and EventOutboundPacketTooLarge transfer ownership of Packet to
-// the event consumer. Packet is nil for all other event types.
+// the event consumer. EventPacketBatch transfers ownership of every live entry
+// in Packets; its slice is stable and must not be modified by the producer after
+// publication. A batch contains between one and MaxTUNBatchSize entries, and
+// its non-nil Packet pointers must be distinct. Packet is nil for a batch, and
+// Packets is nil for every non-batch event.
 type Event struct {
 	PeerID        PeerID
 	RunGeneration uint64
@@ -152,9 +159,27 @@ type Event struct {
 	Generation uint64
 	Type       EventType
 	Packet     *Packet
+	Packets    []*Packet
 	InnerMTU   int
 	Err        error
 }
+
+// ReleaseDeferred releases all packet ownership carried by an event without
+// running user callbacks. It is safe for cleanup code to call on any event,
+// including malformed events that contain both Packet and Packets.
+func (e Event) ReleaseDeferred() PacketReleaseCallbacks {
+	var callbacks PacketReleaseCallbacks
+	deferred, _ := e.Packet.ReleaseDeferred()
+	callbacks.Append(deferred)
+	for _, packet := range e.Packets {
+		deferred, _ = packet.ReleaseDeferred()
+		callbacks.Append(deferred)
+	}
+	return callbacks
+}
+
+// Release releases all packet ownership carried by an event.
+func (e Event) Release() { e.ReleaseDeferred().Run() }
 
 // Manager owns raw packet transport sessions. Start and Stop are reusable;
 // Close is terminal and must close Events after all producers have exited.

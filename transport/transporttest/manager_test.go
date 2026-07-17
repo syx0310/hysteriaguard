@@ -1338,3 +1338,34 @@ func TestManagerQueuedReleaseCallbackCanClose(t *testing.T) {
 		t.Fatalf("recursive Close from queued callback: %v", err)
 	}
 }
+
+func TestManagerInjectEventFailureReleasesWholePacketBatch(t *testing.T) {
+	manager := NewManager(Options{})
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var releases [3]atomic.Int32
+	packets := make([]*transport.Packet, len(releases))
+	for index := range packets {
+		callbackIndex := index
+		buffer := make([]byte, transport.PacketHeadroom+1)
+		packet, err := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() { releases[callbackIndex].Add(1) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		packets[index] = packet
+	}
+	if manager.InjectEvent(transport.Event{
+		Type: transport.EventPacketBatch, Packet: packets[0], Packets: []*transport.Packet{packets[0], packets[1], packets[2]},
+	}) {
+		t.Fatal("closed manager accepted packet batch event")
+	}
+	for index := range packets {
+		if !packets[index].Released() {
+			t.Fatalf("packet %d retained ownership", index)
+		}
+		if got := releases[index].Load(); got != 1 {
+			t.Fatalf("packet %d release callback ran %d times, want 1", index, got)
+		}
+	}
+}

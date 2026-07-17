@@ -1112,10 +1112,7 @@ func (m *Manager) emitContext(ctx context.Context, event transport.Event) bool {
 	case <-ctx.Done():
 	case <-m.closed:
 	}
-	if event.Packet != nil {
-		callbacks, _ := event.Packet.ReleaseDeferred()
-		m.submitCallbacks(callbacks)
-	}
+	m.submitCallbacks(event.ReleaseDeferred())
 	return false
 }
 

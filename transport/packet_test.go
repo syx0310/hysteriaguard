@@ -66,6 +66,42 @@ func TestPacketReleaseDeferredSeparatesOwnershipAndCallback(t *testing.T) {
 	}
 }
 
+func TestEventReleaseDeferredHandlesMalformedDuplicateOwnership(t *testing.T) {
+	var firstReleases, secondReleases atomic.Int32
+	first, err := NewPacket(make([]byte, PacketHeadroom+1), PacketHeadroom, 1, func() { firstReleases.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewPacket(make([]byte, PacketHeadroom+1), PacketHeadroom, 1, func() { secondReleases.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := Event{
+		Type:    EventPacketBatch,
+		Packet:  first,
+		Packets: []*Packet{first, second, first, nil},
+	}
+
+	callbacks := event.ReleaseDeferred()
+	if !first.Released() || !second.Released() {
+		t.Fatal("event did not release every unique packet")
+	}
+	if got := callbacks.Len(); got != 2 {
+		t.Fatalf("deferred callbacks = %d, want 2", got)
+	}
+	if firstReleases.Load() != 0 || secondReleases.Load() != 0 {
+		t.Fatal("event release ran a user callback synchronously")
+	}
+	callbacks.Run()
+	callbacks.Run()
+	if got := firstReleases.Load(); got != 1 {
+		t.Fatalf("first release callback ran %d times, want 1", got)
+	}
+	if got := secondReleases.Load(); got != 1 {
+		t.Fatalf("second release callback ran %d times, want 1", got)
+	}
+}
+
 func TestPacketReleaseDeferredReclaimsPoolStorageBeforeUserCallback(t *testing.T) {
 	var reclaims, releases atomic.Int32
 	packet, err := newPacket(

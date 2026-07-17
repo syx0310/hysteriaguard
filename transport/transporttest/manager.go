@@ -152,8 +152,8 @@ func (m *Manager) emitAcquired(event transport.Event) bool {
 	m.eventMu.Lock()
 	emitted := m.emitAcquiredLocked(context.Background(), event)
 	var callbacks transport.PacketReleaseCallbacks
-	if !emitted && event.Packet != nil {
-		callbacks, _ = event.Packet.ReleaseDeferred()
+	if !emitted {
+		callbacks = event.ReleaseDeferred()
 	}
 	m.producers.Done()
 	m.eventMu.Unlock()
@@ -182,9 +182,7 @@ func (m *Manager) emitAcquiredLocked(ctx context.Context, event transport.Event)
 
 func (m *Manager) emit(event transport.Event) bool {
 	if !m.acquireProducer() {
-		if event.Packet != nil {
-			event.Packet.Release()
-		}
+		event.Release()
 		return false
 	}
 	return m.emitAcquired(event)
@@ -515,10 +513,7 @@ func (m *Manager) stopLocked(emitDown bool) lifecycleCompletion {
 func (m *Manager) emitBestEffort(event transport.Event, allowDuringClose bool) (bool, transport.PacketReleaseCallbacks) {
 	m.mu.Lock()
 	if m.terminal || m.closing && !allowDuringClose {
-		var callbacks transport.PacketReleaseCallbacks
-		if event.Packet != nil {
-			callbacks, _ = event.Packet.ReleaseDeferred()
-		}
+		callbacks := event.ReleaseDeferred()
 		m.mu.Unlock()
 		return false, callbacks
 	}
@@ -540,8 +535,8 @@ func (m *Manager) emitBestEffort(event transport.Event, allowDuringClose bool) (
 		}
 	}
 	var callbacks transport.PacketReleaseCallbacks
-	if !emitted && event.Packet != nil {
-		callbacks, _ = event.Packet.ReleaseDeferred()
+	if !emitted {
+		callbacks = event.ReleaseDeferred()
 	}
 	m.producers.Done()
 	return emitted, callbacks
@@ -882,5 +877,5 @@ func (m *Manager) Generation(id transport.PeerID) (uint64, bool) {
 	return peer.generation, true
 }
 
-// InjectEvent is a test hook. It obeys normal EventPacket ownership rules.
+// InjectEvent is a test hook. It obeys normal packet event ownership rules.
 func (m *Manager) InjectEvent(event transport.Event) bool { return m.emit(event) }

@@ -656,28 +656,59 @@ func (a *activeSession) receivePackets() {
 }
 
 func (a *activeSession) dispatchPackets() {
+	var packets [transport.MaxTUNBatchSize]*transport.Packet
+	batchSize := 1
+	if a.run != nil && a.run.device.TUNBatchSize > 0 && a.run.device.TUNBatchSize <= len(packets) {
+		batchSize = a.run.device.TUNBatchSize
+	}
 	for {
-		packet, ok := a.rxQueue.Dequeue(a.ctx)
-		if !ok {
+		count := a.rxQueue.DequeueBatch(a.ctx, packets[:batchSize])
+		if count == 0 {
 			return
 		}
-		if !a.current() {
-			callbacks, _ := packet.ReleaseDeferred()
-			a.manager.submitCallbacks(callbacks)
-			continue
+		if !a.dispatchPacketBatch(packets[:count]) {
+			clear(packets[:count])
+			return
 		}
-		if a.manager.emitContext(a.ctx, transport.Event{
-			PeerID:        a.peer.id,
-			RunGeneration: a.run.device.RunGeneration,
-			Incarnation:   a.incarnation,
-			Generation:    a.generation,
-			Type:          transport.EventPacket,
-			Packet:        packet,
-		}) {
-			a.peer.metrics.rxPackets.Add(1)
-			a.peer.metrics.rxBytes.Add(uint64(packet.Len()))
+		clear(packets[:count])
+	}
+}
+
+// dispatchPacketBatch consumes packets and transfers them to one event only
+// when this session remains current. False means event publication failed.
+func (a *activeSession) dispatchPacketBatch(packets []*transport.Packet) bool {
+	if len(packets) == 0 {
+		return true
+	}
+	if !a.current() {
+		a.manager.submitCallbacks((transport.Event{Packets: packets}).ReleaseDeferred())
+		return true
+	}
+	event := transport.Event{
+		PeerID:        a.peer.id,
+		RunGeneration: a.run.device.RunGeneration,
+		Incarnation:   a.incarnation,
+		Generation:    a.generation,
+	}
+	var bytes uint64
+	for _, packet := range packets {
+		if packet != nil {
+			bytes += uint64(packet.Len())
 		}
 	}
+	if len(packets) == 1 {
+		event.Type = transport.EventPacket
+		event.Packet = packets[0]
+	} else {
+		event.Type = transport.EventPacketBatch
+		event.Packets = append([]*transport.Packet(nil), packets...)
+	}
+	if !a.manager.emitContext(a.ctx, event) {
+		return false
+	}
+	a.peer.metrics.rxPackets.Add(uint64(len(packets)))
+	a.peer.metrics.rxBytes.Add(bytes)
+	return true
 }
 
 func (a *activeSession) receiveCapsules() {

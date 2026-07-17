@@ -72,12 +72,13 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 		t.Fatal("running listener did not expose its address")
 	}
 	earlyReceived := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
-		return event.PeerID == stack.clientPeerID && event.Type == transport.EventPacket
+		return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
 	})
-	if !bytes.Equal(earlyReceived.Packet.Bytes(), earlyPacket) {
-		t.Fatalf("early packet = %x, want %x", earlyReceived.Packet.Bytes(), earlyPacket)
+	earlyReceivedPacket := managerSingleEventPacket(t, earlyReceived)
+	if !bytes.Equal(earlyReceivedPacket.Bytes(), earlyPacket) {
+		t.Fatalf("early packet = %x, want %x", earlyReceivedPacket.Bytes(), earlyPacket)
 	}
-	earlyReceived.Packet.Release()
+	earlyReceived.Release()
 
 	clientToServer := managerIPv4Packet([4]byte{10, 0, 0, 1}, [4]byte{10, 1, 0, 1}, bytes.Repeat([]byte{0x41}, 44))
 	clientReleased := make(chan struct{})
@@ -86,12 +87,13 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	}
 	managerAwaitSignal(t, clientReleased, "client packet ownership release")
 	received := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
-		return event.PeerID == stack.clientPeerID && event.Type == transport.EventPacket
+		return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
 	})
-	if !bytes.Equal(received.Packet.Bytes(), clientToServer) {
-		t.Fatalf("server packet = %x, want %x", received.Packet.Bytes(), clientToServer)
+	receivedPacket := managerSingleEventPacket(t, received)
+	if !bytes.Equal(receivedPacket.Bytes(), clientToServer) {
+		t.Fatalf("server packet = %x, want %x", receivedPacket.Bytes(), clientToServer)
 	}
-	received.Packet.Release()
+	received.Release()
 
 	serverToClient := managerIPv4Packet([4]byte{10, 1, 0, 1}, [4]byte{10, 0, 0, 1}, bytes.Repeat([]byte{0x42}, 28))
 	serverReleased := make(chan struct{})
@@ -100,12 +102,13 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	}
 	managerAwaitSignal(t, serverReleased, "server packet ownership release")
 	received = managerWaitEvent(t, stack.client, func(event transport.Event) bool {
-		return event.PeerID == stack.serverPeerID && event.Type == transport.EventPacket
+		return event.PeerID == stack.serverPeerID && managerEventIsPacket(event)
 	})
-	if !bytes.Equal(received.Packet.Bytes(), serverToClient) {
-		t.Fatalf("client packet = %x, want %x", received.Packet.Bytes(), serverToClient)
+	receivedPacket = managerSingleEventPacket(t, received)
+	if !bytes.Equal(receivedPacket.Bytes(), serverToClient) {
+		t.Fatalf("client packet = %x, want %x", receivedPacket.Bytes(), serverToClient)
 	}
-	received.Packet.Release()
+	received.Release()
 
 	active := managerCurrentActive(t, stack.client, stack.serverPeerID)
 	quarterStreamID := uint64(active.session.StreamID() / 4)
@@ -230,12 +233,13 @@ func TestManagerRunIdentityRejectsStaleSendAndPreservesUpOrderingEndToEnd(t *tes
 		t.Fatalf("reconnected generation = %d, initial %d", reconnected.Generation, initialServerUp.Generation)
 	}
 	received := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
-		return event.PeerID == stack.clientPeerID && event.Type == transport.EventPacket
+		return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
 	})
-	if !bytes.Equal(received.Packet.Bytes(), current) {
-		t.Fatalf("post-restart packet = %x, want %x", received.Packet.Bytes(), current)
+	receivedPacket := managerSingleEventPacket(t, received)
+	if !bytes.Equal(receivedPacket.Bytes(), current) {
+		t.Fatalf("post-restart packet = %x, want %x", receivedPacket.Bytes(), current)
 	}
-	received.Packet.Release()
+	received.Release()
 }
 
 func TestRemovePeerCancelsAndJoinsAcceptedSetup(t *testing.T) {
@@ -579,6 +583,30 @@ func managerPacketFromBytes(t *testing.T, data []byte, release func()) *transpor
 	return packet
 }
 
+func managerEventIsPacket(event transport.Event) bool {
+	return event.Type == transport.EventPacket || event.Type == transport.EventPacketBatch
+}
+
+func managerEventPackets(event transport.Event) []*transport.Packet {
+	if event.Type == transport.EventPacketBatch {
+		return event.Packets
+	}
+	if event.Type == transport.EventPacket && event.Packet != nil {
+		return []*transport.Packet{event.Packet}
+	}
+	return nil
+}
+
+func managerSingleEventPacket(t *testing.T, event transport.Event) *transport.Packet {
+	t.Helper()
+	packets := managerEventPackets(event)
+	if len(packets) != 1 || packets[0] == nil {
+		event.Release()
+		t.Fatalf("packet event contains %d packets", len(packets))
+	}
+	return packets[0]
+}
+
 func managerWaitEvent(t *testing.T, manager *Manager, matches func(transport.Event) bool) transport.Event {
 	t.Helper()
 	deadline := time.NewTimer(10 * time.Second)
@@ -590,17 +618,13 @@ func managerWaitEvent(t *testing.T, manager *Manager, matches func(transport.Eve
 				t.Fatal("manager Events closed while waiting")
 			}
 			if event.PeerID != (transport.PeerID{}) && event.Incarnation == 0 {
-				if event.Packet != nil {
-					event.Packet.Release()
-				}
+				event.Release()
 				t.Fatalf("peer-scoped event %v omitted incarnation", event.Type)
 			}
 			if matches(event) {
 				return event
 			}
-			if event.Packet != nil {
-				event.Packet.Release()
-			}
+			event.Release()
 		case <-deadline.C:
 			t.Fatal("timed out waiting for manager event")
 		}
@@ -618,27 +642,21 @@ func managerWaitUpBeforePacket(t *testing.T, manager *Manager, id transport.Peer
 				t.Fatal("manager Events closed while waiting for SessionUp")
 			}
 			if event.PeerID != (transport.PeerID{}) && event.Incarnation == 0 {
-				if event.Packet != nil {
-					event.Packet.Release()
-				}
+				event.Release()
 				t.Fatalf("peer-scoped event %v omitted incarnation", event.Type)
 			}
 			if event.PeerID != id {
-				if event.Packet != nil {
-					event.Packet.Release()
-				}
+				event.Release()
 				continue
 			}
 			switch event.Type {
 			case transport.EventSessionUp:
 				return event
-			case transport.EventPacket:
-				event.Packet.Release()
+			case transport.EventPacket, transport.EventPacketBatch:
+				event.Release()
 				t.Fatal("packet event overtook its generation's SessionUp event")
 			}
-			if event.Packet != nil {
-				event.Packet.Release()
-			}
+			event.Release()
 		case <-deadline.C:
 			t.Fatal("timed out waiting for ordered SessionUp")
 		}

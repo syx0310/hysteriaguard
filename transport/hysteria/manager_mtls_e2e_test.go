@@ -102,9 +102,7 @@ func TestManagerMTLSUnknownSameCAIdentityFailsBeforeHTTP(t *testing.T) {
 	}
 	select {
 	case event := <-server.Events():
-		if event.Packet != nil {
-			event.Packet.Release()
-		}
+		event.Release()
 		t.Fatalf("unknown certificate produced server event %+v", event)
 	default:
 	}
