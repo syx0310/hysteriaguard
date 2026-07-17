@@ -159,15 +159,29 @@ func TestRuntimeSwitchesMetricsListenerAndJoinsMonitorOnClose(t *testing.T) {
 	manager := newFakeRuntimeManager(resolved)
 	raw := newFakeRuntimeDevice(current.peers)
 	runtime := testRuntime(manager, raw, current)
+	rawMetrics := &testRawMetricsSource{snapshot: device.RawDeviceMetricsSnapshot{InboundQueueAcceptedPackets: 42}}
+	runtime.device = &fakeRuntimeDeviceWithMetrics{fakeRuntimeDevice: raw, metrics: rawMetrics}
 	runtime.metrics = hysteria.NewMetrics()
-	oldServer, err := PrepareMetricsServer("127.0.0.1:0", runtime.metrics, nil)
+	oldServer, err := prepareRuntimeMetricsServer("127.0.0.1:0", runtime.metrics, runtime.device, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	oldServer.Start()
 	runtime.metricsHTTP = oldServer
 	runtime.monitorMetrics(oldServer)
-	nextServer, err := PrepareMetricsServer("127.0.0.1:0", runtime.metrics, nil)
+	oldResponse, err := (&http.Client{Timeout: time.Second}).Get("http://" + oldServer.Addr().String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBody, readErr := io.ReadAll(oldResponse.Body)
+	oldResponse.Body.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(oldBody), "hysteriaguard_raw_inbound_queue_accepted_packets_total 42\n") || rawMetrics.calls.Load() != 1 {
+		t.Fatalf("initial metrics body=%q raw snapshots=%d", oldBody, rawMetrics.calls.Load())
+	}
+	nextServer, err := prepareRuntimeMetricsServer("127.0.0.1:0", runtime.metrics, runtime.device, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,9 +193,16 @@ func TestRuntimeSwitchesMetricsListenerAndJoinsMonitorOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, readErr := io.ReadAll(response.Body)
 	response.Body.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("new metrics status = %d", response.StatusCode)
+	}
+	if !strings.Contains(string(body), "hysteriaguard_raw_inbound_queue_accepted_packets_total 42\n") || rawMetrics.calls.Load() != 2 {
+		t.Fatalf("reloaded metrics body=%q raw snapshots=%d", body, rawMetrics.calls.Load())
 	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
@@ -324,6 +345,15 @@ type fakeRuntimeDevice struct {
 	closeErr    error
 	closeHook   func()
 	closeCalls  int
+}
+
+type fakeRuntimeDeviceWithMetrics struct {
+	*fakeRuntimeDevice
+	metrics *testRawMetricsSource
+}
+
+func (d *fakeRuntimeDeviceWithMetrics) MetricsSnapshot() device.RawDeviceMetricsSnapshot {
+	return d.metrics.MetricsSnapshot()
 }
 
 func newFakeRuntimeDevice(peers PeerCatalog) *fakeRuntimeDevice {

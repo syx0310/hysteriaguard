@@ -43,6 +43,11 @@ type RuntimeDevice interface {
 	Close() error
 }
 
+func prepareRuntimeMetricsServer(address string, metrics *hysteria.Metrics, rawDevice RuntimeDevice, listen ListenFunc) (*MetricsServer, error) {
+	rawMetrics, _ := rawDevice.(RawDeviceMetricsSource)
+	return prepareMetricsServer(address, metricsExporter{transport: metrics, raw: rawMetrics}, listen)
+}
+
 type Dependencies struct {
 	LoadResolved       func(string, config.ResolveOptions) (*config.ResolvedConfig, error)
 	NewManager         func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error)
@@ -253,7 +258,7 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, failWithCleanup(err, rawDevice.Close())
 	}
-	metricsServer, err := PrepareMetricsServer(next.metricsAddress, metrics, b.Dependencies.Listen)
+	metricsServer, err := prepareRuntimeMetricsServer(next.metricsAddress, metrics, rawDevice, b.Dependencies.Listen)
 	if err != nil {
 		return nil, failWithCleanup(err, rawDevice.Close())
 	}
@@ -384,7 +389,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	metricsChanged := next.metricsAddress != r.current.metricsAddress
 	var nextMetrics *MetricsServer
 	if metricsChanged {
-		nextMetrics, err = PrepareMetricsServer(next.metricsAddress, r.metrics, r.builder.Dependencies.Listen)
+		nextMetrics, err = prepareRuntimeMetricsServer(next.metricsAddress, r.metrics, r.device, r.builder.Dependencies.Listen)
 		if err != nil {
 			return err
 		}
