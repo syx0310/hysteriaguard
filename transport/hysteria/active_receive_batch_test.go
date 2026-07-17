@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.zx2c4.com/wireguard/config"
 	"golang.zx2c4.com/wireguard/transport"
 )
 
@@ -59,6 +60,40 @@ func (r *activeBatchReceiver) snapshot() ([]int, [][]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]int(nil), r.requestLens...), r.lastDst
+}
+
+type activeDualReceiver struct {
+	packets     [][]byte
+	next        int
+	singleCalls int
+	batchCalls  int
+	closeCalls  int
+}
+
+func (r *activeDualReceiver) ReceivePacketBorrowed(context.Context) ([]byte, error) {
+	r.singleCalls++
+	if r.next == len(r.packets) {
+		return nil, io.EOF
+	}
+	packet := r.packets[r.next]
+	r.next++
+	return packet, nil
+}
+
+func (r *activeDualReceiver) ReceivePacketsBorrowedBatch(_ context.Context, dst [][]byte) (int, error) {
+	r.batchCalls++
+	if r.next == len(r.packets) {
+		return 0, io.EOF
+	}
+	count := min(len(dst), len(r.packets)-r.next)
+	copy(dst[:count], r.packets[r.next:r.next+count])
+	r.next += count
+	return count, nil
+}
+
+func (r *activeDualReceiver) Close() error {
+	r.closeCalls++
+	return nil
 }
 
 func newActiveReceiveBatchFixture(
@@ -173,6 +208,88 @@ func TestActiveSessionReceivePacketsUsesConfiguredBatchAndCopiesBeforeNextReceiv
 		if got := packet.Bytes()[packet.Len()-1]; got != want {
 			t.Fatalf("queued packet %d identity = %d, want %d", index, got, want)
 		}
+	}
+}
+
+func TestActiveSessionReceivePacketsPreservesSingleBorrowedPath(t *testing.T) {
+	receiver := &activeDualReceiver{packets: [][]byte{activeReceivePacket(1, 64)}}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 1, 128, 128, 128, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+
+	active.receivePackets()
+	if receiver.singleCalls != 2 || receiver.batchCalls != 0 || receiver.closeCalls != 1 {
+		t.Fatalf("receiver single=%d batch=%d close=%d, want 2/0/1", receiver.singleCalls, receiver.batchCalls, receiver.closeCalls)
+	}
+	packets := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	defer releaseActiveReceivePackets(packets)
+	if got := packets[0].Bytes()[0]; got != 1 {
+		t.Fatalf("single-path packet identity = %d, want 1", got)
+	}
+}
+
+func TestActiveSessionReceivePacketsBatchOnlyInjectionFallsBackAtSizeOne(t *testing.T) {
+	receiver := &activeBatchReceiver{steps: []activeReceiveStep{{
+		packets: [][]byte{activeReceivePacket(1, 64)},
+		err:     io.EOF,
+	}}}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 1, 128, 128, 128, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+
+	active.receivePackets()
+	requestLens, _ := receiver.snapshot()
+	if fmt.Sprint(requestLens) != "[1]" || receiver.closeCalls.Load() != 1 {
+		t.Fatalf("batch-only requests=%v close=%d, want [1]/1", requestLens, receiver.closeCalls.Load())
+	}
+	packets := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	releaseActiveReceivePackets(packets)
+}
+
+func TestActiveSessionReceiveBatchBoundedByQueueBackingCapacity(t *testing.T) {
+	receiver := new(activeBatchReceiver)
+	active, cancel := newActiveReceiveBatchFixture(
+		t,
+		receiver,
+		transport.MaxTUNBatchSize,
+		transport.MaxInnerPacketSize,
+		transport.MaxInnerPacketSize,
+		transport.MaxInnerPacketSize,
+		0,
+	)
+	defer cancel()
+	defer active.rxQueue.Close()
+
+	if got := active.receivePacketBatchSize(); got != 1 {
+		t.Fatalf("maximum-peer receive batch = %d, want 1", got)
+	}
+	perSessionTransient := int64(active.receivePacketBatchSize() * active.run.pool.MaxPacketSize())
+	aggregateTransient := int64(config.MaxPeers) * perSessionTransient
+	if aggregateTransient != int64(maximumAggregateSessionInboundQueueBytes) {
+		t.Fatalf("aggregate receive copy bound = %d, want queue budget %d", aggregateTransient, maximumAggregateSessionInboundQueueBytes)
+	}
+	// At MaxPeers the not-yet-enqueued copies are bounded by the process-wide
+	// queue budget. Even with every RX queue full, resident plus transient pool
+	// backings are therefore bounded by twice that budget (511.99 MiB).
+	aggregateResidentAndTransient := int64(maximumAggregateSessionInboundQueueBytes) + aggregateTransient
+	if want := int64(2 * maximumAggregateSessionInboundQueueBytes); aggregateResidentAndTransient != want {
+		t.Fatalf("aggregate resident plus receive copy bound = %d, want %d", aggregateResidentAndTransient, want)
+	}
+	if got := active.rxQueue.MaxBytes(); got != transport.MaxInnerPacketSize {
+		t.Fatalf("RX queue capacity = %d, want %d", got, transport.MaxInnerPacketSize)
+	}
+
+	// A mismatched synthetic queue is still allowed one receive so the worker
+	// can make progress and account the queue's packet-too-large rejection.
+	tooSmall, err := transport.NewPacketQueue(transport.MaxInnerPacketSize - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active.rxQueue.Close()
+	active.rxQueue = tooSmall
+	defer tooSmall.Close()
+	if got := active.receivePacketBatchSize(); got != 1 {
+		t.Fatalf("sub-backing queue receive batch = %d, want 1", got)
 	}
 }
 
@@ -414,67 +531,96 @@ func TestActiveSessionReceiveBatchRunsEvictionCallbackOutsideQueueLock(t *testin
 	releaseActiveReceivePackets(packets)
 }
 
-type activeReceiveBenchmarkReceiver struct {
-	packet []byte
-	count  int
+type activeReceiveBenchmarkSource struct {
+	packet      []byte
+	remaining   int
+	batchSize   int
+	singleCalls int
+	batchCalls  int
+	closeCalls  int
 }
 
-func (r *activeReceiveBenchmarkReceiver) ReceivePacketsBorrowedBatch(_ context.Context, dst [][]byte) (int, error) {
-	count := min(r.count, len(dst))
+func (r *activeReceiveBenchmarkSource) ReceivePacketBorrowed(context.Context) ([]byte, error) {
+	r.singleCalls++
+	if r.remaining == 0 {
+		return nil, io.EOF
+	}
+	r.remaining--
+	return r.packet, nil
+}
+
+func (r *activeReceiveBenchmarkSource) ReceivePacketsBorrowedBatch(_ context.Context, dst [][]byte) (int, error) {
+	r.batchCalls++
+	if r.remaining == 0 {
+		return 0, io.EOF
+	}
+	count := min(r.remaining, r.batchSize, len(dst))
 	for index := range dst[:count] {
 		dst[index] = r.packet
 	}
+	r.remaining -= count
 	return count, nil
 }
 
-func (*activeReceiveBenchmarkReceiver) Close() error { return nil }
+func (r *activeReceiveBenchmarkSource) Close() error {
+	r.closeCalls++
+	return nil
+}
 
-func benchmarkActiveSessionReceivePackets(b *testing.B, packetCount int, nativeBatch bool) {
-	receiver := &activeReceiveBenchmarkReceiver{packet: activeReceivePacket(1, 1200), count: packetCount}
-	active, cancel := newActiveReceiveBatchFixture(b, receiver, packetCount, transport.MaxTUNBatchSize*1280, 1280, 1280, 0)
-	b.Cleanup(func() {
-		cancel()
-		active.rxQueue.Close()
-	})
-	var borrowed [transport.MaxTUNBatchSize][]byte
-	var scratch [transport.MaxTUNBatchSize]*transport.Packet
-	var dequeued [transport.MaxTUNBatchSize]*transport.Packet
+type activeReceiveBenchmarkBatchOnly struct {
+	source *activeReceiveBenchmarkSource
+}
+
+func (r activeReceiveBenchmarkBatchOnly) ReceivePacketsBorrowedBatch(ctx context.Context, dst [][]byte) (int, error) {
+	return r.source.ReceivePacketsBorrowedBatch(ctx, dst)
+}
+
+func (r activeReceiveBenchmarkBatchOnly) Close() error { return r.source.Close() }
+
+func benchmarkActiveSessionReceivePackets(b *testing.B, batchSize int, single bool) {
+	source := &activeReceiveBenchmarkSource{
+		packet:    activeReceivePacket(1, 1200),
+		remaining: b.N,
+		batchSize: batchSize,
+	}
+	var receiver packetBatchReceiver = source
+	if !single {
+		receiver = activeReceiveBenchmarkBatchOnly{source: source}
+	}
+	active, cancel := newActiveReceiveBatchFixture(b, receiver, batchSize, batchSize*1280, 1280, 1280, 0)
 	b.ReportAllocs()
-	b.SetBytes(int64(packetCount * 1200))
-	b.ReportMetric(float64(packetCount), "packets/op")
+	b.SetBytes(1200)
+	b.ReportMetric(float64(batchSize), "configured_batch")
 	b.ResetTimer()
-	for range b.N {
-		if nativeBatch {
-			if !active.receivePacketBatch(receiver, borrowed[:packetCount], scratch[:packetCount]) {
-				b.Fatal("native batch receive stopped")
-			}
-		} else {
-			for range packetCount {
-				if !active.receivePacketBatch(receiver, borrowed[:1], scratch[:1]) {
-					b.Fatal("sequential receive stopped")
-				}
-			}
-		}
-		if got := active.rxQueue.TryDequeueBatch(dequeued[:packetCount]); got != packetCount {
-			b.Fatalf("dequeued %d packets, want %d", got, packetCount)
-		}
-		for index, packet := range dequeued[:packetCount] {
-			packet.Release()
-			dequeued[index] = nil
-		}
+	active.receivePackets()
+	b.StopTimer()
+	cancel()
+	active.rxQueue.Close()
+	if source.remaining != 0 || source.closeCalls != 1 {
+		b.Fatalf("receiver remaining=%d close=%d", source.remaining, source.closeCalls)
+	}
+	if single && (source.singleCalls != b.N+1 || source.batchCalls != 0) {
+		b.Fatalf("single calls=%d batch calls=%d, want %d/0", source.singleCalls, source.batchCalls, b.N+1)
+	}
+	if !single && (source.singleCalls != 0 || source.batchCalls == 0) {
+		b.Fatalf("batch single calls=%d batch calls=%d", source.singleCalls, source.batchCalls)
 	}
 }
 
 func BenchmarkActiveSessionReceivePackets(b *testing.B) {
-	for _, packetCount := range []int{1, 16, 32} {
-		b.Run(fmt.Sprintf("sequential/packets-%d", packetCount), func(b *testing.B) {
-			benchmarkActiveSessionReceivePackets(b, packetCount, false)
-		})
-		b.Run(fmt.Sprintf("batch/packets-%d", packetCount), func(b *testing.B) {
-			benchmarkActiveSessionReceivePackets(b, packetCount, true)
+	b.Run("single", func(b *testing.B) {
+		benchmarkActiveSessionReceivePackets(b, 1, true)
+	})
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(fmt.Sprintf("batch-%d", batchSize), func(b *testing.B) {
+			benchmarkActiveSessionReceivePackets(b, batchSize, false)
 		})
 	}
 }
 
 var _ packetBatchReceiver = (*activeBatchReceiver)(nil)
-var _ packetBatchReceiver = (*activeReceiveBenchmarkReceiver)(nil)
+var _ packetBatchReceiver = (*activeDualReceiver)(nil)
+var _ packetBorrowedReceiver = (*activeDualReceiver)(nil)
+var _ packetBatchReceiver = (*activeReceiveBenchmarkSource)(nil)
+var _ packetBorrowedReceiver = (*activeReceiveBenchmarkSource)(nil)
+var _ packetBatchReceiver = activeReceiveBenchmarkBatchOnly{}

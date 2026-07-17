@@ -50,6 +50,10 @@ type packetBatchReceiver interface {
 	Close() error
 }
 
+type packetBorrowedReceiver interface {
+	ReceivePacketBorrowed(context.Context) ([]byte, error)
+}
+
 type activeSession struct {
 	manager  *Manager
 	run      *managerRun
@@ -639,13 +643,70 @@ func (a *activeSession) receivePackets() {
 	if receiver == nil {
 		return
 	}
+	batchSize := a.receivePacketBatchSize()
+	if batchSize == 1 {
+		if single, ok := receiver.(packetBorrowedReceiver); ok {
+			a.receivePacketsSingle(receiver, single)
+			return
+		}
+	}
 	var borrowed [transport.MaxTUNBatchSize][]byte
 	var packets [transport.MaxTUNBatchSize]*transport.Packet
-	batchSize := 1
-	if a.run != nil && a.run.device.TUNBatchSize > 0 && a.run.device.TUNBatchSize <= len(borrowed) {
-		batchSize = a.run.device.TUNBatchSize
-	}
 	for a.receivePacketBatch(receiver, borrowed[:batchSize], packets[:batchSize]) {
+	}
+}
+
+func (a *activeSession) receivePacketBatchSize() int {
+	batchSize := 1
+	if a.run == nil || a.run.device.TUNBatchSize <= 1 || a.run.device.TUNBatchSize > transport.MaxTUNBatchSize ||
+		a.run.pool == nil || a.rxQueue == nil {
+		return batchSize
+	}
+	batchSize = a.run.device.TUNBatchSize
+	packetCost := a.run.pool.MaxPacketSize()
+	queueBatch := a.rxQueue.MaxBytes() / packetCost
+	if queueBatch < 1 {
+		queueBatch = 1
+	}
+	if batchSize > queueBatch {
+		batchSize = queueBatch
+	}
+	return batchSize
+}
+
+// receivePacketsSingle preserves the original one-datagram receive path. In
+// particular it avoids Session's batch receive machinery when the device
+// requested one packet or the queue can retain only one pool backing.
+func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receiver packetBorrowedReceiver) {
+	for {
+		data, err := receiver.ReceivePacketBorrowed(a.ctx)
+		if err != nil {
+			if a.ctx.Err() == nil {
+				_ = closer.Close()
+			}
+			return
+		}
+		if len(data) > int(a.innerMTU.Load()) || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
+			data = nil
+			a.peer.metrics.quicDrops.Add(1)
+			continue
+		}
+		packet, err := a.run.pool.Copy(data)
+		data = nil
+		if err != nil {
+			a.peer.metrics.quicDrops.Add(1)
+			continue
+		}
+		result, releases := a.rxQueue.EnqueueDeferred(packet)
+		callbacks := releases.ReleaseDeferred()
+		if result.DroppedPackets != 0 {
+			a.peer.metrics.rxQueueDrops.Add(uint64(result.DroppedPackets))
+			a.peer.metrics.rxQueueDropBytes.Add(uint64(result.DroppedBytes))
+		}
+		a.manager.submitCallbacks(callbacks)
+		if !result.Accepted {
+			return
+		}
 	}
 }
 

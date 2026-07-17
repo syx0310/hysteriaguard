@@ -144,6 +144,14 @@ func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
 	}, nil
 }
 
+// MaxBytes returns the immutable backing-storage capacity enforced by q.
+func (q *PacketQueue) MaxBytes() int {
+	if q == nil {
+		return 0
+	}
+	return q.maxBytes
+}
+
 // publishSnapshotLocked packs the bounded packet count and byte occupancy into
 // one atomic word. The overflow marker preserves correctness for theoretical
 // queues above the packed range by making readers fall back to the queue lock.
