@@ -23,6 +23,7 @@ const (
 	MaxInnerPacketSize = 65535
 
 	DefaultPeerQueueBytes = 4 << 20
+	MaxTUNBatchSize       = 128
 
 	// MaxQueuedPackets independently bounds per-packet headroom, Packet objects,
 	// and queue nodes that are not represented by AccountedSize.
@@ -101,6 +102,27 @@ type SendResult struct {
 }
 
 func (r SendResult) Accepted() bool { return r.Status == SendAccepted }
+
+// BatchSendResult aggregates one peer and SendIdentity batch. AcceptedPackets
+// counts inputs admitted at their enqueue point; DroppedPackets may also include
+// older queued packets evicted while admitting the batch.
+type BatchSendResult struct {
+	Status          SendStatus
+	AcceptedPackets int
+	DroppedPackets  int
+	DroppedBytes    int
+	Err             error
+}
+
+func (r BatchSendResult) Accepted() bool { return r.AcceptedPackets != 0 }
+
+// BatchSender is an optional Manager fast path. SendBatch always transfers
+// ownership of every live packet, including rejected packets. Nil and already
+// released entries contain no transferable ownership. The packets slice itself
+// is borrowed only for the duration of the call.
+type BatchSender interface {
+	SendBatch(PeerID, SendIdentity, []*Packet) BatchSendResult
+}
 
 type EventType uint8
 

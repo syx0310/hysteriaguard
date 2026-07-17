@@ -54,6 +54,144 @@ func managerSendCurrent(manager *Manager, id transport.PeerID, packet *transport
 	return manager.Send(id, managerCurrentSendIdentity(manager, id), packet)
 }
 
+func managerAwaitAtomicCount(t *testing.T, count *atomic.Int32, want int32, description string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if count.Load() == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("%s = %d, want %d", description, count.Load(), want)
+}
+
+func managerBatchFixture(t *testing.T, start bool) (*Manager, transport.PeerID, transport.SendIdentity) {
+	t.Helper()
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{err: errors.New("offline")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: resolved.Peers()[0].QueueBytes(), Incarnation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if start {
+		if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 16, RunGeneration: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return manager, peerID, managerCurrentSendIdentity(manager, peerID)
+}
+
+func TestManagerSendBatchAdmissionAndOwnership(t *testing.T) {
+	t.Run("accepted", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, true)
+		var released atomic.Int32
+		packets := make([]*transport.Packet, 16)
+		for index := range packets {
+			packets[index] = managerTrackedPacket(t, 64, func() { released.Add(1) })
+		}
+		result := manager.SendBatch(peerID, identity, packets)
+		if result.Status != transport.SendAccepted || result.AcceptedPackets != len(packets) || result.DroppedPackets != 0 {
+			t.Fatalf("accepted batch result = %+v", result)
+		}
+		peer := manager.peers[peerID]
+		if queued, _, _, _ := peer.queue.Stats(); queued != len(packets) {
+			t.Fatalf("queued packets = %d, want %d", queued, len(packets))
+		}
+		if err := manager.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		managerAwaitAtomicCount(t, &released, int32(len(packets)), "accepted batch releases")
+	})
+
+	t.Run("mixed nil released and live", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, true)
+		alreadyReleased := managerTrackedPacket(t, 32, nil)
+		alreadyReleased.Release()
+		liveReleased := make(chan struct{})
+		live := managerTrackedPacket(t, 64, func() { close(liveReleased) })
+		result := manager.SendBatch(peerID, identity, []*transport.Packet{nil, alreadyReleased, live})
+		if result.Status != transport.SendAccepted || result.AcceptedPackets != 1 || result.DroppedPackets != 1 || result.DroppedBytes != 32 {
+			t.Fatalf("mixed batch result = %+v", result)
+		}
+		if err := manager.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		managerAwaitSignal(t, liveReleased, "mixed batch live release")
+	})
+
+	t.Run("entries without ownership", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, true)
+		released := managerTrackedPacket(t, 32, nil)
+		released.Release()
+		result := manager.SendBatch(peerID, identity, []*transport.Packet{nil, released})
+		if result.Status != transport.SendDroppedReleased || !errors.Is(result.Err, transport.ErrPacketReleased) || result.DroppedPackets != 1 || result.DroppedBytes != 32 {
+			t.Fatalf("released-only batch result = %+v", result)
+		}
+		result = manager.SendBatch(peerID, identity, []*transport.Packet{nil, nil})
+		if result.Status != transport.SendDroppedQueueFull || !errors.Is(result.Err, transport.ErrNilPacket) || result.DroppedPackets != 0 {
+			t.Fatalf("nil-only batch result = %+v", result)
+		}
+	})
+
+	t.Run("queue packet too large", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, true)
+		peer := manager.peers[peerID]
+		if _, err := peer.queue.SetMaxBytes(1); err != nil {
+			t.Fatal(err)
+		}
+		released := make(chan struct{})
+		result := manager.SendBatch(peerID, identity, []*transport.Packet{managerTrackedPacket(t, 64, func() { close(released) })})
+		if result.Status != transport.SendDroppedQueueFull || result.AcceptedPackets != 0 || result.DroppedPackets != 1 || result.DroppedBytes != 64 {
+			t.Fatalf("oversize batch result = %+v", result)
+		}
+		managerAwaitSignal(t, released, "oversize batch release")
+		snapshot := peer.metrics.snapshot(peerID)
+		if snapshot.TxQueueDrops != 1 || snapshot.TxQueueDropBytes != 64 {
+			t.Fatalf("oversize batch metrics = drops %d bytes %d", snapshot.TxQueueDrops, snapshot.TxQueueDropBytes)
+		}
+	})
+
+	t.Run("stale identity", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, true)
+		identity.Incarnation++
+		var released atomic.Int32
+		packets := []*transport.Packet{
+			managerTrackedPacket(t, 40, func() { released.Add(1) }),
+			managerTrackedPacket(t, 60, func() { released.Add(1) }),
+		}
+		result := manager.SendBatch(peerID, identity, packets)
+		if result.Status != transport.SendDroppedStaleIdentity || !errors.Is(result.Err, transport.ErrStaleIdentity) || result.DroppedPackets != 2 || result.DroppedBytes != 100 {
+			t.Fatalf("stale batch result = %+v", result)
+		}
+		managerAwaitAtomicCount(t, &released, 2, "stale batch releases")
+	})
+
+	t.Run("not running", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, false)
+		released := make(chan struct{})
+		result := manager.SendBatch(peerID, identity, []*transport.Packet{managerTrackedPacket(t, 64, func() { close(released) })})
+		if result.Status != transport.SendDroppedNotRunning || !errors.Is(result.Err, transport.ErrNotRunning) || result.DroppedPackets != 1 {
+			t.Fatalf("not-running batch result = %+v", result)
+		}
+		managerAwaitSignal(t, released, "not-running batch release")
+	})
+}
+
+func TestManagerRejectsOversizedTUNBatchHint(t *testing.T) {
+	err := validateDeviceConfig(transport.DeviceConfig{
+		MaxInnerPacketSize: 1280,
+		TUNBatchSize:       transport.MaxTUNBatchSize + 1,
+		RunGeneration:      1,
+	})
+	if !errors.Is(err, ErrInvalidManagerConfig) {
+		t.Fatalf("oversized TUN batch error = %v", err)
+	}
+}
+
 func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	resolved, peerID := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{err: errors.New("offline")}})

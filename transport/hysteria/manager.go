@@ -269,6 +269,7 @@ type Manager struct {
 }
 
 var _ transport.Manager = (*Manager)(nil)
+var _ transport.BatchSender = (*Manager)(nil)
 
 func NewManager(resolved *config.ResolvedConfig, options Options) (*Manager, error) {
 	preparedOptions, err := normalizeManagerOptions(options)
@@ -563,7 +564,7 @@ func samePrefixSet(first, second []netip.Prefix) bool {
 }
 
 func validateDeviceConfig(device transport.DeviceConfig) error {
-	if device.RunGeneration == 0 || device.TUNBatchSize <= 0 ||
+	if device.RunGeneration == 0 || device.TUNBatchSize <= 0 || device.TUNBatchSize > transport.MaxTUNBatchSize ||
 		device.MaxInnerPacketSize < pmtu.MinimumIPv6InnerMTU || device.MaxInnerPacketSize > transport.MaxInnerPacketSize {
 		return fmt.Errorf("%w: invalid device run configuration", ErrInvalidManagerConfig)
 	}
@@ -988,12 +989,125 @@ func (m *Manager) Send(id transport.PeerID, identity transport.SendIdentity, pac
 	return transport.SendResult{Status: transport.SendAccepted, DroppedPackets: result.DroppedPackets, DroppedBytes: result.DroppedBytes}
 }
 
+func (m *Manager) SendBatch(id transport.PeerID, identity transport.SendIdentity, packets []*transport.Packet) transport.BatchSendResult {
+	if len(packets) == 0 {
+		return transport.BatchSendResult{Status: transport.SendAccepted}
+	}
+	livePackets := 0
+	releasedPackets := 0
+	releasedBytes := 0
+	for _, packet := range packets {
+		if packet == nil {
+			continue
+		}
+		if packet.Released() {
+			releasedPackets++
+			releasedBytes += packet.Len()
+			continue
+		}
+		livePackets++
+	}
+	if livePackets == 0 {
+		if releasedPackets != 0 {
+			return transport.BatchSendResult{Status: transport.SendDroppedReleased, DroppedPackets: releasedPackets, DroppedBytes: releasedBytes, Err: transport.ErrPacketReleased}
+		}
+		return transport.BatchSendResult{Status: transport.SendDroppedQueueFull, Err: transport.ErrNilPacket}
+	}
+
+	m.mu.Lock()
+	if m.closing || m.terminal {
+		callbacks, droppedPackets, droppedBytes := releaseBatchDeferred(packets)
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.BatchSendResult{Status: transport.SendDroppedClosed, DroppedPackets: droppedPackets, DroppedBytes: droppedBytes, Err: transport.ErrClosed}
+	}
+	if !m.running || m.run == nil {
+		callbacks, droppedPackets, droppedBytes := releaseBatchDeferred(packets)
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.BatchSendResult{Status: transport.SendDroppedNotRunning, DroppedPackets: droppedPackets, DroppedBytes: droppedBytes, Err: transport.ErrNotRunning}
+	}
+	peer := m.peers[id]
+	if peer == nil {
+		callbacks, droppedPackets, droppedBytes := releaseBatchDeferred(packets)
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.BatchSendResult{Status: transport.SendDroppedUnknownPeer, DroppedPackets: droppedPackets, DroppedBytes: droppedBytes, Err: transport.ErrUnknownPeer}
+	}
+	peer.mu.Lock()
+	incarnation := peer.config.Incarnation
+	peer.mu.Unlock()
+	if identity.RunGeneration != m.run.device.RunGeneration || identity.Incarnation != incarnation {
+		callbacks, droppedPackets, droppedBytes := releaseBatchDeferred(packets)
+		m.mu.Unlock()
+		m.submitCallbacks(callbacks)
+		return transport.BatchSendResult{Status: transport.SendDroppedStaleIdentity, DroppedPackets: droppedPackets, DroppedBytes: droppedBytes, Err: transport.ErrStaleIdentity}
+	}
+
+	epoch := m.run.epoch
+	epoch.inFlight.Add(1)
+	queueResult, releases := peer.queue.EnqueueBatchDeferred(packets)
+	callbacks := releases.ReleaseDeferred()
+	m.recordTXBatchQueueDrops(peer.metrics, queueResult)
+	if queueResult.AcceptedPackets != 0 || queueResult.Oldest.Packets != 0 {
+		m.updateQueueGauge(peer)
+	}
+	epoch.inFlight.Done()
+	m.mu.Unlock()
+	m.submitCallbacks(callbacks)
+
+	result := transport.BatchSendResult{
+		AcceptedPackets: queueResult.AcceptedPackets,
+		DroppedPackets:  queueResult.Dropped.Packets,
+		DroppedBytes:    queueResult.Dropped.Bytes,
+	}
+	switch {
+	case queueResult.AcceptedPackets != 0:
+		result.Status = transport.SendAccepted
+	case queueResult.AlreadyReleased.Packets != 0 && queueResult.AlreadyReleased.Packets == queueResult.Dropped.Packets:
+		result.Status = transport.SendDroppedReleased
+		result.Err = transport.ErrPacketReleased
+	case queueResult.NilPackets == len(packets):
+		result.Status = transport.SendDroppedQueueFull
+		result.Err = transport.ErrNilPacket
+	default:
+		result.Status = transport.SendDroppedQueueFull
+	}
+	return result
+}
+
+func releaseBatchDeferred(packets []*transport.Packet) (callbacks transport.PacketReleaseCallbacks, droppedPackets, droppedBytes int) {
+	for _, packet := range packets {
+		if packet == nil {
+			continue
+		}
+		droppedPackets++
+		droppedBytes += packet.Len()
+		deferred, _ := packet.ReleaseDeferred()
+		callbacks.Append(deferred)
+	}
+	return callbacks, droppedPackets, droppedBytes
+}
+
 func (m *Manager) recordTXQueueDrops(metrics *PeerMetrics, result transport.EnqueueResult) {
 	if metrics == nil || result.DroppedPackets == 0 {
 		return
 	}
 	metrics.txQueueDrops.Add(uint64(result.DroppedPackets))
 	metrics.txQueueDropBytes.Add(uint64(result.DroppedBytes))
+}
+
+func (m *Manager) recordTXBatchQueueDrops(metrics *PeerMetrics, result transport.BatchEnqueueResult) {
+	if metrics == nil {
+		return
+	}
+	droppedPackets := result.Oldest.Packets + result.PacketTooLarge.Packets + result.Closed.Packets
+	if droppedPackets == 0 {
+		return
+	}
+	droppedBytes := result.Oldest.Bytes + result.PacketTooLarge.Bytes + result.Closed.Bytes
+	metrics.txQueueDrops.Add(uint64(droppedPackets))
+	metrics.txQueueDropBytes.Add(uint64(droppedBytes))
 }
 
 func (m *Manager) updateQueueGauge(peer *managedPeer) {

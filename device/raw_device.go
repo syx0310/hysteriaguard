@@ -82,6 +82,41 @@ type rawOutboundSnapshot struct {
 	innerMTU          int
 }
 
+type rawOutboundPacketBatch struct {
+	sender   transport.BatchSender
+	peerID   transport.PeerID
+	identity transport.SendIdentity
+	packets  []*transport.Packet
+}
+
+func newRawOutboundPacketBatch(manager transport.Manager, capacity int) rawOutboundPacketBatch {
+	sender, _ := manager.(transport.BatchSender)
+	return rawOutboundPacketBatch{sender: sender, packets: make([]*transport.Packet, 0, capacity)}
+}
+
+func (b *rawOutboundPacketBatch) send(peerID transport.PeerID, identity transport.SendIdentity, packet *transport.Packet) {
+	if b.sender == nil {
+		return
+	}
+	if len(b.packets) != 0 && (b.peerID != peerID || b.identity != identity) {
+		b.flush()
+	}
+	if len(b.packets) == 0 {
+		b.peerID = peerID
+		b.identity = identity
+	}
+	b.packets = append(b.packets, packet)
+}
+
+func (b *rawOutboundPacketBatch) flush() {
+	if b.sender == nil || len(b.packets) == 0 {
+		return
+	}
+	b.sender.SendBatch(b.peerID, b.identity, b.packets)
+	clear(b.packets)
+	b.packets = b.packets[:0]
+}
+
 // RawDevice routes complete IP packets between TUN and a transport.Manager.
 // It starts no Noise, handshake, encryption, or decryption workers.
 type RawDevice struct {
@@ -245,6 +280,21 @@ func (w *rawWorker) finish() {
 
 func (w *rawWorker) submitCallbacks(callbacks transport.PacketReleaseCallbacks) bool {
 	accepted, initiateClose := w.device.submitCallbacks(callbacks)
+	return w.finishCallbackSubmission(accepted, initiateClose)
+}
+
+// submitTUNCallbacks releases resident read slots before a callback-overflow
+// self-close can unregister this worker and publish RawDevice completion.
+func (w *rawWorker) submitTUNCallbacks(callbacks transport.PacketReleaseCallbacks, batch *rawTUNReadBatch) bool {
+	accepted, initiateClose := w.device.submitCallbacks(callbacks)
+	if initiateClose {
+		residentCallbacks := batch.releaseDeferred()
+		_, _ = w.device.submitCallbacks(residentCallbacks)
+	}
+	return w.finishCallbackSubmission(accepted, initiateClose)
+}
+
+func (w *rawWorker) finishCallbackSubmission(accepted, initiateClose bool) bool {
 	if initiateClose {
 		w.unregister()
 		_ = w.device.Close()
@@ -358,6 +408,9 @@ func (d *RawDevice) BatchSize() int {
 	batch := d.tun.BatchSize()
 	if batch < 1 {
 		return 1
+	}
+	if batch > transport.MaxTUNBatchSize {
+		return transport.MaxTUNBatchSize
 	}
 	return batch
 }
@@ -717,6 +770,7 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 	defer worker.finish()
 	batchSize := d.BatchSize()
 	batch := newRawTUNReadBatch(batchSize)
+	outbound := newRawOutboundPacketBatch(d.transport, batchSize)
 	defer func() {
 		worker.submitCallbacks(batch.releaseDeferred())
 	}()
@@ -767,9 +821,14 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 				))
 				continue
 			}
-			d.transport.Send(snapshot.peerID, snapshot.identity, packet)
+			if outbound.sender != nil {
+				outbound.send(snapshot.peerID, snapshot.identity, packet)
+			} else {
+				d.transport.Send(snapshot.peerID, snapshot.identity, packet)
+			}
 		}
-		if !worker.submitCallbacks(callbacks) {
+		outbound.flush()
+		if !worker.submitTUNCallbacks(callbacks, batch) {
 			return
 		}
 		if readErr != nil {
