@@ -54,6 +54,10 @@ func (e metricsExporter) WritePrometheus(writer io.Writer) error {
 	if writer == nil {
 		return errors.New("write metrics: nil writer")
 	}
+	var rawSnapshot device.RawDeviceMetricsSnapshot
+	if e.raw != nil {
+		rawSnapshot = e.raw.MetricsSnapshot()
+	}
 	strictWriter := strictMetricsWriter{Writer: writer}
 	if err := e.transport.WritePrometheus(strictWriter); err != nil {
 		return err
@@ -61,7 +65,7 @@ func (e metricsExporter) WritePrometheus(writer io.Writer) error {
 	if e.raw == nil {
 		return nil
 	}
-	return writeRawDevicePrometheus(strictWriter, e.raw.MetricsSnapshot())
+	return writeRawDevicePrometheus(strictWriter, rawSnapshot)
 }
 
 func writeRawDevicePrometheus(writer io.Writer, snapshot device.RawDeviceMetricsSnapshot) error {

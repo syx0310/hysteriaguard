@@ -50,6 +50,34 @@ func (shortMetricWriter) Write(data []byte) (int, error) {
 	return max(len(data)-1, 0), nil
 }
 
+type atomicRawMetricsSource struct {
+	value    *atomic.Uint64
+	captured chan struct{}
+	calls    atomic.Int64
+}
+
+func (s *atomicRawMetricsSource) MetricsSnapshot() device.RawDeviceMetricsSnapshot {
+	s.calls.Add(1)
+	snapshot := device.RawDeviceMetricsSnapshot{TUNConsumedPackets: s.value.Load()}
+	close(s.captured)
+	return snapshot
+}
+
+type blockingFirstMetricWriter struct {
+	bytes.Buffer
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingFirstMetricWriter) Write(data []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	return w.Buffer.Write(data)
+}
+
 func TestMetricsServerOnlyExposesBoundedMetricsEndpoint(t *testing.T) {
 	server, err := PrepareMetricsServer("127.0.0.1:0", hysteria.NewMetrics(), nil)
 	if err != nil {
@@ -199,7 +227,7 @@ func TestRawMetricsWriterFailuresPropagate(t *testing.T) {
 	}
 	shortSource := &testRawMetricsSource{}
 	shortErr := (metricsExporter{transport: hysteria.NewMetrics(), raw: shortSource}).WritePrometheus(shortMetricWriter{})
-	if !errors.Is(shortErr, io.ErrShortWrite) || shortSource.calls.Load() != 0 {
+	if !errors.Is(shortErr, io.ErrShortWrite) || shortSource.calls.Load() != 1 {
 		t.Fatalf("combined short write error=%v raw snapshots=%d", shortErr, shortSource.calls.Load())
 	}
 	if err := (metricsExporter{transport: hysteria.NewMetrics()}).WritePrometheus(shortMetricWriter{}); !errors.Is(err, io.ErrShortWrite) {
@@ -214,6 +242,46 @@ func TestRawMetricsWriterFailuresPropagate(t *testing.T) {
 	err := (metricsExporter{transport: hysteria.NewMetrics(), raw: source}).WritePrometheus(writer)
 	if !errors.Is(err, injected) || source.calls.Load() != 1 {
 		t.Fatalf("combined metrics error=%v raw snapshots=%d", err, source.calls.Load())
+	}
+}
+
+func TestMetricsExporterCapturesRawBeforeTransportWrite(t *testing.T) {
+	var value atomic.Uint64
+	value.Store(1)
+	source := &atomicRawMetricsSource{
+		value:    &value,
+		captured: make(chan struct{}),
+	}
+	release := make(chan struct{})
+	writer := &blockingFirstMetricWriter{
+		started: make(chan struct{}),
+		release: release,
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- (metricsExporter{transport: hysteria.NewMetrics(), raw: source}).WritePrometheus(writer)
+	}()
+
+	<-writer.started
+	select {
+	case <-source.captured:
+	default:
+		close(release)
+		t.Fatal("transport write started before raw metrics were captured")
+	}
+	value.Store(2)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if source.calls.Load() != 1 {
+		t.Fatalf("raw snapshot calls = %d, want 1", source.calls.Load())
+	}
+	if !strings.Contains(writer.String(), "hysteriaguard_raw_tun_consumed_packets_total 1\n") {
+		t.Fatalf("raw output did not use the snapshot captured before transport write:\n%s", writer.String())
+	}
+	if strings.Contains(writer.String(), "hysteriaguard_raw_tun_consumed_packets_total 2\n") {
+		t.Fatalf("raw output used an update made during transport write:\n%s", writer.String())
 	}
 }
 
