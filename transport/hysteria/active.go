@@ -45,12 +45,18 @@ type packetBatchSession interface {
 	Close() error
 }
 
+type packetBatchReceiver interface {
+	ReceivePacketsBorrowedBatch(context.Context, [][]byte) (int, error)
+	Close() error
+}
+
 type activeSession struct {
 	manager  *Manager
 	run      *managerRun
 	peer     *managedPeer
 	session  *session.Session
 	outbound packetBatchSession
+	inbound  packetBatchReceiver
 	spec     config.ResolvedPeer
 	server   bool
 
@@ -223,6 +229,7 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		peer:        peer,
 		session:     connected,
 		outbound:    connected,
+		inbound:     connected,
 		spec:        spec,
 		server:      server,
 		incarnation: incarnation,
@@ -625,34 +632,83 @@ func (a *activeSession) emitOutboundTooLarge(packet *transport.Packet, mtu int, 
 }
 
 func (a *activeSession) receivePackets() {
-	for {
-		data, err := a.session.ReceivePacketBorrowed(a.ctx)
-		if err != nil {
-			if a.ctx.Err() == nil {
-				_ = a.session.Close()
-			}
-			return
+	receiver := a.inbound
+	if receiver == nil {
+		receiver = a.session
+	}
+	if receiver == nil {
+		return
+	}
+	var borrowed [transport.MaxTUNBatchSize][]byte
+	var packets [transport.MaxTUNBatchSize]*transport.Packet
+	batchSize := 1
+	if a.run != nil && a.run.device.TUNBatchSize > 0 && a.run.device.TUNBatchSize <= len(borrowed) {
+		batchSize = a.run.device.TUNBatchSize
+	}
+	for a.receivePacketBatch(receiver, borrowed[:batchSize], packets[:batchSize]) {
+	}
+}
+
+// receivePacketBatch finishes every borrowed-buffer copy before the next
+// receive call and transfers all valid packets to rxQueue under one queue lock.
+func (a *activeSession) receivePacketBatch(receiver packetBatchReceiver, borrowed [][]byte, packets []*transport.Packet) bool {
+	if receiver == nil || len(borrowed) == 0 || len(packets) < len(borrowed) {
+		return false
+	}
+	received, receiveErr := receiver.ReceivePacketsBorrowedBatch(a.ctx, borrowed)
+	if received < 0 || received > len(borrowed) {
+		invalidCount := received
+		if received < 0 {
+			received = 0
+		} else {
+			received = len(borrowed)
 		}
+		if receiveErr == nil {
+			receiveErr = fmt.Errorf("packet batch receiver returned %d of %d packets", invalidCount, len(borrowed))
+		}
+	}
+
+	accepted := 0
+	quicDrops := 0
+	for _, data := range borrowed[:received] {
 		if len(data) > int(a.innerMTU.Load()) || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
-			a.peer.metrics.quicDrops.Add(1)
+			quicDrops++
 			continue
 		}
 		packet, err := a.run.pool.Copy(data)
 		if err != nil {
-			a.peer.metrics.quicDrops.Add(1)
+			quicDrops++
 			continue
 		}
-		result, releases := a.rxQueue.EnqueueDeferred(packet)
-		callbacks := releases.ReleaseDeferred()
-		if result.DroppedPackets != 0 {
-			a.peer.metrics.rxQueueDrops.Add(uint64(result.DroppedPackets))
-			a.peer.metrics.rxQueueDropBytes.Add(uint64(result.DroppedBytes))
-		}
-		a.manager.submitCallbacks(callbacks)
-		if !result.Accepted {
-			return
-		}
+		packets[accepted] = packet
+		accepted++
 	}
+	// The Session contract permits its next receive to recycle every returned
+	// backing buffer, so don't retain even rejected borrowed slices across calls.
+	clear(borrowed)
+	if quicDrops != 0 {
+		a.peer.metrics.quicDrops.Add(uint64(quicDrops))
+	}
+
+	queueClosed := false
+	if accepted != 0 {
+		result, releases := a.rxQueue.EnqueueBatchDeferred(packets[:accepted])
+		callbacks := releases.ReleaseDeferred()
+		clear(packets[:accepted])
+		if result.Dropped.Packets != 0 {
+			a.peer.metrics.rxQueueDrops.Add(uint64(result.Dropped.Packets))
+			a.peer.metrics.rxQueueDropBytes.Add(uint64(result.Dropped.Bytes))
+		}
+		queueClosed = result.Closed.Packets != 0
+		a.manager.submitCallbacks(callbacks)
+	}
+	if receiveErr != nil {
+		if a.ctx.Err() == nil {
+			_ = receiver.Close()
+		}
+		return false
+	}
+	return !queueClosed
 }
 
 func (a *activeSession) dispatchPackets() {
