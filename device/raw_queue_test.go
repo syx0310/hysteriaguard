@@ -38,23 +38,23 @@ func TestRawInboundQueueAccountsFullPoolBackingForTinyPackets(t *testing.T) {
 	} else {
 		callbacks.Run()
 	}
-	if mutation, callbacks := queue.enqueueDeferred(rawInboundPacket{packet: second}); mutation.AcceptedPackets != 1 {
-		t.Fatal("second tiny packet was rejected")
+	if mutation, callbacks := queue.enqueueDeferred(rawInboundPacket{packet: second}); mutation.AcceptedPackets != 0 || mutation.TailDropped.Packets != 1 {
+		t.Fatalf("second tiny packet mutation = %+v", mutation)
 	} else {
 		callbacks.Run()
 	}
-	if !first.Released() {
-		t.Fatal("second full-backing packet did not evict the first")
+	if first.Released() || !second.Released() {
+		t.Fatal("queue full did not preserve the resident and release the new tail")
 	}
 	queuedPackets, queuedBytes, _, _, _ := queue.stats()
 	if queuedBytes != 1500 || queuedPackets != 1 {
 		t.Fatalf("queue retains %d bytes in %d packets, want 1500 bytes in 1 packet", queuedBytes, queuedPackets)
 	}
 	item, ok := queue.tryDequeue()
-	if !ok || item.packet != second {
-		t.Fatal("queue did not retain the second packet")
+	if !ok || item.packet != first {
+		t.Fatal("queue did not retain the first packet")
 	}
-	second.Release()
+	first.Release()
 
 	tooSmall, err := newRawInboundQueue(1499)
 	if err != nil {
@@ -172,12 +172,12 @@ func TestRawInboundQueueBoundsPacketCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutation, callbacks := queue.enqueueDeferred(rawInboundPacket{packet: newest})
-	if mutation.AcceptedPackets != 1 || mutation.Evicted.Packets != 1 || mutation.Evicted.Bytes != 0 || callbacks.Len() != 1 {
+	if mutation.AcceptedPackets != 0 || mutation.TailDropped.Packets != 1 || mutation.TailDropped.Bytes != 0 || callbacks.Len() != 1 {
 		t.Fatalf("count-bound enqueue mutation=%+v callbacks=%d", mutation, callbacks.Len())
 	}
 	callbacks.Run()
 	if releases.Load() != 1 {
-		t.Fatalf("count-bound eviction callbacks=%d, want 1", releases.Load())
+		t.Fatalf("count-bound tail callbacks=%d, want 1", releases.Load())
 	}
 	queuedPackets, queuedBytes, highWaterPackets, _, _ := queue.stats()
 	if queuedBytes != transport.MaxQueuedPackets || queuedPackets != transport.MaxQueuedPackets {
@@ -223,39 +223,39 @@ func TestRawInboundQueueBatchMutationFIFOAndSignal(t *testing.T) {
 		{packet: oversize},
 		{packet: fourth},
 	})
-	if mutation.AcceptedPackets != 2 || mutation.AcceptedBytes != 4 ||
+	if mutation.AcceptedPackets != 0 || mutation.AcceptedBytes != 0 ||
 		mutation.DroppedPackets != 3 || mutation.DroppedBytes != 9 ||
-		mutation.Evicted != (RawQueueDropStats{Packets: 2, Bytes: 4}) ||
-		mutation.Oversize != (RawQueueDropStats{Packets: 1, Bytes: 5}) ||
+		mutation.TailDropped != (RawQueueDropStats{Packets: 3, Bytes: 9}) ||
+		mutation.Oversize.Packets != 0 ||
 		mutation.Rejected != (RawQueueDropStats{Packets: 1, Bytes: 1}) ||
 		mutation.CurrentPackets != 2 || mutation.CurrentBytes != 4 ||
 		mutation.HighWaterPackets != 2 || mutation.HighWaterBytes != 4 || callbacks.Len() != 3 {
 		t.Fatalf("batch mutation=%+v callbacks=%d", mutation, callbacks.Len())
 	}
 	callbacks.Run()
-	for index, want := range []int32{1, 1, 0, 1, 1, 0} {
+	for index, want := range []int32{0, 0, 1, 1, 1, 1} {
 		if got := releases[index].Load(); got != want {
 			t.Fatalf("release %d = %d, want %d", index, got, want)
 		}
 	}
 
 	dequeued := make([]rawInboundPacket, 2)
-	if got := queue.tryDequeueBatch(dequeued[:1]); got != 1 || dequeued[0].packet != third {
+	if got := queue.tryDequeueBatch(dequeued[:1]); got != 1 || dequeued[0].packet != first {
 		t.Fatalf("first batch dequeue = %d, packet=%p", got, dequeued[0].packet)
 	}
 	if got := len(queue.notify); got != 1 {
 		t.Fatalf("non-empty dequeue changed notification count to %d", got)
 	}
-	if got := queue.tryDequeueBatch(dequeued[1:]); got != 1 || dequeued[1].packet != fourth {
+	if got := queue.tryDequeueBatch(dequeued[1:]); got != 1 || dequeued[1].packet != second {
 		t.Fatalf("second batch dequeue = %d, packet=%p", got, dequeued[1].packet)
 	}
 	if got := len(queue.notify); got != 0 {
 		t.Fatalf("empty dequeue retained notification count %d", got)
 	}
-	third.Release()
-	fourth.Release()
-	if releases[2].Load() != 1 || releases[5].Load() != 1 {
-		t.Fatalf("dequeued packet releases = %d, %d", releases[2].Load(), releases[5].Load())
+	first.Release()
+	second.Release()
+	if releases[0].Load() != 1 || releases[1].Load() != 1 {
+		t.Fatalf("dequeued packet releases = %d, %d", releases[0].Load(), releases[1].Load())
 	}
 
 	if mutation := queue.close(); mutation.DroppedPackets != 0 {
@@ -269,6 +269,37 @@ func TestRawInboundQueueBatchMutationFIFOAndSignal(t *testing.T) {
 	callbacks.Run()
 	if got := releases[0].Load(); got != 2 {
 		t.Fatalf("closed input release count = %d, want 2", got)
+	}
+}
+
+func TestRawInboundQueueBatchCapacityFailureRejectsOtherwiseFittingSuffix(t *testing.T) {
+	queue, err := newRawInboundQueue(6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releases [3]atomic.Int32
+	items := []rawInboundPacket{
+		{packet: newRawReleasePacket(t, make([]byte, 2), 0, func() { releases[0].Add(1) })},
+		{packet: newRawReleasePacket(t, make([]byte, 5), 0, func() { releases[1].Add(1) })},
+		{packet: newRawReleasePacket(t, make([]byte, 1), 0, func() { releases[2].Add(1) })},
+	}
+	mutation, callbacks := queue.enqueueBatchDeferred(items)
+	if mutation.AcceptedPackets != 1 || mutation.AcceptedBytes != 2 ||
+		mutation.TailDropped != (RawQueueDropStats{Packets: 2, Bytes: 6}) ||
+		mutation.CurrentPackets != 1 || mutation.CurrentBytes != 2 || callbacks.Len() != 2 {
+		t.Fatalf("suffix mutation = %+v, callbacks=%d", mutation, callbacks.Len())
+	}
+	callbacks.Run()
+	resident, ok := queue.tryDequeue()
+	if !ok || resident.packet != items[0].packet {
+		t.Fatal("accepted raw prefix was not retained")
+	}
+	resident.packet.Release()
+	queue.close()
+	for index := range releases {
+		if got := releases[index].Load(); got != 1 {
+			t.Fatalf("packet %d released %d times", index, got)
+		}
 	}
 }
 
@@ -464,10 +495,11 @@ func TestRawInboundQueueConcurrentBatchOwnershipAndMetrics(t *testing.T) {
 	if produced.Load() != want || released.Load() != want {
 		t.Fatalf("ownership produced=%d released=%d consumed=%d want=%d metrics=%+v", produced.Load(), released.Load(), consumed.Load(), want, snapshot)
 	}
-	if snapshot.InboundQueueAcceptedPackets != uint64(want) || snapshot.InboundQueueDroppedPackets+uint64(consumed.Load()) != uint64(want) {
+	if snapshot.InboundQueueAcceptedPackets+snapshot.InboundQueueTailDroppedPackets != uint64(want) ||
+		snapshot.InboundQueueAcceptedPackets != uint64(consumed.Load())+snapshot.InboundQueueLifecyclePackets {
 		t.Fatalf("final accounting = %+v consumed=%d want=%d", snapshot, consumed.Load(), want)
 	}
-	if snapshot.InboundQueueDroppedPackets != snapshot.InboundQueueEvictedPackets+snapshot.InboundQueueOversizePackets+
+	if snapshot.InboundQueueDroppedPackets != snapshot.InboundQueueTailDroppedPackets+snapshot.InboundQueueOversizePackets+
 		snapshot.InboundQueueClosedPackets+snapshot.InboundQueueNotRunningPackets+snapshot.InboundQueueLifecyclePackets {
 		t.Fatalf("final reason accounting = %+v", snapshot)
 	}

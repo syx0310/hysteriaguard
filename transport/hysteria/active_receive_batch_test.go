@@ -288,6 +288,30 @@ func TestActiveSessionReceivePacketsPreservesSingleBorrowedPath(t *testing.T) {
 	}
 }
 
+func TestActiveSessionSingleReceiveContinuesAfterQueueFull(t *testing.T) {
+	receiver := &activeDualReceiver{packets: [][]byte{
+		activeReceivePacket(1, 64),
+		activeReceivePacket(2, 64),
+		activeReceivePacket(3, 64),
+	}}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 1, 64, 64, 64, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+
+	active.receivePackets()
+	if receiver.singleCalls != 4 || receiver.batchCalls != 0 || receiver.closeCalls != 1 {
+		t.Fatalf("receiver single=%d batch=%d close=%d, want 4/0/1", receiver.singleCalls, receiver.batchCalls, receiver.closeCalls)
+	}
+	if got := active.peer.metrics.rxQueueDrops.Load(); got != 2 {
+		t.Fatalf("RX queue drops = %d, want 2", got)
+	}
+	packets := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	defer releaseActiveReceivePackets(packets)
+	if got := packets[0].Bytes()[0]; got != 1 {
+		t.Fatalf("single-path resident identity = %d, want 1", got)
+	}
+}
+
 func TestActiveSessionReceivePacketsBatchOnlyInjectionFallsBackAtSizeOne(t *testing.T) {
 	receiver := &activeBatchReceiver{steps: []activeReceiveStep{{
 		packets: [][]byte{activeReceivePacket(1, 64)},
@@ -411,8 +435,8 @@ func TestActiveSessionReceiveBatchAggregatesQueueOverflow(t *testing.T) {
 	packets := dequeueActiveReceivePackets(t, active.rxQueue, 2)
 	defer releaseActiveReceivePackets(packets)
 	for index, packet := range packets {
-		if got := packet.Bytes()[0]; got != byte(index+3) {
-			t.Fatalf("retained packet %d identity = %d, want %d", index, got, index+3)
+		if got := packet.Bytes()[0]; got != byte(index+1) {
+			t.Fatalf("retained packet %d identity = %d, want %d", index, got, index+1)
 		}
 	}
 }
@@ -580,7 +604,7 @@ func TestActiveSessionReceiveBatchReplacementReleasesCopiedOwnership(t *testing.
 	}
 }
 
-func TestActiveSessionReceiveBatchRunsEvictionCallbackOutsideQueueLock(t *testing.T) {
+func TestActiveSessionReceiveBatchQueueFullPreservesResidentAndContinues(t *testing.T) {
 	receiver := &activeBatchReceiver{steps: []activeReceiveStep{{packets: [][]byte{
 		activeReceivePacket(2, 64),
 	}}}}
@@ -607,18 +631,26 @@ func TestActiveSessionReceiveBatchRunsEvictionCallbackOutsideQueueLock(t *testin
 	select {
 	case keepGoing := <-iterationDone:
 		if !keepGoing {
-			t.Fatal("eviction stopped the receive worker")
+			t.Fatal("queue full stopped the receive worker")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("receive iteration deadlocked in an eviction callback")
+		t.Fatal("receive iteration deadlocked on queue full")
 	}
 	select {
 	case <-callbackDone:
-	case <-time.After(time.Second):
-		t.Fatal("eviction callback did not run")
+		t.Fatal("queue full released the resident packet")
+	default:
 	}
 	packets := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	if packets[0] != resident {
+		t.Fatal("queue full replaced the resident packet")
+	}
 	releaseActiveReceivePackets(packets)
+	select {
+	case <-callbackDone:
+	case <-time.After(time.Second):
+		t.Fatal("resident release callback did not run")
+	}
 }
 
 type activeReceiveBenchmarkSource struct {

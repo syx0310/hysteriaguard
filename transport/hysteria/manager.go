@@ -1096,11 +1096,11 @@ func (m *Manager) recordTXBatchQueueDrops(metrics *PeerMetrics, result transport
 	if metrics == nil {
 		return
 	}
-	droppedPackets := result.Oldest.Packets + result.PacketTooLarge.Packets + result.Closed.Packets
+	droppedPackets := result.Oldest.Packets + result.Tail.Packets + result.PacketTooLarge.Packets + result.Closed.Packets
 	if droppedPackets == 0 {
 		return
 	}
-	droppedBytes := result.Oldest.Bytes + result.PacketTooLarge.Bytes + result.Closed.Bytes
+	droppedBytes := result.Oldest.Bytes + result.Tail.Bytes + result.PacketTooLarge.Bytes + result.Closed.Bytes
 	metrics.txQueueDrops.Add(uint64(droppedPackets))
 	metrics.txQueueDropBytes.Add(uint64(droppedBytes))
 }

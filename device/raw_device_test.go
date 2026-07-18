@@ -2133,11 +2133,11 @@ func TestRawDeviceQueueDropReleaseCallbackMayClose(t *testing.T) {
 	}
 
 	closed := make(chan error, 1)
-	second := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
-		releases[1].Add(1)
+	second := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases[1].Add(1) })
+	third := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
+		releases[2].Add(1)
 		closed <- device.Close()
 	})
-	third := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases[2].Add(1) })
 	injectRawEvent(t, device, manager, transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
 		Type: transport.EventPacket, Packet: second,
@@ -2160,7 +2160,7 @@ func TestRawDeviceQueueDropReleaseCallbackMayClose(t *testing.T) {
 	}
 }
 
-func TestRawDeviceInboundQueueMetricsAccountEvictionAndDrain(t *testing.T) {
+func TestRawDeviceInboundQueueMetricsAccountTailDropAndDrain(t *testing.T) {
 	tunDevice := &blockingWriteTUN{
 		rawTestTUN:   newRawTestTUN(1),
 		writeStarted: make(chan struct{}),
@@ -2190,19 +2190,19 @@ func TestRawDeviceInboundQueueMetricsAccountEvictionAndDrain(t *testing.T) {
 	var snapshot RawDeviceMetricsSnapshot
 	for time.Now().Before(deadline) {
 		snapshot = device.MetricsSnapshot()
-		if snapshot.InboundQueueEvictedPackets == 1 {
+		if snapshot.InboundQueueTailDroppedPackets == 1 {
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if snapshot.InboundQueueAcceptedPackets != 3 || snapshot.InboundQueueAcceptedBytes != uint64(3*len(data)) ||
+	if snapshot.InboundQueueAcceptedPackets != 2 || snapshot.InboundQueueAcceptedBytes != uint64(2*len(data)) ||
 		snapshot.InboundQueueDroppedPackets != 1 || snapshot.InboundQueueDroppedBytes != uint64(len(data)) ||
-		snapshot.InboundQueueEvictedPackets != 1 || snapshot.InboundQueueEvictedBytes != uint64(len(data)) ||
+		snapshot.InboundQueueTailDroppedPackets != 1 || snapshot.InboundQueueTailDroppedBytes != uint64(len(data)) ||
 		snapshot.InboundQueuePackets != 1 || snapshot.InboundQueueBytes != uint64(len(data)) ||
 		snapshot.InboundQueueHighWaterPackets != 1 || snapshot.InboundQueueHighWaterBytes != uint64(len(data)) {
-		t.Fatalf("eviction metrics = %+v", snapshot)
+		t.Fatalf("tail-drop metrics = %+v", snapshot)
 	}
-	waitRawReleaseCount(t, &releases[1], 1)
+	waitRawReleaseCount(t, &releases[2], 1)
 
 	if err := device.Down(); err != nil {
 		t.Fatal(err)
@@ -2213,16 +2213,16 @@ func TestRawDeviceInboundQueueMetricsAccountEvictionAndDrain(t *testing.T) {
 		snapshot.InboundQueueLifecyclePackets != 0 || snapshot.InboundQueuePackets != 0 || snapshot.InboundQueueBytes != 0 {
 		t.Fatalf("drain metrics = %+v", snapshot)
 	}
-	waitRawReleaseCount(t, &releases[2], 1)
+	waitRawReleaseCount(t, &releases[1], 1)
 	if err := device.Close(); err != nil {
 		t.Fatal(err)
 	}
 	waitRawReleaseCount(t, &releases[0], 1)
 	snapshot = device.MetricsSnapshot()
 	if snapshot.TUNConsumedPackets != 0 || snapshot.TUNWriteDroppedPackets != 0 || snapshot.TUNWriteAmbiguousPackets != 1 || snapshot.TUNWriteAmbiguousBytes != uint64(len(data)) ||
-		snapshot.InboundQueueAcceptedPackets != snapshot.InboundQueueDroppedPackets+snapshot.TUNRejectedPackets+
+		snapshot.InboundQueueAcceptedPackets != snapshot.InboundQueueDroppedPackets-snapshot.InboundQueueTailDroppedPackets+snapshot.TUNRejectedPackets+
 			snapshot.TUNWriteDroppedPackets+snapshot.TUNWriteAmbiguousPackets+snapshot.TUNConsumedPackets ||
-		snapshot.InboundQueueAcceptedBytes != snapshot.InboundQueueDroppedBytes+snapshot.TUNRejectedBytes+
+		snapshot.InboundQueueAcceptedBytes != snapshot.InboundQueueDroppedBytes-snapshot.InboundQueueTailDroppedBytes+snapshot.TUNRejectedBytes+
 			snapshot.TUNWriteDroppedBytes+snapshot.TUNWriteAmbiguousBytes+snapshot.TUNConsumedBytes {
 		t.Fatalf("final-stage accounting = %+v", snapshot)
 	}

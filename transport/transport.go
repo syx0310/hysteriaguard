@@ -105,8 +105,8 @@ type SendResult struct {
 func (r SendResult) Accepted() bool { return r.Status == SendAccepted }
 
 // BatchSendResult aggregates one peer and SendIdentity batch. AcceptedPackets
-// counts inputs admitted at their enqueue point; DroppedPackets may also include
-// older queued packets evicted while admitting the batch.
+// counts the input prefix retained by the queue; DroppedPackets reports rejected
+// inputs and never includes older resident packets.
 type BatchSendResult struct {
 	Status          SendStatus
 	AcceptedPackets int

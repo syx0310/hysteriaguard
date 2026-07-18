@@ -49,9 +49,8 @@ type RawQueueDropStats struct {
 	Bytes   int
 }
 
-// RawQueueMutation reports one queue operation. Accepted counts admission at
-// each input's enqueue point, even when a later input in the same batch evicts
-// it. CurrentBytes and HighWaterBytes are immutable Packet storage charges;
+// RawQueueMutation reports one queue operation. Accepted counts inputs retained
+// by the queue. CurrentBytes and HighWaterBytes are immutable Packet storage charges;
 // accepted and dropped byte counters are visible inner payload bytes. Rejected
 // reports inputs with no transferable ownership and is not an ownership drop.
 // NotRunning is a reusable Down drain, Lifecycle is terminal close drain, and
@@ -61,7 +60,7 @@ type RawQueueMutation struct {
 	AcceptedBytes    int
 	DroppedPackets   int
 	DroppedBytes     int
-	Evicted          RawQueueDropStats
+	TailDropped      RawQueueDropStats
 	Oversize         RawQueueDropStats
 	Closed           RawQueueDropStats
 	NotRunning       RawQueueDropStats
@@ -192,16 +191,8 @@ func (q *rawInboundQueue) publishStateLocked() {
 	q.publishedState.Store(packRawQueueState(q.count, q.bytes))
 }
 
-func (q *rawInboundQueue) makeRoomLocked(packetCost int, mutation *RawQueueMutation, callbacks *transport.PacketReleaseCallbacks) {
-	for q.bytes > q.maxBytes-packetCost || q.count >= transport.MaxQueuedPackets {
-		old, ok := q.popFrontLocked()
-		if !ok {
-			break
-		}
-		mutation.addDrop(&mutation.Evicted, 1, old.packet.Len())
-		deferred, _ := old.packet.ReleaseDeferred()
-		callbacks.Append(deferred)
-	}
+func (q *rawInboundQueue) canFitLocked(packetCost int) bool {
+	return q.count < transport.MaxQueuedPackets && packetCost <= q.maxBytes-q.bytes
 }
 
 // enqueue always takes ownership of item.packet when it is live.
@@ -219,9 +210,9 @@ func (q *rawInboundQueue) enqueueDeferred(item rawInboundPacket) (RawQueueMutati
 	return q.enqueueBatchDeferred(items[:])
 }
 
-// enqueueBatchDeferred enqueues items in input order under one queue lock. Its
-// final queue and drop-oldest behavior match sequential enqueueDeferred calls
-// in the absence of interleaved operations.
+// enqueueBatchDeferred enqueues items in input order under one queue lock. Once
+// capacity rejects an input, all later live inputs in the batch are the rejected
+// tail even when one of them would fit by itself.
 func (q *rawInboundQueue) enqueueBatchDeferred(items []rawInboundPacket) (RawQueueMutation, transport.PacketReleaseCallbacks) {
 	var mutation RawQueueMutation
 	if len(items) == 0 {
@@ -234,6 +225,7 @@ func (q *rawInboundQueue) enqueueBatchDeferred(items []rawInboundPacket) (RawQue
 	var callbacks transport.PacketReleaseCallbacks
 	q.mu.Lock()
 	wasEmpty := q.count == 0
+	queueFull := false
 	for _, item := range items {
 		if item.packet == nil {
 			continue
@@ -248,6 +240,12 @@ func (q *rawInboundQueue) enqueueBatchDeferred(items []rawInboundPacket) (RawQue
 			callbacks.Append(deferred)
 			continue
 		}
+		if queueFull {
+			mutation.addDrop(&mutation.TailDropped, 1, item.packet.Len())
+			deferred, _ := item.packet.ReleaseDeferred()
+			callbacks.Append(deferred)
+			continue
+		}
 		packetCost := item.packet.AccountedSize()
 		if packetCost > q.maxBytes {
 			mutation.addDrop(&mutation.Oversize, 1, item.packet.Len())
@@ -255,8 +253,13 @@ func (q *rawInboundQueue) enqueueBatchDeferred(items []rawInboundPacket) (RawQue
 			callbacks.Append(deferred)
 			continue
 		}
-
-		q.makeRoomLocked(packetCost, &mutation, &callbacks)
+		if !q.canFitLocked(packetCost) {
+			queueFull = true
+			mutation.addDrop(&mutation.TailDropped, 1, item.packet.Len())
+			deferred, _ := item.packet.ReleaseDeferred()
+			callbacks.Append(deferred)
+			continue
+		}
 		q.pushBackLocked(item)
 		mutation.AcceptedPackets++
 		mutation.AcceptedBytes += item.packet.Len()

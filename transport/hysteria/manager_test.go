@@ -113,6 +113,36 @@ func TestManagerSendBatchAdmissionAndOwnership(t *testing.T) {
 		managerAwaitAtomicCount(t, &released, int32(len(packets)), "accepted batch releases")
 	})
 
+	t.Run("queue full retains admitted prefix", func(t *testing.T) {
+		manager, peerID, identity := managerBatchFixture(t, true)
+		peer := manager.peers[peerID]
+		if _, err := peer.queue.SetMaxBytes(128); err != nil {
+			t.Fatal(err)
+		}
+		var released atomic.Int32
+		packets := make([]*transport.Packet, 3)
+		for index := range packets {
+			packets[index] = managerTrackedPacket(t, 64, func() { released.Add(1) })
+		}
+		result := manager.SendBatch(peerID, identity, packets)
+		if result.Status != transport.SendAccepted || result.AcceptedPackets != 2 || result.DroppedPackets != 1 || result.DroppedBytes != 64 {
+			t.Fatalf("bounded batch result = %+v", result)
+		}
+		managerAwaitAtomicCount(t, &released, 1, "tail-dropped batch release")
+		queued := make([]*transport.Packet, 2)
+		if count := peer.queue.TryDequeueBatch(queued); count != len(queued) || queued[0] != packets[0] || queued[1] != packets[1] {
+			t.Fatalf("retained prefix count=%d packets=%p/%p", count, queued[0], queued[1])
+		}
+		for _, packet := range queued {
+			packet.Release()
+		}
+		managerAwaitAtomicCount(t, &released, 3, "retained prefix releases")
+		snapshot := peer.metrics.snapshot(peerID)
+		if snapshot.TxQueueDrops != 1 || snapshot.TxQueueDropBytes != 64 {
+			t.Fatalf("bounded batch metrics = drops %d bytes %d", snapshot.TxQueueDrops, snapshot.TxQueueDropBytes)
+		}
+	})
+
 	t.Run("mixed nil released and live", func(t *testing.T) {
 		manager, peerID, identity := managerBatchFixture(t, true)
 		alreadyReleased := managerTrackedPacket(t, 32, nil)
@@ -642,8 +672,8 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result := queue.Enqueue(second); !result.Accepted || result.DroppedPackets != 1 || result.DroppedBytes != 20 {
-		t.Fatalf("second maximum-pool packet did not evict within budget: %+v", result)
+	if result := queue.Enqueue(second); result.Accepted || result.Reason != transport.QueueDropTail || result.DroppedPackets != 1 || result.DroppedBytes != 20 {
+		t.Fatalf("second maximum-pool packet was not tail-dropped within budget: %+v", result)
 	}
 	packets, storage, _, _ := queue.Stats()
 	if packets != 1 || storage != transport.MaxInnerPacketSize {

@@ -1210,7 +1210,7 @@ func TestManagerOversizeReleaseCallbackCanReenterSetMark(t *testing.T) {
 	}
 }
 
-func TestManagerEvictionReleaseCallbackCanReenterSetMark(t *testing.T) {
+func TestManagerQueueFullTailReleaseCallbackCanReenterSetMark(t *testing.T) {
 	manager := NewManager(Options{})
 	id := testPeerID(1)
 	if err := manager.AddPeer(id, transport.PeerConfig{TxQueueBytes: 1}); err != nil {
@@ -1239,27 +1239,28 @@ func TestManagerEvictionReleaseCallbackCanReenterSetMark(t *testing.T) {
 	nextEvent(t, manager)
 	<-dequeueBlocked
 
-	callbackResult := make(chan error, 1)
-	buffer := make([]byte, transport.PacketHeadroom+1)
-	packet, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
-		callbackResult <- manager.SetMark(9)
-	})
+	packet := transport.NewPacketCopy([]byte{1})
 	if result := sendCurrent(manager, id, packet); !result.Accepted() {
 		t.Fatalf("initial Send result = %+v", result)
 	}
 
+	callbackResult := make(chan error, 1)
+	buffer := make([]byte, transport.PacketHeadroom+1)
+	tail, _ := transport.NewPacket(buffer, transport.PacketHeadroom, 1, func() {
+		callbackResult <- manager.SetMark(9)
+	})
 	sent := make(chan transport.SendResult, 1)
-	go func() { sent <- sendCurrent(manager, id, transport.NewPacketCopy([]byte{2})) }()
+	go func() { sent <- sendCurrent(manager, id, tail) }()
 	select {
 	case result := <-sent:
-		if !result.Accepted() || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
-			t.Fatalf("evicting Send result = %+v", result)
+		if result.Accepted() || result.Status != transport.SendDroppedQueueFull || result.DroppedPackets != 1 || result.DroppedBytes != 1 {
+			t.Fatalf("tail-dropped Send result = %+v", result)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("eviction release callback deadlocked while reentering SetMark")
+		t.Fatal("tail release callback deadlocked while reentering SetMark")
 	}
 	if err := <-callbackResult; err != nil {
-		t.Fatalf("SetMark from eviction callback: %v", err)
+		t.Fatalf("SetMark from tail callback: %v", err)
 	}
 	close(allowDequeue)
 	if err := manager.Close(); err != nil {

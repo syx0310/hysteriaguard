@@ -858,6 +858,9 @@ func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receive
 		}
 		a.manager.submitCallbacks(callbacks)
 		if !result.Accepted {
+			if result.Reason == transport.QueueDropTail {
+				continue
+			}
 			return
 		}
 	}

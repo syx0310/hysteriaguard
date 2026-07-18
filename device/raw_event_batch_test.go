@@ -315,14 +315,14 @@ func TestRawDevicePacketBatchCallbacksAreDeferredUntilAfterQueueUnlock(t *testin
 	}
 
 	closed := make(chan error, 1)
-	evicted := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
-		releases[1].Add(1)
+	resident := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases[1].Add(1) })
+	tail := newRawReleasePacket(t, data, transport.PacketHeadroom, func() {
+		releases[2].Add(1)
 		closed <- device.Close()
 	})
-	retained := newRawReleasePacket(t, data, transport.PacketHeadroom, func() { releases[2].Add(1) })
 	if !injectRawEvent(t, device, manager, transport.Event{
 		PeerID: peerID, RunGeneration: 1, Generation: 1,
-		Type: transport.EventPacketBatch, Packets: []*transport.Packet{evicted, retained},
+		Type: transport.EventPacketBatch, Packets: []*transport.Packet{resident, tail},
 	}) {
 		t.Fatal("queue-pressure packet batch was not injected")
 	}
@@ -332,15 +332,15 @@ func TestRawDevicePacketBatchCallbacksAreDeferredUntilAfterQueueUnlock(t *testin
 			t.Fatal(err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("batch eviction callback deadlocked under queue lock")
+		t.Fatal("batch tail-drop callback deadlocked under queue lock")
 	}
 	for index := range releases {
 		waitRawReleaseCount(t, &releases[index], 1)
 	}
 	snapshot := device.MetricsSnapshot()
-	if snapshot.InboundQueueAcceptedPackets != 3 || snapshot.InboundQueueEvictedPackets != 1 ||
+	if snapshot.InboundQueueAcceptedPackets != 2 || snapshot.InboundQueueTailDroppedPackets != 1 ||
 		snapshot.InboundQueueLifecyclePackets != 1 || snapshot.InboundQueueDroppedPackets != 2 {
-		t.Fatalf("batch eviction metrics = %+v", snapshot)
+		t.Fatalf("batch tail-drop metrics = %+v", snapshot)
 	}
 }
 
