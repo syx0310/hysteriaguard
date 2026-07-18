@@ -22,6 +22,13 @@ func testDatagramStats(scale uint64) session.DatagramStats {
 		QUIC: quic.DatagramStats{
 			SendSubmitted:                 1 * scale,
 			SendQueueFullWaitEvents:       2 * scale,
+			PacketsWithDatagrams:          19 * scale,
+			DatagramFramesPacked:          20 * scale,
+			SendCopiedBytes:               21 * scale,
+			SendCopyAllocations:           22 * scale,
+			OwnedSubmitted:                23 * scale,
+			OwnedSerializationReleases:    24 * scale,
+			OwnedAbandonmentReleases:      25 * scale,
 			ReceiveAccepted:               3 * scale,
 			ReceiveQueueOverflowDrops:     4 * scale,
 			ReceiveQueueOverflowDropBytes: 5 * scale,
@@ -50,6 +57,12 @@ func testDatagramStats(scale uint64) session.DatagramStats {
 			ReceiveQueueOverflowDropBytes: 16 * scale,
 			ReceiveQueueClosedDrops:       17 * scale,
 			ReceiveQueueClosedDropBytes:   18 * scale,
+			ReceiveDirectActive:           scale != 0,
+			ReceiveDirectBatches:          26 * scale,
+			ReceiveDirectDatagrams:        27 * scale,
+			ReceiveDirectBytes:            28 * scale,
+			ReceiveDirectClosedDrops:      29 * scale,
+			ReceiveDirectClosedDropBytes:  30 * scale,
 			ReceiveQueueCurrent:           111 * scale,
 			ReceiveQueueCurrentBytes:      112 * scale,
 			ReceiveQueueHighWater:         113 * scale,
@@ -63,6 +76,13 @@ func expectedQUICDatagramCounters(stats session.DatagramStats) QUICDatagramMetri
 	return QUICDatagramMetricsSnapshot{
 		SendSubmitted:                 stats.QUIC.SendSubmitted,
 		SendQueueFullWaitEvents:       stats.QUIC.SendQueueFullWaitEvents,
+		PacketsWithDatagrams:          stats.QUIC.PacketsWithDatagrams,
+		DatagramFramesPacked:          stats.QUIC.DatagramFramesPacked,
+		SendCopiedBytes:               stats.QUIC.SendCopiedBytes,
+		SendCopyAllocations:           stats.QUIC.SendCopyAllocations,
+		OwnedSubmitted:                stats.QUIC.OwnedSubmitted,
+		OwnedSerializationReleases:    stats.QUIC.OwnedSerializationReleases,
+		OwnedAbandonmentReleases:      stats.QUIC.OwnedAbandonmentReleases,
 		ReceiveAccepted:               stats.QUIC.ReceiveAccepted,
 		ReceiveQueueOverflowDrops:     stats.QUIC.ReceiveQueueOverflowDrops,
 		ReceiveQueueOverflowDropBytes: stats.QUIC.ReceiveQueueOverflowDropBytes,
@@ -84,6 +104,11 @@ func expectedHTTP3DatagramCounters(stats session.DatagramStats) HTTP3DatagramMet
 		ReceiveQueueOverflowDropBytes: stats.HTTP3.ReceiveQueueOverflowDropBytes,
 		ReceiveQueueClosedDrops:       stats.HTTP3.ReceiveQueueClosedDrops,
 		ReceiveQueueClosedDropBytes:   stats.HTTP3.ReceiveQueueClosedDropBytes,
+		ReceiveDirectBatches:          stats.HTTP3.ReceiveDirectBatches,
+		ReceiveDirectDatagrams:        stats.HTTP3.ReceiveDirectDatagrams,
+		ReceiveDirectBytes:            stats.HTTP3.ReceiveDirectBytes,
+		ReceiveDirectClosedDrops:      stats.HTTP3.ReceiveDirectClosedDrops,
+		ReceiveDirectClosedDropBytes:  stats.HTTP3.ReceiveDirectClosedDropBytes,
 	}
 }
 
@@ -116,6 +141,7 @@ func assertDatagramSnapshot(t *testing.T, got PeerMetricsSnapshot, counterScale,
 	wantHTTP3 := expectedHTTP3DatagramCounters(wantCounters)
 	wantGauges := testDatagramStats(gaugeScale)
 	wantQUIC.SendQueue, wantQUIC.ReceiveQueue, wantHTTP3.ReceiveQueue = expectedDatagramGauges(wantGauges)
+	wantHTTP3.ReceiveDirectActive = wantGauges.HTTP3.ReceiveDirectActive
 	if got.QUICDatagram != wantQUIC || got.HTTP3Datagram != wantHTTP3 {
 		t.Fatalf("datagram snapshot = QUIC %+v HTTP/3 %+v, want QUIC %+v HTTP/3 %+v", got.QUICDatagram, got.HTTP3Datagram, wantQUIC, wantHTTP3)
 	}
@@ -130,8 +156,12 @@ func TestDatagramMetricTrackerDeltasAndSessionReplacement(t *testing.T) {
 		t.Fatal("first session did not bind gauges")
 	}
 	var first quicSessionMetricTracker
+	first.observeTransport(quic.ConnectionStats{GSOEnabled: true}, peer, firstBinding)
 	first.observeDatagrams(testDatagramStats(1), peer, firstBinding)
 	assertDatagramSnapshot(t, peer.snapshot(id), 1, 1)
+	if snapshot := peer.snapshot(id); !snapshot.GSOEnabled {
+		t.Fatal("DATAGRAM publication cleared the transport gauge")
+	}
 
 	// A torn or out-of-order cumulative snapshot must not subtract counters.
 	first.observeDatagrams(testDatagramStats(0), peer, firstBinding)
@@ -141,16 +171,26 @@ func TestDatagramMetricTrackerDeltasAndSessionReplacement(t *testing.T) {
 
 	secondBinding := metrics.bindPeerDatagramGauges(id, peer)
 	var second quicSessionMetricTracker
+	second.observeTransport(quic.ConnectionStats{GSOEnabled: true}, peer, secondBinding)
 	second.observeDatagrams(testDatagramStats(1), peer, secondBinding)
 	assertDatagramSnapshot(t, peer.snapshot(id), 3, 1)
 
 	// A final old-session sample still contributes its counter delta but can't
 	// publish or clear gauges owned by the replacement session.
-	first.observeDatagrams(testDatagramStats(3), peer, firstBinding)
+	oldFinal := testDatagramStats(3)
+	oldFinal.HTTP3.ReceiveDirectActive = false
+	first.observeTransport(quic.ConnectionStats{}, peer, firstBinding)
+	first.observeDatagrams(oldFinal, peer, firstBinding)
 	peer.datagramGauges.clear(firstBinding)
 	assertDatagramSnapshot(t, peer.snapshot(id), 4, 1)
+	if snapshot := peer.snapshot(id); !snapshot.GSOEnabled {
+		t.Fatal("old session replaced the current GSO gauge")
+	}
 	peer.datagramGauges.clear(secondBinding)
 	assertDatagramSnapshot(t, peer.snapshot(id), 4, 0)
+	if snapshot := peer.snapshot(id); snapshot.GSOEnabled {
+		t.Fatal("retired session left the GSO gauge active")
+	}
 }
 
 func TestQUICMetricSamplerSamplesStartTicksAndEnd(t *testing.T) {
@@ -184,12 +224,19 @@ func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 		}
 	}
 	var tracker quicSessionMetricTracker
+	tracker.observeTransport(quic.ConnectionStats{
+		GSOEnabled: true, UDPSendCalls: 31, UDPGSOSends: 32, UDPGSOSegments: 33,
+	}, overflow, nil)
 	tracker.observeDatagrams(testDatagramStats(1), overflow, nil)
 	snapshot := metrics.Snapshot()
 	if len(snapshot.Peers) != 1 || snapshot.Overflow == nil {
 		t.Fatalf("bounded snapshot = %+v", snapshot)
 	}
 	assertDatagramSnapshot(t, *snapshot.Overflow, 1, 0)
+	if snapshot.Overflow.GSOEnabled || snapshot.Overflow.UDPSendCalls != 31 ||
+		snapshot.Overflow.UDPGSOSends != 32 || snapshot.Overflow.UDPGSOSegments != 33 {
+		t.Fatalf("overflow transport metrics = %+v", snapshot.Overflow)
+	}
 
 	var output bytes.Buffer
 	if err := metrics.WritePrometheus(&output); err != nil {
@@ -238,6 +285,13 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 	wantNames := []string{
 		"hysteriaguard_peer_quic_datagram_send_submitted_total",
 		"hysteriaguard_peer_quic_datagram_send_queue_full_wait_events_total",
+		"hysteriaguard_peer_quic_datagram_packets_with_datagrams_total",
+		"hysteriaguard_peer_quic_datagram_frames_packed_total",
+		"hysteriaguard_peer_quic_datagram_send_copied_bytes_total",
+		"hysteriaguard_peer_quic_datagram_send_copy_allocations_total",
+		"hysteriaguard_peer_quic_datagram_owned_submitted_total",
+		"hysteriaguard_peer_quic_datagram_owned_serialization_releases_total",
+		"hysteriaguard_peer_quic_datagram_owned_abandonment_releases_total",
 		"hysteriaguard_peer_quic_datagram_receive_accepted_total",
 		"hysteriaguard_peer_quic_datagram_receive_queue_overflow_drops_total",
 		"hysteriaguard_peer_quic_datagram_receive_queue_overflow_drop_bytes_total",
@@ -254,6 +308,11 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		"hysteriaguard_peer_http3_datagram_receive_queue_overflow_drop_bytes_total",
 		"hysteriaguard_peer_http3_datagram_receive_queue_closed_drops_total",
 		"hysteriaguard_peer_http3_datagram_receive_queue_closed_drop_bytes_total",
+		"hysteriaguard_peer_http3_datagram_receive_direct_batches_total",
+		"hysteriaguard_peer_http3_datagram_receive_direct_datagrams_total",
+		"hysteriaguard_peer_http3_datagram_receive_direct_bytes_total",
+		"hysteriaguard_peer_http3_datagram_receive_direct_closed_drops_total",
+		"hysteriaguard_peer_http3_datagram_receive_direct_closed_drop_bytes_total",
 		"hysteriaguard_peer_quic_datagram_send_queue_packets",
 		"hysteriaguard_peer_quic_datagram_send_queue_bytes",
 		"hysteriaguard_peer_quic_datagram_send_queue_high_water_packets",
@@ -269,8 +328,16 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		"hysteriaguard_peer_http3_datagram_receive_queue_high_water_packets",
 		"hysteriaguard_peer_http3_datagram_receive_queue_high_water_bytes",
 		"hysteriaguard_peer_http3_datagram_receive_queue_oldest_age_nanoseconds",
+		"hysteriaguard_peer_http3_datagram_receive_direct_active",
 	}
-	wantValues := []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115}
+	wantValues := []uint64{
+		1, 2, 19, 20, 21, 22, 23, 24, 25,
+		3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+		14, 15, 16, 17, 18, 26, 27, 28, 29, 30,
+		101, 102, 103, 104, 105,
+		106, 107, 108, 109, 110,
+		111, 112, 113, 114, 115, 1,
+	}
 	var gotNames []string
 	var gotValues []uint64
 	for _, line := range strings.Split(strings.TrimSpace(first.String()), "\n") {
@@ -293,7 +360,7 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		if gotValues[index] != wantValues[index] {
 			t.Fatalf("metric %s = %d, want %d", gotNames[index], gotValues[index], wantValues[index])
 		}
-		counter := index < 18
+		counter := index < 30
 		if strings.HasSuffix(gotNames[index], "_total") != counter {
 			t.Fatalf("metric kind suffix mismatch: %s", gotNames[index])
 		}

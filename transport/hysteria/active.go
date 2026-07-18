@@ -1066,9 +1066,19 @@ type quicSessionMetricTracker struct {
 	outerRXPackets uint64
 	packetsLost    uint64
 	bytesLost      uint64
+	udpSendCalls   uint64
+	udpGSOSends    uint64
+	udpGSOSegments uint64
 
 	quicDatagramSendSubmitted                  uint64
 	quicDatagramSendQueueFullWaitEvents        uint64
+	quicDatagramPacketsWithDatagrams           uint64
+	quicDatagramFramesPacked                   uint64
+	quicDatagramSendCopiedBytes                uint64
+	quicDatagramSendCopyAllocations            uint64
+	quicDatagramOwnedSubmitted                 uint64
+	quicDatagramOwnedSerializationReleases     uint64
+	quicDatagramOwnedAbandonmentReleases       uint64
 	quicDatagramReceiveAccepted                uint64
 	quicDatagramReceiveQueueOverflowDrops      uint64
 	quicDatagramReceiveQueueOverflowDropBytes  uint64
@@ -1085,28 +1095,24 @@ type quicSessionMetricTracker struct {
 	http3DatagramReceiveQueueOverflowDropBytes uint64
 	http3DatagramReceiveQueueClosedDrops       uint64
 	http3DatagramReceiveQueueClosedDropBytes   uint64
+	http3DatagramReceiveDirectBatches          uint64
+	http3DatagramReceiveDirectDatagrams        uint64
+	http3DatagramReceiveDirectBytes            uint64
+	http3DatagramReceiveDirectClosedDrops      uint64
+	http3DatagramReceiveDirectClosedDropBytes  uint64
 }
 
-func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, metrics *PeerMetrics) {
-	if metrics == nil {
-		return
+func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, metrics *PeerMetrics, gauges *datagramSessionGaugeBinding) {
+	if metrics != nil {
+		observeMetricDelta(stats.BytesSent, &m.outerTXBytes, &metrics.outerTXBytes)
+		observeMetricDelta(stats.PacketsSent, &m.outerTXPackets, &metrics.outerTXPackets)
+		observeMetricDelta(stats.BytesReceived, &m.outerRXBytes, &metrics.outerRXBytes)
+		observeMetricDelta(stats.PacketsReceived, &m.outerRXPackets, &metrics.outerRXPackets)
+		observeMetricDelta(stats.UDPSendCalls, &m.udpSendCalls, &metrics.udpSendCalls)
+		observeMetricDelta(stats.UDPGSOSends, &m.udpGSOSends, &metrics.udpGSOSends)
+		observeMetricDelta(stats.UDPGSOSegments, &m.udpGSOSegments, &metrics.udpGSOSegments)
 	}
-	if stats.BytesSent > m.outerTXBytes {
-		metrics.outerTXBytes.Add(stats.BytesSent - m.outerTXBytes)
-		m.outerTXBytes = stats.BytesSent
-	}
-	if stats.PacketsSent > m.outerTXPackets {
-		metrics.outerTXPackets.Add(stats.PacketsSent - m.outerTXPackets)
-		m.outerTXPackets = stats.PacketsSent
-	}
-	if stats.BytesReceived > m.outerRXBytes {
-		metrics.outerRXBytes.Add(stats.BytesReceived - m.outerRXBytes)
-		m.outerRXBytes = stats.BytesReceived
-	}
-	if stats.PacketsReceived > m.outerRXPackets {
-		metrics.outerRXPackets.Add(stats.PacketsReceived - m.outerRXPackets)
-		m.outerRXPackets = stats.PacketsReceived
-	}
+	gauges.publishTransport(stats)
 }
 
 func (m *quicSessionMetricTracker) observeLoss(packetsLost, bytesLost uint64, metrics *PeerMetrics) {
@@ -1127,6 +1133,13 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.DatagramStats,
 	if metrics != nil {
 		observeMetricDelta(stats.QUIC.SendSubmitted, &m.quicDatagramSendSubmitted, &metrics.quicDatagram.sendSubmitted)
 		observeMetricDelta(stats.QUIC.SendQueueFullWaitEvents, &m.quicDatagramSendQueueFullWaitEvents, &metrics.quicDatagram.sendQueueFullWaitEvents)
+		observeMetricDelta(stats.QUIC.PacketsWithDatagrams, &m.quicDatagramPacketsWithDatagrams, &metrics.quicDatagram.packetsWithDatagrams)
+		observeMetricDelta(stats.QUIC.DatagramFramesPacked, &m.quicDatagramFramesPacked, &metrics.quicDatagram.datagramFramesPacked)
+		observeMetricDelta(stats.QUIC.SendCopiedBytes, &m.quicDatagramSendCopiedBytes, &metrics.quicDatagram.sendCopiedBytes)
+		observeMetricDelta(stats.QUIC.SendCopyAllocations, &m.quicDatagramSendCopyAllocations, &metrics.quicDatagram.sendCopyAllocations)
+		observeMetricDelta(stats.QUIC.OwnedSubmitted, &m.quicDatagramOwnedSubmitted, &metrics.quicDatagram.ownedSubmitted)
+		observeMetricDelta(stats.QUIC.OwnedSerializationReleases, &m.quicDatagramOwnedSerializationReleases, &metrics.quicDatagram.ownedSerializationReleases)
+		observeMetricDelta(stats.QUIC.OwnedAbandonmentReleases, &m.quicDatagramOwnedAbandonmentReleases, &metrics.quicDatagram.ownedAbandonmentReleases)
 		observeMetricDelta(stats.QUIC.ReceiveAccepted, &m.quicDatagramReceiveAccepted, &metrics.quicDatagram.receiveAccepted)
 		observeMetricDelta(stats.QUIC.ReceiveQueueOverflowDrops, &m.quicDatagramReceiveQueueOverflowDrops, &metrics.quicDatagram.receiveQueueOverflowDrops)
 		observeMetricDelta(stats.QUIC.ReceiveQueueOverflowDropBytes, &m.quicDatagramReceiveQueueOverflowDropBytes, &metrics.quicDatagram.receiveQueueOverflowDropBytes)
@@ -1143,6 +1156,11 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.DatagramStats,
 		observeMetricDelta(stats.HTTP3.ReceiveQueueOverflowDropBytes, &m.http3DatagramReceiveQueueOverflowDropBytes, &metrics.http3Datagram.receiveQueueOverflowDropBytes)
 		observeMetricDelta(stats.HTTP3.ReceiveQueueClosedDrops, &m.http3DatagramReceiveQueueClosedDrops, &metrics.http3Datagram.receiveQueueClosedDrops)
 		observeMetricDelta(stats.HTTP3.ReceiveQueueClosedDropBytes, &m.http3DatagramReceiveQueueClosedDropBytes, &metrics.http3Datagram.receiveQueueClosedDropBytes)
+		observeMetricDelta(stats.HTTP3.ReceiveDirectBatches, &m.http3DatagramReceiveDirectBatches, &metrics.http3Datagram.receiveDirectBatches)
+		observeMetricDelta(stats.HTTP3.ReceiveDirectDatagrams, &m.http3DatagramReceiveDirectDatagrams, &metrics.http3Datagram.receiveDirectDatagrams)
+		observeMetricDelta(stats.HTTP3.ReceiveDirectBytes, &m.http3DatagramReceiveDirectBytes, &metrics.http3Datagram.receiveDirectBytes)
+		observeMetricDelta(stats.HTTP3.ReceiveDirectClosedDrops, &m.http3DatagramReceiveDirectClosedDrops, &metrics.http3Datagram.receiveDirectClosedDrops)
+		observeMetricDelta(stats.HTTP3.ReceiveDirectClosedDropBytes, &m.http3DatagramReceiveDirectClosedDropBytes, &metrics.http3Datagram.receiveDirectClosedDropBytes)
 	}
 	gauges.publish(stats)
 }
@@ -1197,7 +1215,7 @@ func (a *activeSession) collectQUICStats() {
 	defer a.peer.metrics.datagramGauges.clear(datagramGauges)
 	sample := func() {
 		stats := a.session.QUICConn().ConnectionStats()
-		tracker.observeTransport(stats, a.peer.metrics)
+		tracker.observeTransport(stats, a.peer.metrics, datagramGauges)
 		tracker.observeDatagrams(a.session.DatagramStats(), a.peer.metrics, datagramGauges)
 		a.peer.metrics.rttNanos.Store(stats.SmoothedRTT.Nanoseconds())
 		if a.controller != nil {

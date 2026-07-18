@@ -823,24 +823,59 @@ func TestSessionCapsuleStateHasCatalogAggregateBound(t *testing.T) {
 
 func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	metrics := new(PeerMetrics)
+	binding := metrics.datagramGauges.bind()
 	var tracker quicSessionMetricTracker
 	first := quic.ConnectionStats{
 		BytesSent: 100, PacketsSent: 10, BytesReceived: 200, PacketsReceived: 20,
-		BytesLost: 30, PacketsLost: 3,
+		BytesLost: 30, PacketsLost: 3, GSOEnabled: true,
+		UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7,
 	}
-	tracker.observeTransport(first, metrics)
+	tracker.observeTransport(first, metrics, binding)
 	tracker.observeLoss(first.PacketsLost, first.BytesLost, metrics)
 	second := quic.ConnectionStats{
 		BytesSent: 90, PacketsSent: 11, BytesReceived: 210, PacketsReceived: 19,
 		BytesLost: 25, PacketsLost: 4,
+		UDPSendCalls: 4, UDPGSOSends: 3, UDPGSOSegments: 9,
 	}
-	tracker.observeTransport(second, metrics)
+	tracker.observeTransport(second, metrics, binding)
 	tracker.observeLoss(second.PacketsLost, second.BytesLost, metrics)
 	snapshot := metrics.snapshot(transport.PeerID{})
 	if snapshot.OuterTXBytes != 100 || snapshot.OuterTXPackets != 11 ||
 		snapshot.OuterRXBytes != 210 || snapshot.OuterRXPackets != 20 ||
-		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 {
+		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 || snapshot.GSOEnabled ||
+		snapshot.UDPSendCalls != 5 || snapshot.UDPGSOSends != 3 || snapshot.UDPGSOSegments != 9 {
 		t.Fatalf("online session counters regressed: tracker=%+v snapshot=%+v", tracker, snapshot)
+	}
+}
+
+func TestQUICSessionMetricTrackerBindsTransportGaugesByGeneration(t *testing.T) {
+	metrics := new(PeerMetrics)
+	oldBinding := metrics.datagramGauges.bind()
+	var oldTracker quicSessionMetricTracker
+	oldTracker.observeTransport(quic.ConnectionStats{
+		GSOEnabled: true, UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7,
+	}, metrics, oldBinding)
+
+	newBinding := metrics.datagramGauges.bind()
+	var newTracker quicSessionMetricTracker
+	newTracker.observeTransport(quic.ConnectionStats{
+		GSOEnabled: true, UDPSendCalls: 1, UDPGSOSends: 1, UDPGSOSegments: 2,
+	}, metrics, newBinding)
+
+	// An old session's final sample contributes only its remaining counter
+	// deltas. Its gauge update and clear cannot affect the replacement binding.
+	oldTracker.observeTransport(quic.ConnectionStats{
+		UDPSendCalls: 6, UDPGSOSends: 4, UDPGSOSegments: 10,
+	}, metrics, oldBinding)
+	metrics.datagramGauges.clear(oldBinding)
+	snapshot := metrics.snapshot(transport.PeerID{})
+	if !snapshot.GSOEnabled || snapshot.UDPSendCalls != 7 || snapshot.UDPGSOSends != 5 || snapshot.UDPGSOSegments != 12 {
+		t.Fatalf("replacement transport metrics = %+v", snapshot)
+	}
+
+	metrics.datagramGauges.clear(newBinding)
+	if snapshot := metrics.snapshot(transport.PeerID{}); snapshot.GSOEnabled {
+		t.Fatalf("retired transport gauge remained active: %+v", snapshot)
 	}
 }
 

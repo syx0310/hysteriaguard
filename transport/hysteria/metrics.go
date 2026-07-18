@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	quic "github.com/apernet/quic-go"
+
 	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/session"
 )
@@ -59,9 +61,11 @@ type datagramQueueGaugeSnapshot struct {
 }
 
 type datagramSessionGaugeSnapshot struct {
-	quicSend     datagramQueueGaugeSnapshot
-	quicReceive  datagramQueueGaugeSnapshot
-	http3Receive datagramQueueGaugeSnapshot
+	quicGSOEnabled           bool
+	quicSend                 datagramQueueGaugeSnapshot
+	quicReceive              datagramQueueGaugeSnapshot
+	http3Receive             datagramQueueGaugeSnapshot
+	http3ReceiveDirectActive bool
 }
 
 type datagramSessionGaugeBinding struct {
@@ -142,9 +146,20 @@ func (b *datagramSessionGaugeBinding) publish(stats session.DatagramStats) {
 			stats.HTTP3.ReceiveQueueHighWaterBytes,
 			stats.HTTP3.ReceiveQueueOldestAge,
 		),
+		http3ReceiveDirectActive: stats.HTTP3.ReceiveDirectActive,
 	}
 	b.mu.Lock()
+	snapshot.quicGSOEnabled = b.snapshot.quicGSOEnabled
 	b.snapshot = snapshot
+	b.mu.Unlock()
+}
+
+func (b *datagramSessionGaugeBinding) publishTransport(stats quic.ConnectionStats) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.snapshot.quicGSOEnabled = stats.GSOEnabled
 	b.mu.Unlock()
 }
 
@@ -228,6 +243,9 @@ type PeerMetrics struct {
 	cwndBytes        atomic.Int64
 	packetsLost      atomic.Uint64
 	bytesLost        atomic.Uint64
+	udpSendCalls     atomic.Uint64
+	udpGSOSends      atomic.Uint64
+	udpGSOSegments   atomic.Uint64
 	quicDatagram     quicDatagramCounters
 	http3Datagram    http3DatagramCounters
 	datagramGauges   datagramSessionGauge
@@ -237,6 +255,13 @@ type PeerMetrics struct {
 type quicDatagramCounters struct {
 	sendSubmitted                 atomic.Uint64
 	sendQueueFullWaitEvents       atomic.Uint64
+	packetsWithDatagrams          atomic.Uint64
+	datagramFramesPacked          atomic.Uint64
+	sendCopiedBytes               atomic.Uint64
+	sendCopyAllocations           atomic.Uint64
+	ownedSubmitted                atomic.Uint64
+	ownedSerializationReleases    atomic.Uint64
+	ownedAbandonmentReleases      atomic.Uint64
 	receiveAccepted               atomic.Uint64
 	receiveQueueOverflowDrops     atomic.Uint64
 	receiveQueueOverflowDropBytes atomic.Uint64
@@ -256,6 +281,11 @@ type http3DatagramCounters struct {
 	receiveQueueOverflowDropBytes atomic.Uint64
 	receiveQueueClosedDrops       atomic.Uint64
 	receiveQueueClosedDropBytes   atomic.Uint64
+	receiveDirectBatches          atomic.Uint64
+	receiveDirectDatagrams        atomic.Uint64
+	receiveDirectBytes            atomic.Uint64
+	receiveDirectClosedDrops      atomic.Uint64
+	receiveDirectClosedDropBytes  atomic.Uint64
 }
 
 type MetricsSnapshot struct {
@@ -295,6 +325,10 @@ type PeerMetricsSnapshot struct {
 	CWNDBytes        int64
 	PacketsLost      uint64
 	BytesLost        uint64
+	GSOEnabled       bool
+	UDPSendCalls     uint64
+	UDPGSOSends      uint64
+	UDPGSOSegments   uint64
 	QUICDatagram     QUICDatagramMetricsSnapshot
 	HTTP3Datagram    HTTP3DatagramMetricsSnapshot
 	Active           bool
@@ -317,6 +351,13 @@ type QUICDatagramMetricsSnapshot struct {
 	SendSubmitted uint64
 	// SendQueueFullWaitEvents is backpressure, not a packet drop counter.
 	SendQueueFullWaitEvents       uint64
+	PacketsWithDatagrams          uint64
+	DatagramFramesPacked          uint64
+	SendCopiedBytes               uint64
+	SendCopyAllocations           uint64
+	OwnedSubmitted                uint64
+	OwnedSerializationReleases    uint64
+	OwnedAbandonmentReleases      uint64
 	ReceiveAccepted               uint64
 	ReceiveQueueOverflowDrops     uint64
 	ReceiveQueueOverflowDropBytes uint64
@@ -340,6 +381,12 @@ type HTTP3DatagramMetricsSnapshot struct {
 	ReceiveQueueOverflowDropBytes uint64
 	ReceiveQueueClosedDrops       uint64
 	ReceiveQueueClosedDropBytes   uint64
+	ReceiveDirectActive           bool
+	ReceiveDirectBatches          uint64
+	ReceiveDirectDatagrams        uint64
+	ReceiveDirectBytes            uint64
+	ReceiveDirectClosedDrops      uint64
+	ReceiveDirectClosedDropBytes  uint64
 	ReceiveQueue                  DatagramQueueMetricsSnapshot
 }
 
@@ -480,6 +527,7 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 	quicDatagram.SendQueue = exportDatagramQueueGauge(datagramGauges.quicSend)
 	quicDatagram.ReceiveQueue = exportDatagramQueueGauge(datagramGauges.quicReceive)
 	http3Datagram.ReceiveQueue = exportDatagramQueueGauge(datagramGauges.http3Receive)
+	http3Datagram.ReceiveDirectActive = datagramGauges.http3ReceiveDirectActive
 	return PeerMetricsSnapshot{
 		PeerID:           id,
 		TxPackets:        p.txPackets.Load(),
@@ -508,6 +556,10 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 		CWNDBytes:        p.cwndBytes.Load(),
 		PacketsLost:      p.packetsLost.Load(),
 		BytesLost:        p.bytesLost.Load(),
+		GSOEnabled:       datagramGauges.quicGSOEnabled,
+		UDPSendCalls:     p.udpSendCalls.Load(),
+		UDPGSOSends:      p.udpGSOSends.Load(),
+		UDPGSOSegments:   p.udpGSOSegments.Load(),
 		QUICDatagram:     quicDatagram,
 		HTTP3Datagram:    http3Datagram,
 		Active:           p.active.Load(),
@@ -539,6 +591,9 @@ func (p *PeerMetrics) counterSnapshot() PeerMetricsSnapshot {
 		SessionFailures:  p.sessionFailures.Load(),
 		PacketsLost:      p.packetsLost.Load(),
 		BytesLost:        p.bytesLost.Load(),
+		UDPSendCalls:     p.udpSendCalls.Load(),
+		UDPGSOSends:      p.udpGSOSends.Load(),
+		UDPGSOSegments:   p.udpGSOSegments.Load(),
 		QUICDatagram:     quicDatagram,
 		HTTP3Datagram:    http3Datagram,
 	}
@@ -551,6 +606,13 @@ func (p *PeerMetrics) datagramCounterSnapshot() (QUICDatagramMetricsSnapshot, HT
 	quicSnapshot := QUICDatagramMetricsSnapshot{
 		SendSubmitted:                 p.quicDatagram.sendSubmitted.Load(),
 		SendQueueFullWaitEvents:       p.quicDatagram.sendQueueFullWaitEvents.Load(),
+		PacketsWithDatagrams:          p.quicDatagram.packetsWithDatagrams.Load(),
+		DatagramFramesPacked:          p.quicDatagram.datagramFramesPacked.Load(),
+		SendCopiedBytes:               p.quicDatagram.sendCopiedBytes.Load(),
+		SendCopyAllocations:           p.quicDatagram.sendCopyAllocations.Load(),
+		OwnedSubmitted:                p.quicDatagram.ownedSubmitted.Load(),
+		OwnedSerializationReleases:    p.quicDatagram.ownedSerializationReleases.Load(),
+		OwnedAbandonmentReleases:      p.quicDatagram.ownedAbandonmentReleases.Load(),
 		ReceiveAccepted:               p.quicDatagram.receiveAccepted.Load(),
 		ReceiveQueueOverflowDrops:     p.quicDatagram.receiveQueueOverflowDrops.Load(),
 		ReceiveQueueOverflowDropBytes: p.quicDatagram.receiveQueueOverflowDropBytes.Load(),
@@ -569,6 +631,11 @@ func (p *PeerMetrics) datagramCounterSnapshot() (QUICDatagramMetricsSnapshot, HT
 		ReceiveQueueOverflowDropBytes: p.http3Datagram.receiveQueueOverflowDropBytes.Load(),
 		ReceiveQueueClosedDrops:       p.http3Datagram.receiveQueueClosedDrops.Load(),
 		ReceiveQueueClosedDropBytes:   p.http3Datagram.receiveQueueClosedDropBytes.Load(),
+		ReceiveDirectBatches:          p.http3Datagram.receiveDirectBatches.Load(),
+		ReceiveDirectDatagrams:        p.http3Datagram.receiveDirectDatagrams.Load(),
+		ReceiveDirectBytes:            p.http3Datagram.receiveDirectBytes.Load(),
+		ReceiveDirectClosedDrops:      p.http3Datagram.receiveDirectClosedDrops.Load(),
+		ReceiveDirectClosedDropBytes:  p.http3Datagram.receiveDirectClosedDropBytes.Load(),
 	}
 	return quicSnapshot, http3Snapshot
 }
@@ -645,10 +712,20 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"session_failures_total", peer.SessionFailures},
 		{"packets_lost_total", peer.PacketsLost},
 		{"bytes_lost_total", peer.BytesLost},
+		{"udp_send_calls_total", peer.UDPSendCalls},
+		{"udp_gso_sends_total", peer.UDPGSOSends},
+		{"udp_gso_segments_total", peer.UDPGSOSegments},
 		// DATAGRAM counter inventory. Keep this list explicit so additions can't
 		// accidentally acquire gauge naming or unbounded labels.
 		{"quic_datagram_send_submitted_total", peer.QUICDatagram.SendSubmitted},
 		{"quic_datagram_send_queue_full_wait_events_total", peer.QUICDatagram.SendQueueFullWaitEvents},
+		{"quic_datagram_packets_with_datagrams_total", peer.QUICDatagram.PacketsWithDatagrams},
+		{"quic_datagram_frames_packed_total", peer.QUICDatagram.DatagramFramesPacked},
+		{"quic_datagram_send_copied_bytes_total", peer.QUICDatagram.SendCopiedBytes},
+		{"quic_datagram_send_copy_allocations_total", peer.QUICDatagram.SendCopyAllocations},
+		{"quic_datagram_owned_submitted_total", peer.QUICDatagram.OwnedSubmitted},
+		{"quic_datagram_owned_serialization_releases_total", peer.QUICDatagram.OwnedSerializationReleases},
+		{"quic_datagram_owned_abandonment_releases_total", peer.QUICDatagram.OwnedAbandonmentReleases},
 		{"quic_datagram_receive_accepted_total", peer.QUICDatagram.ReceiveAccepted},
 		{"quic_datagram_receive_queue_overflow_drops_total", peer.QUICDatagram.ReceiveQueueOverflowDrops},
 		{"quic_datagram_receive_queue_overflow_drop_bytes_total", peer.QUICDatagram.ReceiveQueueOverflowDropBytes},
@@ -665,6 +742,11 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"http3_datagram_receive_queue_overflow_drop_bytes_total", peer.HTTP3Datagram.ReceiveQueueOverflowDropBytes},
 		{"http3_datagram_receive_queue_closed_drops_total", peer.HTTP3Datagram.ReceiveQueueClosedDrops},
 		{"http3_datagram_receive_queue_closed_drop_bytes_total", peer.HTTP3Datagram.ReceiveQueueClosedDropBytes},
+		{"http3_datagram_receive_direct_batches_total", peer.HTTP3Datagram.ReceiveDirectBatches},
+		{"http3_datagram_receive_direct_datagrams_total", peer.HTTP3Datagram.ReceiveDirectDatagrams},
+		{"http3_datagram_receive_direct_bytes_total", peer.HTTP3Datagram.ReceiveDirectBytes},
+		{"http3_datagram_receive_direct_closed_drops_total", peer.HTTP3Datagram.ReceiveDirectClosedDrops},
+		{"http3_datagram_receive_direct_closed_drop_bytes_total", peer.HTTP3Datagram.ReceiveDirectClosedDropBytes},
 	}
 	for _, value := range values {
 		if _, err := fmt.Fprintf(writer, "hysteriaguard_peer_%s{peer_id=%q} %d\n", value.name, label, value.value); err != nil {
@@ -673,6 +755,10 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 	}
 	if !includeGauges {
 		return nil
+	}
+	gsoEnabled := int64(0)
+	if peer.GSOEnabled {
+		gsoEnabled = 1
 	}
 	gauges := []struct {
 		name  string
@@ -685,11 +771,16 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"inner_mtu_bytes", peer.InnerMTU},
 		{"rtt_nanoseconds", peer.RTTNanos},
 		{"cwnd_bytes", peer.CWNDBytes},
+		{"quic_gso_enabled", gsoEnabled},
 	}
 	for _, gauge := range gauges {
 		if _, err := fmt.Fprintf(writer, "hysteriaguard_peer_%s{peer_id=%q} %d\n", gauge.name, label, gauge.value); err != nil {
 			return err
 		}
+	}
+	directActive := uint64(0)
+	if peer.HTTP3Datagram.ReceiveDirectActive {
+		directActive = 1
 	}
 	datagramGauges := []struct {
 		name  string
@@ -712,6 +803,7 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"http3_datagram_receive_queue_high_water_packets", peer.HTTP3Datagram.ReceiveQueue.HighWaterPackets},
 		{"http3_datagram_receive_queue_high_water_bytes", peer.HTTP3Datagram.ReceiveQueue.HighWaterBytes},
 		{"http3_datagram_receive_queue_oldest_age_nanoseconds", peer.HTTP3Datagram.ReceiveQueue.OldestAgeNanoseconds},
+		{"http3_datagram_receive_direct_active", directActive},
 	}
 	for _, gauge := range datagramGauges {
 		if _, err := fmt.Fprintf(writer, "hysteriaguard_peer_%s{peer_id=%q} %d\n", gauge.name, label, gauge.value); err != nil {

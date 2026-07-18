@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 
+	quic "github.com/apernet/quic-go"
+
 	"golang.zx2c4.com/wireguard/transport"
 )
 
@@ -45,6 +47,10 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	first.outerTXBytes.Add(400)
 	first.outerRXPackets.Add(5)
 	first.outerRXBytes.Add(500)
+	first.udpSendCalls.Add(8)
+	first.udpGSOSends.Add(9)
+	first.udpGSOSegments.Add(10)
+	first.datagramGauges.bind().publishTransport(quic.ConnectionStats{GSOEnabled: true})
 	bindMetricQueue(t, &first.txQueue, 6, 100)
 	bindMetricQueue(t, &first.rxQueue, 7, 100)
 	first.innerMTU.Store(1280)
@@ -66,7 +72,9 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		snapshot.Peers[1].OuterRXPackets != 5 || snapshot.Peers[1].OuterRXBytes != 500 ||
 		snapshot.Peers[1].TxQueuePackets != 6 || snapshot.Peers[1].TxQueueBytes != 600 ||
 		snapshot.Peers[1].RxQueuePackets != 7 || snapshot.Peers[1].RxQueueBytes != 700 ||
-		snapshot.Peers[1].CWNDBytes != 42_000 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active {
+		snapshot.Peers[1].CWNDBytes != 42_000 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active ||
+		!snapshot.Peers[1].GSOEnabled || snapshot.Peers[1].UDPSendCalls != 8 ||
+		snapshot.Peers[1].UDPGSOSends != 9 || snapshot.Peers[1].UDPGSOSegments != 10 {
 		t.Fatalf("first peer snapshot = %+v", snapshot.Peers[1])
 	}
 
@@ -81,10 +89,14 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		"hysteriaguard_peer_tx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 3\n",
 		"hysteriaguard_peer_outer_tx_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 400\n",
 		"hysteriaguard_peer_outer_rx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 5\n",
+		"hysteriaguard_peer_udp_send_calls_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 8\n",
+		"hysteriaguard_peer_udp_gso_sends_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 9\n",
+		"hysteriaguard_peer_udp_gso_segments_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 10\n",
 		"hysteriaguard_peer_tx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 6\n",
 		"hysteriaguard_peer_rx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 7\n",
 		"hysteriaguard_peer_cwnd_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 42000\n",
 		"hysteriaguard_peer_inner_mtu_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 1280\n",
+		"hysteriaguard_peer_quic_gso_enabled{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 1\n",
 		"hysteriaguard_peer_session_active{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 1\n",
 	} {
 		if !strings.Contains(text, expected) {
@@ -140,6 +152,7 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	firstMetrics.cwndBytes.Store(300)
 	firstMetrics.innerMTU.Store(1280)
 	firstMetrics.active.Store(true)
+	firstMetrics.datagramGauges.bind().publishTransport(quic.ConnectionStats{GSOEnabled: true})
 	metrics.peer(second).txPackets.Add(2)
 	overflow := metrics.peer(third)
 	overflow.txPackets.Add(4)
@@ -164,7 +177,7 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	}
 	if snapshot.Peers[0].TxQueuePackets != 0 || snapshot.Peers[0].TxQueueBytes != 0 ||
 		snapshot.Peers[0].RxQueuePackets != 0 || snapshot.Peers[0].RxQueueBytes != 0 ||
-		snapshot.Peers[0].CWNDBytes != 0 || snapshot.Peers[0].InnerMTU != 0 || snapshot.Peers[0].Active {
+		snapshot.Peers[0].CWNDBytes != 0 || snapshot.Peers[0].InnerMTU != 0 || snapshot.Peers[0].Active || snapshot.Peers[0].GSOEnabled {
 		t.Fatalf("retired peer gauges remained live: %+v", snapshot.Peers[0])
 	}
 	if snapshot.Overflow == nil || snapshot.Overflow.TxPackets != 12 || snapshot.Overflow.TxQueueBytes != 0 {
