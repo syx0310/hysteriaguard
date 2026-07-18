@@ -19,4 +19,4 @@ require (
 	golang.org/x/time v0.7.0 // indirect
 )
 
-replace github.com/apernet/quic-go => github.com/syx0310/quic-go-hysteria v0.60.1-0.20260718033157-ce9c1014ad32
+replace github.com/apernet/quic-go => github.com/syx0310/quic-go-hysteria v0.60.1-0.20260718120547-d6f647784a67
