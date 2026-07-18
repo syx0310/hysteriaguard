@@ -313,22 +313,34 @@ func (p *PacketPool) OwnsReceiveBufferLease(l *ReceiveBufferLease) bool {
 	return state == receiveLeaseAllocatorOwned || state == receiveLeasePacketOwned
 }
 
-// Release returns the backing to its bounded cache at most once.
+// Release abandons an allocator-owned lease at most once. After a successful
+// AdoptReceiveBuffer, only the adopted Packet's private reclaim path can return
+// the backing; stale public lease copies cannot release a live Packet.
 func (l *ReceiveBufferLease) Release() {
 	capability := l.sharedCapability()
 	if capability == nil {
 		return
 	}
-	previous := capability.state.Swap(receiveLeaseReleased)
-	if previous != receiveLeaseAllocatorOwned && previous != receiveLeasePacketOwned {
+	if !capability.state.CompareAndSwap(receiveLeaseAllocatorOwned, receiveLeaseReleased) {
 		return
 	}
-	pool := capability.pool.Swap(nil)
-	holder := capability.holder.Swap(nil)
-	if pool != nil && holder != nil {
-		pool.releaseReceiveBuffer(holder, int(capability.charge))
+	capability.finishRelease()
+}
+
+func (c *receiveBufferLeaseCapability) releasePacketOwned() {
+	if c == nil || !c.state.CompareAndSwap(receiveLeasePacketOwned, receiveLeaseReleased) {
+		return
 	}
-	if observer := capability.observer.Load(); observer != nil {
+	c.finishRelease()
+}
+
+func (c *receiveBufferLeaseCapability) finishRelease() {
+	pool := c.pool.Swap(nil)
+	holder := c.holder.Swap(nil)
+	if pool != nil && holder != nil {
+		pool.releaseReceiveBuffer(holder, int(c.charge))
+	}
+	if observer := c.observer.Load(); observer != nil {
 		observer.notify()
 	}
 }
@@ -673,7 +685,7 @@ func (p *PacketPool) AdoptReceiveBuffer(lease *ReceiveBufferLease, buffer []byte
 		return nil, ErrInvalidPacketBuffer
 	}
 	reclaim := func() {
-		defer lease.Release()
+		defer capability.releasePacketOwned()
 		release()
 	}
 	return newPacket(buffer, offset, size, int(capability.charge), reclaim, nil)

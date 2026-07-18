@@ -72,10 +72,30 @@ func TestReceiveLeaseValueCopySharesOneOwnershipState(t *testing.T) {
 		packet.Release()
 		t.Fatal("receive lease value copy duplicated backing ownership")
 	}
+	packet.Bytes()[0] = 0x45
+	clone.Release()
+	thirdLease, err := pool.AcquireReceiveBuffer(64)
+	if err != nil {
+		packet.Release()
+		t.Fatal(err)
+	}
+	thirdBuffer, thirdOffset, ok := thirdLease.Buffer()
+	if !ok {
+		thirdLease.Release()
+		packet.Release()
+		t.Fatal("new receive lease has no writable buffer")
+	}
+	thirdBuffer[thirdOffset] = 0x60
+	if packet.Bytes()[0] != 0x45 {
+		thirdLease.Release()
+		packet.Release()
+		t.Fatal("stale receive lease copy released a live Packet backing")
+	}
+	thirdLease.Release()
 	packet.Release()
 	clone.Release()
 	stats := pool.ReceiveBufferStats()
-	if stats.Acquired != 1 || stats.Released != 1 || stats.LiveBytes != 0 || stats.LiveBytes < 0 {
+	if stats.Acquired != 2 || stats.Released != 2 || stats.LiveBytes != 0 || stats.LiveBytes < 0 {
 		t.Fatalf("copied receive lease lifecycle stats = %+v", stats)
 	}
 }
