@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/config"
 	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/session"
 )
@@ -165,14 +164,15 @@ func newActiveReceiveBatchFixture(
 			device: transport.DeviceConfig{TUNBatchSize: batchSize, RunGeneration: 1},
 			pool:   pool,
 		},
-		peer:        peer,
-		inbound:     receiver,
-		ctx:         ctx,
-		cancel:      cancel,
-		rxQueue:     queue,
-		policer:     policer,
-		generation:  1,
-		incarnation: 1,
+		peer:          peer,
+		inbound:       receiver,
+		ctx:           ctx,
+		cancel:        cancel,
+		rxQueue:       queue,
+		policer:       policer,
+		receiveLeases: new(receiveLeaseMetricTracker),
+		generation:    1,
+		incarnation:   1,
 	}
 	active.innerMTU.Store(int64(innerMTU))
 	peer.active = active
@@ -299,18 +299,25 @@ func TestActiveSessionOwnedDirectReceiveAdoptsWithoutCopy(t *testing.T) {
 		t.Fatalf("owned registration batch = %d sink nil = %t", receiver.requestedBatch, receiver.sink == nil)
 	}
 	want := activeReceivePacket(7, 1200)
-	buffer, offset, poolRelease, err := active.run.pool.AcquireReceiveBuffer(len(want))
+	lease, err := active.run.pool.AcquireReceiveBuffer(len(want))
 	if err != nil {
 		t.Fatal(err)
 	}
+	buffer, offset, ok := lease.Buffer()
+	if !ok {
+		t.Fatal("receive lease has no buffer")
+	}
 	copy(buffer[offset:], want)
+	end := offset + len(want)
+	buffer = buffer[:end:end]
 	var releases atomic.Int32
 	receiver.sink([]session.OwnedReceivedPacket{{
 		Buffer: buffer, Offset: offset, Length: len(want),
 		Release: func() {
 			releases.Add(1)
-			poolRelease()
+			lease.Release()
 		},
+		Attachment: lease,
 	}})
 	if releases.Load() != 0 {
 		t.Fatal("owned receive released before queue ownership completed")
@@ -364,7 +371,7 @@ func TestActiveSessionOwnedDirectReceiveCopiesGCCompatibilityDescriptor(t *testi
 
 func TestActiveSessionOwnedDirectReceiveReleasesRejectedAndQueueDroppedPackets(t *testing.T) {
 	receiver := &activeOwnedDirectReceiver{activeBatchReceiver: new(activeBatchReceiver)}
-	active, cancel := newActiveReceiveBatchFixture(t, receiver, 3, 128+transport.PacketReceiveFramingBytes, 128, 128, 0)
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 3, transport.PacketHeadroom+128, 128, 128, 0)
 	defer cancel()
 	defer active.rxQueue.Close()
 	if direct, err := active.registerDirectReceive(); err != nil || !direct {
@@ -373,20 +380,27 @@ func TestActiveSessionOwnedDirectReceiveReleasesRejectedAndQueueDroppedPackets(t
 	var releases [3]atomic.Int32
 	descriptors := make([]session.OwnedReceivedPacket, 3)
 	for index, size := range []int{64, 129, 64} {
-		buffer, offset, poolRelease, err := active.run.pool.AcquireReceiveBuffer(min(size, 128))
+		lease, err := active.run.pool.AcquireReceiveBuffer(min(size, 128))
 		if err != nil {
 			t.Fatal(err)
 		}
+		buffer, offset, ok := lease.Buffer()
+		if !ok {
+			t.Fatal("receive lease has no buffer")
+		}
 		visible := min(size, 128)
 		copy(buffer[offset:], activeReceivePacket(byte(index+1), visible))
+		end := offset + visible
+		buffer = buffer[:end:end]
 		releaseIndex := index
-		releasePool := poolRelease
+		releaseLease := lease
 		descriptors[index] = session.OwnedReceivedPacket{
 			Buffer: buffer, Offset: offset, Length: visible,
 			Release: func() {
 				releases[releaseIndex].Add(1)
-				releasePool()
+				releaseLease.Release()
 			},
+			Attachment: lease,
 		}
 		if size > 128 {
 			descriptors[index].Length = size
@@ -471,7 +485,7 @@ func TestActiveSessionReceiveBatchBoundedByQueueBackingCapacity(t *testing.T) {
 		t,
 		receiver,
 		transport.MaxTUNBatchSize,
-		transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes,
+		transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes,
 		transport.MaxInnerPacketSize,
 		transport.MaxInnerPacketSize,
 		0,
@@ -485,25 +499,26 @@ func TestActiveSessionReceiveBatchBoundedByQueueBackingCapacity(t *testing.T) {
 	if got := active.receiveOwnedPacketBatchSize(); got != 1 {
 		t.Fatalf("maximum-peer owned receive batch = %d, want 1", got)
 	}
-	perSessionTransient := int64(active.receiveOwnedPacketBatchSize() * active.run.pool.MaxReceiveAccountedSize())
-	aggregateTransient := int64(config.MaxPeers) * perSessionTransient
-	if aggregateTransient != int64(maximumAggregateSessionInboundQueueBytes) {
-		t.Fatalf("aggregate receive copy bound = %d, want queue budget %d", aggregateTransient, maximumAggregateSessionInboundQueueBytes)
+	if err := active.run.pool.SetReceiveBufferBudget(maximumAggregateSessionInboundQueueBytes); err != nil {
+		t.Fatal(err)
 	}
-	// At MaxPeers the not-yet-enqueued copies are bounded by the process-wide
-	// queue budget. Even with every RX queue full, resident plus transient pool
-	// backings are therefore bounded by twice that budget (511.99 MiB).
-	aggregateResidentAndTransient := int64(maximumAggregateSessionInboundQueueBytes) + aggregateTransient
-	if want := int64(2 * maximumAggregateSessionInboundQueueBytes); aggregateResidentAndTransient != want {
-		t.Fatalf("aggregate resident plus receive copy bound = %d, want %d", aggregateResidentAndTransient, want)
+	lease, err := active.run.pool.AcquireReceiveBuffer(active.run.pool.MaxReceivePayloadSize())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := active.rxQueue.MaxBytes(); got != transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
-		t.Fatalf("RX queue capacity = %d, want %d", got, transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
+	stats := active.run.pool.ReceiveBufferStats()
+	if stats.BudgetBytes != maximumAggregateSessionInboundQueueBytes || stats.LiveBytes != active.run.pool.MaxReceiveAccountedSize() ||
+		stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("unified lower-layer receive budget = %+v", stats)
+	}
+	lease.Release()
+	if got := active.rxQueue.MaxBytes(); got != transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
+		t.Fatalf("RX queue capacity = %d, want %d", got, transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
 	}
 
 	// A mismatched synthetic queue is still allowed one receive so the worker
 	// can make progress and account the queue's packet-too-large rejection.
-	tooSmall, err := transport.NewPacketQueue(transport.MaxInnerPacketSize + transport.PacketReceiveFramingBytes - 1)
+	tooSmall, err := transport.NewPacketQueue(transport.PacketHeadroom + transport.MaxInnerPacketSize + transport.PacketReceiveFramingBytes - 1)
 	if err != nil {
 		t.Fatal(err)
 	}

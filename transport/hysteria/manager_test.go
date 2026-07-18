@@ -240,6 +240,7 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	if err := manager.Start(context.Background(), device); err != nil {
 		t.Fatal(err)
 	}
+	firstPool := manager.run.pool
 	queueBytes := resolved.Peers()[0].QueueBytes()
 	unknownReleased := make(chan struct{})
 	unknown := managerTrackedPacket(t, 64, func() { close(unknownReleased) })
@@ -268,6 +269,9 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 	device.RunGeneration = 2
 	if err := manager.Start(context.Background(), device); err != nil {
 		t.Fatal(err)
+	}
+	if manager.run.pool != firstPool || manager.receivePool != firstPool {
+		t.Fatal("manager restart multiplied the process receive pool budget")
 	}
 	secondReleased := make(chan struct{})
 	second := managerTrackedPacket(t, 256, func() { close(secondReleased) })
@@ -646,7 +650,7 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := 1280 + transport.PacketReceiveFramingBytes; exact != want {
+	if want := transport.PacketHeadroom + 1280 + transport.PacketReceiveFramingBytes; exact != want {
 		t.Fatalf("minimum configured queue with private framing = %d, want %d", exact, want)
 	}
 
@@ -661,8 +665,8 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if many != transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
-		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
+	if many != transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
+		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
 	}
 	if many*config.MaxPeers > maximumAggregateSessionInboundQueueBytes {
 		t.Fatal("derived queues exceed aggregate payload bound")

@@ -32,6 +32,7 @@ var ErrInvalidMetricsLimit = errors.New("invalid peer metrics limit")
 type Metrics struct {
 	authFailures atomic.Uint64
 	authLimited  atomic.Uint64
+	receivePool  atomic.Pointer[transport.PacketPool]
 
 	mu           sync.RWMutex
 	maxPeers     int
@@ -123,7 +124,7 @@ func (g *datagramSessionGauge) snapshot() datagramSessionGaugeSnapshot {
 	return datagramSessionGaugeSnapshot{}
 }
 
-func (b *datagramSessionGaugeBinding) publish(stats session.DatagramStats) {
+func (b *datagramSessionGaugeBinding) publish(stats session.DatagramStats, boundOutstanding uint64) {
 	if b == nil {
 		return
 	}
@@ -149,7 +150,7 @@ func (b *datagramSessionGaugeBinding) publish(stats session.DatagramStats) {
 			stats.HTTP3.ReceiveQueueHighWaterBytes,
 			stats.HTTP3.ReceiveQueueOldestAge,
 		),
-		quicReceiveAllocatorOutstanding: stats.QUIC.ReceiveAllocatorOutstanding,
+		quicReceiveAllocatorOutstanding: saturatingMetricSubtract(stats.QUIC.ReceiveAllocatorOutstanding, boundOutstanding),
 		quicReceiveAllocatorHighWater:   stats.QUIC.ReceiveAllocatorHighWater,
 		http3ReceiveDirectActive:        stats.HTTP3.ReceiveDirectActive || stats.HTTP3.ReceiveOwnedDirectActive,
 		http3ReceiveOwnedDirectActive:   stats.HTTP3.ReceiveOwnedDirectActive,
@@ -258,6 +259,8 @@ type PeerMetrics struct {
 	receiveOwnedRejects      atomic.Uint64
 	receiveFallbackCopies    atomic.Uint64
 	receiveFallbackCopyBytes atomic.Uint64
+	receiveLeaseOutstanding  atomic.Uint64
+	receiveLeaseHighWater    atomic.Uint64
 	quicDatagram             quicDatagramCounters
 	http3Datagram            http3DatagramCounters
 	connectIPDatagram        connectIPDatagramCounters
@@ -287,6 +290,8 @@ type quicDatagramCounters struct {
 	receiveAllocatorAcquired      atomic.Uint64
 	receiveAllocatorReleased      atomic.Uint64
 	receiveAllocatorFallbacks     atomic.Uint64
+	receiveAllocatorDiscards      atomic.Uint64
+	receiveAllocatorDiscardBytes  atomic.Uint64
 	receiveOwnedDelivered         atomic.Uint64
 	receiveLegacyCopiedBytes      atomic.Uint64
 	receiveLegacyCopyAllocations  atomic.Uint64
@@ -331,9 +336,10 @@ type connectIPDatagramCounters struct {
 }
 
 type MetricsSnapshot struct {
-	AuthFailures uint64
-	AuthLimited  uint64
-	Peers        []PeerMetricsSnapshot
+	AuthFailures      uint64
+	AuthLimited       uint64
+	ReceiveBufferPool transport.ReceiveBufferPoolStats
+	Peers             []PeerMetricsSnapshot
 	// Overflow aggregates counters for peer identities beyond the configured
 	// cardinality limit. Gauges are intentionally omitted from this aggregate.
 	Overflow *PeerMetricsSnapshot
@@ -421,6 +427,8 @@ type QUICDatagramMetricsSnapshot struct {
 	ReceiveAllocatorOutstanding   uint64
 	ReceiveAllocatorHighWater     uint64
 	ReceiveAllocatorFallbacks     uint64
+	ReceiveAllocatorDiscards      uint64
+	ReceiveAllocatorDiscardBytes  uint64
 	ReceiveOwnedDelivered         uint64
 	ReceiveLegacyCopiedBytes      uint64
 	ReceiveLegacyCopyAllocations  uint64
@@ -539,6 +547,12 @@ func (m *Metrics) bindPeerTXQueue(id transport.PeerID, peer *PeerMetrics, queue 
 	return m.bindDedicatedQueueGauge(id, peer, queue, &peer.txQueue)
 }
 
+func (m *Metrics) bindReceivePool(pool *transport.PacketPool) {
+	if m != nil && pool != nil {
+		m.receivePool.Store(pool)
+	}
+}
+
 func (m *Metrics) bindPeerRXQueue(id transport.PeerID, peer *PeerMetrics, queue *transport.PacketQueue) *packetQueueGaugeBinding {
 	if peer == nil {
 		return nil
@@ -584,6 +598,9 @@ func (m *Metrics) snapshot() MetricsSnapshot {
 		AuthFailures: m.authFailures.Load(),
 		AuthLimited:  m.authLimited.Load(),
 	}
+	if pool := m.receivePool.Load(); pool != nil {
+		snapshot.ReceiveBufferPool = pool.ReceiveBufferStats()
+	}
 	m.mu.RLock()
 	snapshot.Peers = make([]PeerMetricsSnapshot, 0, len(m.peers))
 	for id, peer := range m.peers {
@@ -612,8 +629,13 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 	http3Datagram.ReceiveQueue = exportDatagramQueueGauge(datagramGauges.http3Receive)
 	http3Datagram.ReceiveDirectActive = datagramGauges.http3ReceiveDirectActive
 	http3Datagram.ReceiveOwnedDirectActive = datagramGauges.http3ReceiveOwnedDirectActive
-	quicDatagram.ReceiveAllocatorOutstanding = datagramGauges.quicReceiveAllocatorOutstanding
-	quicDatagram.ReceiveAllocatorHighWater = datagramGauges.quicReceiveAllocatorHighWater
+	boundOutstanding := p.receiveLeaseOutstanding.Load()
+	quicDatagram.ReceiveAllocatorOutstanding = saturatingMetricAdd(datagramGauges.quicReceiveAllocatorOutstanding, boundOutstanding)
+	quicDatagram.ReceiveAllocatorHighWater = max(
+		datagramGauges.quicReceiveAllocatorHighWater,
+		p.receiveLeaseHighWater.Load(),
+		quicDatagram.ReceiveAllocatorOutstanding,
+	)
 	return PeerMetricsSnapshot{
 		PeerID:                   id,
 		TxPackets:                p.txPackets.Load(),
@@ -725,6 +747,8 @@ func (p *PeerMetrics) datagramCounterSnapshot() (QUICDatagramMetricsSnapshot, HT
 		ReceiveAllocatorAcquired:      p.quicDatagram.receiveAllocatorAcquired.Load(),
 		ReceiveAllocatorReleased:      p.quicDatagram.receiveAllocatorReleased.Load(),
 		ReceiveAllocatorFallbacks:     p.quicDatagram.receiveAllocatorFallbacks.Load(),
+		ReceiveAllocatorDiscards:      p.quicDatagram.receiveAllocatorDiscards.Load(),
+		ReceiveAllocatorDiscardBytes:  p.quicDatagram.receiveAllocatorDiscardBytes.Load(),
 		ReceiveOwnedDelivered:         p.quicDatagram.receiveOwnedDelivered.Load(),
 		ReceiveLegacyCopiedBytes:      p.quicDatagram.receiveLegacyCopiedBytes.Load(),
 		ReceiveLegacyCopyAllocations:  p.quicDatagram.receiveLegacyCopyAllocations.Load(),
@@ -805,7 +829,16 @@ func (m *Metrics) WritePrometheus(writer io.Writer) error {
 		return fmt.Errorf("write metrics: nil writer")
 	}
 	snapshot := m.snapshot()
-	if _, err := fmt.Fprintf(writer, "hysteriaguard_auth_failures_total %d\nhysteriaguard_auth_limited_total %d\n", snapshot.AuthFailures, snapshot.AuthLimited); err != nil {
+	pool := snapshot.ReceiveBufferPool
+	if _, err := fmt.Fprintf(writer, "hysteriaguard_auth_failures_total %d\nhysteriaguard_auth_limited_total %d\n"+
+		"hysteriaguard_receive_buffer_acquired_total %d\nhysteriaguard_receive_buffer_released_total %d\n"+
+		"hysteriaguard_receive_buffer_budget_rejects_total %d\nhysteriaguard_receive_buffer_budget_bytes %d\n"+
+		"hysteriaguard_receive_buffer_live_bytes %d\nhysteriaguard_receive_buffer_cached_bytes %d\n"+
+		"hysteriaguard_receive_buffer_retained_bytes %d\nhysteriaguard_receive_buffer_live_high_water_bytes %d\n"+
+		"hysteriaguard_receive_buffer_retained_high_water_bytes %d\n",
+		snapshot.AuthFailures, snapshot.AuthLimited, pool.Acquired, pool.Released, pool.BudgetRejects,
+		pool.BudgetBytes, pool.LiveBytes, pool.CachedBytes, pool.RetainedBytes,
+		pool.LiveHighWaterBytes, pool.RetainedHighWaterBytes); err != nil {
 		return err
 	}
 	for _, peer := range snapshot.Peers {
@@ -878,6 +911,8 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"quic_datagram_receive_allocator_acquired_total", peer.QUICDatagram.ReceiveAllocatorAcquired},
 		{"quic_datagram_receive_allocator_released_total", peer.QUICDatagram.ReceiveAllocatorReleased},
 		{"quic_datagram_receive_allocator_fallbacks_total", peer.QUICDatagram.ReceiveAllocatorFallbacks},
+		{"quic_datagram_receive_allocator_discards_total", peer.QUICDatagram.ReceiveAllocatorDiscards},
+		{"quic_datagram_receive_allocator_discard_bytes_total", peer.QUICDatagram.ReceiveAllocatorDiscardBytes},
 		{"quic_datagram_receive_owned_delivered_total", peer.QUICDatagram.ReceiveOwnedDelivered},
 		{"quic_datagram_receive_legacy_copied_bytes_total", peer.QUICDatagram.ReceiveLegacyCopiedBytes},
 		{"quic_datagram_receive_legacy_copy_allocations_total", peer.QUICDatagram.ReceiveLegacyCopyAllocations},

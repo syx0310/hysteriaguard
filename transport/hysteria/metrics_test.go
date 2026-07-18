@@ -38,6 +38,19 @@ func bindMetricQueue(t *testing.T, gauge *packetQueueGauge, packets, packetBytes
 
 func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	metrics := NewMetrics()
+	pool, err := transport.NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(4 * pool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	metrics.bindReceivePool(pool)
+	lease, err := pool.AcquireReceiveBuffer(1200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
 	firstID := transport.PeerID{2}
 	secondID := transport.PeerID{1}
 	first := metrics.peer(firstID)
@@ -70,6 +83,10 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	if snapshot.AuthFailures != 4 || snapshot.AuthLimited != 5 || len(snapshot.Peers) != 2 {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
+	if snapshot.ReceiveBufferPool.Acquired != 1 || snapshot.ReceiveBufferPool.LiveBytes != lease.AccountedSize() ||
+		snapshot.ReceiveBufferPool.RetainedBytes > snapshot.ReceiveBufferPool.BudgetBytes {
+		t.Fatalf("receive buffer pool snapshot = %+v", snapshot.ReceiveBufferPool)
+	}
 	if snapshot.Peers[0].PeerID != secondID || snapshot.Peers[1].PeerID != firstID {
 		t.Fatalf("peer snapshots are not sorted: %+v", snapshot.Peers)
 	}
@@ -95,6 +112,8 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	for _, expected := range []string{
 		"hysteriaguard_auth_failures_total 4\n",
 		"hysteriaguard_auth_limited_total 5\n",
+		"hysteriaguard_receive_buffer_acquired_total 1\n",
+		"hysteriaguard_receive_buffer_live_bytes 1296\n",
 		"hysteriaguard_peer_tx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 3\n",
 		"hysteriaguard_peer_outer_tx_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 400\n",
 		"hysteriaguard_peer_outer_rx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 5\n",

@@ -236,6 +236,7 @@ type Manager struct {
 	lastSessionGeneration      uint64
 	sessionGenerationExhausted bool
 	run                        *managerRun
+	receivePool                *transport.PacketPool
 	nextRunID                  uint64
 	running                    bool
 	closing                    bool
@@ -601,9 +602,20 @@ func (m *Manager) Start(parent context.Context, device transport.DeviceConfig) e
 	runID := m.nextRunID
 	m.mu.Unlock()
 
-	pool, err := transport.NewPacketPool(device.MaxInnerPacketSize)
-	if err != nil {
-		return err
+	pool := m.receivePool
+	if pool == nil {
+		var err error
+		pool, err = transport.NewPacketPool(device.MaxInnerPacketSize)
+		if err != nil {
+			return err
+		}
+		if err := pool.SetReceiveBufferBudget(maximumAggregateSessionInboundQueueBytes); err != nil {
+			return fmt.Errorf("configure receive buffer budget: %w", err)
+		}
+		m.receivePool = pool
+		m.metrics.bindReceivePool(pool)
+	} else if pool.MaxPacketSize() != device.MaxInnerPacketSize {
+		return fmt.Errorf("%w: MaxInnerPacketSize changed across manager runs", ErrInvalidManagerConfig)
 	}
 	limits, err := m.sessionLimits(spec, device)
 	if err != nil {

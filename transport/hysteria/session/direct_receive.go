@@ -25,13 +25,15 @@ const MaxDirectReceiveBatch = http3.MaxDatagramBatchSinkSize
 
 // OwnedReceivedPacket transfers one complete validated IPv4 or IPv6 packet.
 // Release owns Buffer until invoked and may be transferred to the next owner.
+// Attachment carries allocator provenance and is never interpreted here.
 // Allocator-backed packets are rebased to exactly transport.PacketHeadroom;
 // compatibility descriptors have a nil Release and must be copied by the sink.
 type OwnedReceivedPacket struct {
-	Buffer  []byte
-	Offset  int
-	Length  int
-	Release func()
+	Buffer     []byte
+	Offset     int
+	Length     int
+	Release    func()
+	Attachment any
 }
 
 func (p OwnedReceivedPacket) Bytes() []byte {
@@ -184,6 +186,7 @@ func (s *Session) RegisterOwnedPacketBatchSink(maxBatch int, sink func([]OwnedRe
 				buffer, offset := rebaseOwnedReceivedPacket(*datagram)
 				packets[accepted] = OwnedReceivedPacket{
 					Buffer: buffer, Offset: offset, Length: datagram.Length, Release: datagram.Release,
+					Attachment: datagram.Attachment,
 				}
 				*datagram = quic.OwnedReceivedDatagram{}
 				accepted++
@@ -224,7 +227,11 @@ func rebaseOwnedReceivedPacket(datagram quic.OwnedReceivedDatagram) ([]byte, int
 	if framingBytes > len(datagram.Buffer) {
 		return datagram.Buffer, datagram.Offset
 	}
-	return datagram.Buffer[framingBytes:], transport.PacketHeadroom
+	end := datagram.Offset + datagram.Length
+	if end < framingBytes || end > len(datagram.Buffer) {
+		return datagram.Buffer, datagram.Offset
+	}
+	return datagram.Buffer[framingBytes:end:end], transport.PacketHeadroom
 }
 
 func releaseOwnedReceivedDatagrams(datagrams []quic.OwnedReceivedDatagram) {

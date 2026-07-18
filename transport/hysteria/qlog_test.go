@@ -233,13 +233,44 @@ func TestQUICConfigUsesRunPacketPoolForDatagramReceive(t *testing.T) {
 		t.Fatal("QUIC receive allocator is nil")
 	}
 	allocated := quicConfig.DatagramReceiveBufferAllocator(1200)
-	if allocated.Offset != transport.PacketHeadroom || len(allocated.Buffer) != transport.PacketHeadroom+pool.MaxReceiveAccountedSize() || allocated.Release == nil {
-		t.Fatalf("QUIC receive allocation = offset %d len %d release nil %t", allocated.Offset, len(allocated.Buffer), allocated.Release == nil)
+	lease, ok := allocated.Attachment.(*transport.ReceiveBufferLease)
+	if !ok || allocated.Discard || allocated.Offset != transport.PacketHeadroom || len(allocated.Buffer) != lease.AccountedSize() || allocated.Release == nil {
+		t.Fatalf("QUIC receive allocation = offset %d len %d release nil %t attachment %T discard %t", allocated.Offset, len(allocated.Buffer), allocated.Release == nil, allocated.Attachment, allocated.Discard)
 	}
 	allocated.Release()
 	allocated.Release()
-	oversized := quicConfig.DatagramReceiveBufferAllocator(pool.MaxReceiveAccountedSize() + 1)
-	if oversized.Buffer != nil || oversized.Release != nil {
-		t.Fatalf("oversized QUIC allocation = %+v, want fallback descriptor", oversized)
+	oversized := quicConfig.DatagramReceiveBufferAllocator(pool.MaxReceivePayloadSize() + 1)
+	if oversized.Buffer != nil || oversized.Release != nil || !oversized.Discard {
+		t.Fatalf("oversized QUIC allocation = %+v, want discard descriptor", oversized)
+	}
+}
+
+func TestQUICReceiveAllocatorDiscardsBeforeQueueWhenRunBudgetIsFull(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	pool, err := transport.NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(pool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.AcquireReceiveBuffer(pool.MaxReceivePayloadSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	allocator := manager.quicConfig(&managerRun{spec: manager.spec, pool: pool}, false).DatagramReceiveBufferAllocator
+	discarded := allocator(1)
+	if !discarded.Discard || discarded.Buffer != nil || discarded.Release != nil || discarded.Attachment != nil {
+		t.Fatalf("budget-full allocator result = %+v, want discard-only", discarded)
+	}
+	stats := pool.ReceiveBufferStats()
+	if stats.BudgetRejects != 1 || stats.LiveBytes != pool.MaxReceiveAccountedSize() || stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("budget-full receive pool stats = %+v", stats)
 	}
 }

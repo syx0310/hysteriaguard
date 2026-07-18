@@ -4,11 +4,13 @@ package transport
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPacketReleaseIsIdempotent(t *testing.T) {
@@ -30,6 +32,29 @@ func TestPacketReleaseIsIdempotent(t *testing.T) {
 	}
 	if got := releases.Load(); got != 1 {
 		t.Fatalf("release callback ran %d times, want 1", got)
+	}
+}
+
+func TestPacketReleaseClearsBorrowedBackingViews(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := pool.Acquire(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !packet.Release() {
+		t.Fatal("packet release failed")
+	}
+	if packet.Bytes() != nil {
+		t.Fatal("released packet retained its payload view")
+	}
+	if buffer, offset := packet.Buffer(); buffer != nil || offset != 0 {
+		t.Fatalf("released packet buffer = (%v, %d), want nil/0", buffer, offset)
+	}
+	if packet.Len() != 64 {
+		t.Fatalf("released packet length metadata = %d, want 64", packet.Len())
 	}
 }
 
@@ -248,19 +273,29 @@ func TestPacketPoolAdoptsRebasedReceiveBufferWithoutCopy(t *testing.T) {
 	}
 	const framingBytes = 3
 	want := []byte{0x45, 0, 0, 4}
-	buffer, offset, release, err := pool.AcquireReceiveBuffer(framingBytes + len(want))
+	lease, err := pool.AcquireReceiveBuffer(framingBytes + len(want))
 	if err != nil {
 		t.Fatal(err)
+	}
+	buffer, offset, ok := lease.Buffer()
+	if !ok {
+		t.Fatal("receive lease has no writable buffer")
 	}
 	copy(buffer[offset:offset+framingBytes], []byte{0, 0, 0})
 	copy(buffer[offset+framingBytes:], want)
 
 	// HTTP/3 and CONNECT-IP consume framing by advancing Offset. Rebase the
 	// backing slice by the same amount to restore the exact TUN headroom.
-	rebased := buffer[framingBytes:]
-	packet, err := pool.AdoptTrustedReceiveBuffer(rebased, PacketHeadroom, len(want), release)
+	end := framingBytes + PacketHeadroom + len(want)
+	rebased := buffer[framingBytes:end:end]
+	var releases atomic.Int32
+	release := func() {
+		releases.Add(1)
+		lease.Release()
+	}
+	packet, err := pool.AdoptReceiveBuffer(lease, rebased, PacketHeadroom, len(want), release)
 	if err != nil {
-		release()
+		lease.Release()
 		t.Fatal(err)
 	}
 	if got := packet.Bytes(); !bytes.Equal(got, want) {
@@ -269,8 +304,8 @@ func TestPacketPoolAdoptsRebasedReceiveBufferWithoutCopy(t *testing.T) {
 	if packet.Headroom() != PacketHeadroom {
 		t.Fatalf("adopted headroom = %d, want %d", packet.Headroom(), PacketHeadroom)
 	}
-	if packet.AccountedSize() != pool.MaxReceiveAccountedSize() {
-		t.Fatalf("adopted storage charge = %d, want %d", packet.AccountedSize(), pool.MaxReceiveAccountedSize())
+	if packet.AccountedSize() != lease.AccountedSize() || packet.AccountedSize() >= pool.MaxReceiveAccountedSize() {
+		t.Fatalf("adopted storage charge = %d, lease/max = %d/%d", packet.AccountedSize(), lease.AccountedSize(), pool.MaxReceiveAccountedSize())
 	}
 	packet.Bytes()[0] = 0x60
 	if buffer[offset+framingBytes] != 0x60 {
@@ -279,41 +314,78 @@ func TestPacketPoolAdoptsRebasedReceiveBufferWithoutCopy(t *testing.T) {
 	if !packet.Release() || packet.Release() {
 		t.Fatal("adopted packet release was not idempotent")
 	}
-	// The allocator callback is independently idempotent across descriptor
-	// copies, as required by the QUIC receive API.
 	release()
+	if releases.Load() != 2 {
+		t.Fatalf("QUIC release callback calls = %d, want 2 idempotent lease calls", releases.Load())
+	}
+	stats := pool.ReceiveBufferStats()
+	if stats.Acquired != 1 || stats.Released != 1 || stats.LiveBytes != 0 || stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("receive pool stats after adoption release = %+v", stats)
+	}
 }
 
-func TestPacketPoolReceiveBufferRejectsInvalidBoundsWithoutTakingLease(t *testing.T) {
+func TestPacketPoolReceiveBufferRejectsInvalidProvenanceWithoutTakingLease(t *testing.T) {
 	pool, err := NewPacketPool(1280)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, release, err := pool.AcquireReceiveBuffer(pool.MaxReceiveAccountedSize() + 1); err == nil || release != nil {
+	if lease, err := pool.AcquireReceiveBuffer(pool.MaxReceivePayloadSize() + 1); err == nil || lease != nil {
 		t.Fatal("oversized receive allocation was accepted")
 	}
-	buffer, _, release, err := pool.AcquireReceiveBuffer(32)
+	lease, err := pool.AcquireReceiveBuffer(32)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	defer lease.Release()
+	buffer, _, ok := lease.Buffer()
+	if !ok {
+		t.Fatal("receive lease has no buffer")
+	}
+	validSize := 29
+	validEnd := 3 + PacketHeadroom + validSize
+	valid := buffer[3:validEnd:validEnd]
+	release := func() { lease.Release() }
+	hidden := make([]byte, 64<<20)
+	hidden = hidden[: PacketHeadroom+validSize : PacketHeadroom+validSize]
 	for _, test := range []struct {
 		name    string
+		lease   *ReceiveBufferLease
 		buffer  []byte
 		offset  int
 		size    int
 		release func()
 	}{
-		{name: "headroom", buffer: buffer, offset: PacketHeadroom - 1, size: 1, release: release},
-		{name: "size", buffer: buffer, offset: PacketHeadroom, size: 1281, release: release},
-		{name: "bounds", buffer: buffer[:PacketHeadroom], offset: PacketHeadroom, size: 1, release: release},
-		{name: "release", buffer: buffer, offset: PacketHeadroom, size: 1},
+		{name: "fake lease", lease: &ReceiveBufferLease{}, buffer: valid, offset: PacketHeadroom, size: validSize, release: release},
+		{name: "headroom", lease: lease, buffer: valid, offset: PacketHeadroom - 1, size: validSize, release: release},
+		{name: "size", lease: lease, buffer: valid, offset: PacketHeadroom, size: 1281, release: release},
+		{name: "bounds", lease: lease, buffer: valid[:PacketHeadroom], offset: PacketHeadroom, size: 1, release: release},
+		{name: "non-exact slice", lease: lease, buffer: buffer[3:], offset: PacketHeadroom, size: validSize, release: release},
+		{name: "hidden backing", lease: lease, buffer: hidden, offset: PacketHeadroom, size: validSize, release: release},
+		{name: "release", lease: lease, buffer: valid, offset: PacketHeadroom, size: validSize},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if packet, err := pool.AdoptTrustedReceiveBuffer(test.buffer, test.offset, test.size, test.release); err == nil || packet != nil {
+			if packet, err := pool.AdoptReceiveBuffer(test.lease, test.buffer, test.offset, test.size, test.release); err == nil || packet != nil {
 				t.Fatal("invalid receive buffer was adopted")
 			}
 		})
+	}
+	otherPool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packet, err := otherPool.AdoptReceiveBuffer(lease, valid, PacketHeadroom, validSize, release); err == nil || packet != nil {
+		t.Fatal("cross-pool receive lease was adopted")
+	}
+	packet, err := pool.AdoptReceiveBuffer(lease, valid, PacketHeadroom, validSize, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate, err := pool.AdoptReceiveBuffer(lease, valid, PacketHeadroom, validSize, release); err == nil || duplicate != nil {
+		t.Fatal("already adopted receive lease was adopted twice")
+	}
+	packet.Release()
+	if stale, err := pool.AdoptReceiveBuffer(lease, valid, PacketHeadroom, validSize, release); err == nil || stale != nil {
+		t.Fatal("released receive lease was adopted")
 	}
 }
 
@@ -322,22 +394,248 @@ func TestPacketPoolReceiveBufferRetainsMaximumPacketAndFraming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawSize := pool.MaxPacketSize() + PacketReceiveFramingBytes
-	buffer, offset, release, err := pool.AcquireReceiveBuffer(rawSize)
+	rawSize := pool.MaxReceivePayloadSize()
+	lease, err := pool.AcquireReceiveBuffer(rawSize)
 	if err != nil {
 		t.Fatal(err)
+	}
+	buffer, offset, ok := lease.Buffer()
+	if !ok {
+		t.Fatal("receive lease has no buffer")
 	}
 	buffer[offset+PacketReceiveFramingBytes] = 0x60
-	rebased := buffer[PacketReceiveFramingBytes:]
-	packet, err := pool.AdoptTrustedReceiveBuffer(rebased, PacketHeadroom, pool.MaxPacketSize(), release)
+	end := PacketReceiveFramingBytes + PacketHeadroom + pool.MaxPacketSize()
+	rebased := buffer[PacketReceiveFramingBytes:end:end]
+	packet, err := pool.AdoptReceiveBuffer(lease, rebased, PacketHeadroom, pool.MaxPacketSize(), lease.Release)
 	if err != nil {
-		release()
+		lease.Release()
 		t.Fatal(err)
 	}
-	if packet.Bytes()[0] != 0x60 || packet.AccountedSize() != rawSize {
-		t.Fatalf("maximum receive packet byte=%x charge=%d, want 60/%d", packet.Bytes()[0], packet.AccountedSize(), rawSize)
+	if packet.Bytes()[0] != 0x60 || packet.AccountedSize() != pool.MaxReceiveAccountedSize() {
+		t.Fatalf("maximum receive packet byte=%x charge=%d, want 60/%d", packet.Bytes()[0], packet.AccountedSize(), pool.MaxReceiveAccountedSize())
 	}
 	packet.Release()
+}
+
+func TestPacketPoolReceiveSizeClassesAndBudgetBoundAllRetainedBacking(t *testing.T) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(4 * pool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.AcquireReceiveBuffer(1209)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer, offset, ok := lease.Buffer()
+	if !ok || offset != PacketHeadroom {
+		t.Fatal("receive size-class lease is not writable")
+	}
+	if lease.AccountedSize() != PacketHeadroom+1280 || len(buffer) != PacketHeadroom+1280 {
+		t.Fatalf("1209-byte class charge/buffer = %d/%d, want %d", lease.AccountedSize(), len(buffer), PacketHeadroom+1280)
+	}
+	lease.Release()
+	stats := pool.ReceiveBufferStats()
+	if stats.LiveBytes != 0 || stats.CachedBytes != PacketHeadroom+1280 || stats.RetainedBytes != PacketHeadroom+1280 || stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("receive size-class cache stats = %+v", stats)
+	}
+
+	budgetPool, err := NewPacketPool(1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := budgetPool.SetReceiveBufferBudget(4 * budgetPool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	leases := make([]*ReceiveBufferLease, 0, 4)
+	for range 4 {
+		lease, acquireErr := budgetPool.AcquireReceiveBuffer(budgetPool.MaxReceivePayloadSize())
+		if acquireErr != nil {
+			t.Fatal(acquireErr)
+		}
+		leases = append(leases, lease)
+	}
+	if lease, acquireErr := budgetPool.AcquireReceiveBuffer(budgetPool.MaxReceivePayloadSize()); !errors.Is(acquireErr, ErrReceiveBufferBudget) || lease != nil {
+		t.Fatalf("over-budget acquire = (%v, %v), want budget error", lease, acquireErr)
+	}
+	stats = budgetPool.ReceiveBufferStats()
+	if stats.LiveBytes > stats.BudgetBytes || stats.RetainedBytes > stats.BudgetBytes || stats.BudgetRejects != 1 {
+		t.Fatalf("over-budget receive stats = %+v", stats)
+	}
+	for _, lease := range leases {
+		lease.Release()
+	}
+	stats = budgetPool.ReceiveBufferStats()
+	if stats.LiveBytes != 0 || stats.Acquired != stats.Released || stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("released receive budget stats = %+v", stats)
+	}
+}
+
+func TestPacketPoolReceiveCacheCleanupReturnsRetainedBudget(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(4 * pool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.AcquireReceiveBuffer(pool.MaxReceivePayloadSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+	if lease.pool.Load() != nil || lease.holder.Load() != nil {
+		t.Fatal("released receive lease retained its pool or backing holder")
+	}
+	stats := pool.ReceiveBufferStats()
+	if stats.LiveBytes != 0 || stats.CachedBytes != pool.MaxReceiveAccountedSize() || stats.RetainedBytes != stats.CachedBytes {
+		t.Fatalf("released receive cache stats = %+v", stats)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		debug.FreeOSMemory()
+		stats = pool.ReceiveBufferStats()
+		if stats.CachedBytes == 0 && stats.RetainedBytes == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("GC-dropped receive cache retained budget: %+v", stats)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if stats.Acquired != 1 || stats.Released != 1 {
+		t.Fatalf("GC cleanup changed receive lifecycle counters: %+v", stats)
+	}
+}
+
+func TestReceiveBufferLeaseReleaseObserverRacesExactlyOnce(t *testing.T) {
+	for range 100 {
+		pool, err := NewPacketPool(1280)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := pool.AcquireReceiveBuffer(1200)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var notifications atomic.Int32
+		start := make(chan struct{})
+		var wait sync.WaitGroup
+		wait.Add(2)
+		go func() {
+			defer wait.Done()
+			<-start
+			lease.BindReleaseObserver(func() { notifications.Add(1) })
+		}()
+		go func() {
+			defer wait.Done()
+			<-start
+			lease.Release()
+		}()
+		close(start)
+		wait.Wait()
+		lease.Release()
+		if notifications.Load() != 1 {
+			t.Fatalf("release notifications = %d, want 1", notifications.Load())
+		}
+		if observer := lease.observer.Load(); observer == nil || observer.fn != nil {
+			t.Fatal("released receive lease retained its observer callback")
+		}
+		stats := pool.ReceiveBufferStats()
+		if stats.Acquired != 1 || stats.Released != 1 || stats.LiveBytes != 0 {
+			t.Fatalf("raced release stats = %+v", stats)
+		}
+	}
+}
+
+func TestPacketPoolZeroLengthReceiveCannotHideMaximumBacking(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(pool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	classCharge := PacketHeadroom + receiveBufferClassBytes
+	count := pool.MaxReceiveAccountedSize() / classCharge
+	leases := make([]*ReceiveBufferLease, 0, count)
+	for range count {
+		lease, acquireErr := pool.AcquireReceiveBuffer(0)
+		if acquireErr != nil {
+			t.Fatal(acquireErr)
+		}
+		if lease.AccountedSize() != classCharge {
+			t.Fatalf("zero-length lease charge = %d, want %d", lease.AccountedSize(), classCharge)
+		}
+		leases = append(leases, lease)
+	}
+	if lease, acquireErr := pool.AcquireReceiveBuffer(0); !errors.Is(acquireErr, ErrReceiveBufferBudget) || lease != nil {
+		t.Fatalf("zero-length over-budget acquire = (%v, %v)", lease, acquireErr)
+	}
+	stats := pool.ReceiveBufferStats()
+	if stats.LiveBytes != count*classCharge || stats.RetainedBytes != stats.LiveBytes || stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("zero-length receive backing stats = %+v", stats)
+	}
+	for _, lease := range leases {
+		lease.Release()
+	}
+}
+
+func TestPacketPoolConcurrentReceiveBudgetInvariant(t *testing.T) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(8 * pool.MaxReceiveAccountedSize()); err != nil {
+		t.Fatal(err)
+	}
+	var wait sync.WaitGroup
+	for worker := range 32 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for iteration := range 500 {
+				size := 64 + (worker+iteration)%1440
+				lease, acquireErr := pool.AcquireReceiveBuffer(size)
+				if errors.Is(acquireErr, ErrReceiveBufferBudget) {
+					continue
+				}
+				if acquireErr != nil {
+					t.Errorf("receive acquire: %v", acquireErr)
+					return
+				}
+				buffer, offset, ok := lease.Buffer()
+				if !ok {
+					t.Error("live receive lease has no buffer")
+					return
+				}
+				buffer[offset] = byte(worker)
+				stats := pool.ReceiveBufferStats()
+				if stats.LiveBytes < 0 || stats.CachedBytes < 0 || stats.RetainedBytes < 0 ||
+					stats.LiveBytes > stats.BudgetBytes || stats.CachedBytes > stats.BudgetBytes ||
+					stats.RetainedBytes > stats.BudgetBytes {
+					lease.Release()
+					t.Errorf("receive budget invariant = %+v", stats)
+					return
+				}
+				lease.Release()
+			}
+		}()
+	}
+	wait.Wait()
+	deadline := time.Now().Add(5 * time.Second)
+	stats := pool.ReceiveBufferStats()
+	for stats.CachedBytes != stats.RetainedBytes && time.Now().Before(deadline) {
+		runtime.Gosched()
+		stats = pool.ReceiveBufferStats()
+	}
+	if stats.LiveBytes != 0 || stats.Acquired != stats.Released || stats.CachedBytes != stats.RetainedBytes ||
+		stats.CachedBytes < 0 || stats.RetainedBytes > stats.BudgetBytes {
+		t.Fatalf("final concurrent receive stats = %+v", stats)
+	}
 }
 
 func TestPacketPoolStaleReleaseCannotReclaimCurrentLease(t *testing.T) {
@@ -505,6 +803,44 @@ func BenchmarkPacketPoolAcquireReleaseParallel(b *testing.B) {
 				return
 			}
 			packet.Release()
+		}
+	})
+}
+
+func BenchmarkPacketPoolReceiveLease1200(b *testing.B) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(64 << 20); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		lease, acquireErr := pool.AcquireReceiveBuffer(1209)
+		if acquireErr != nil {
+			b.Fatal(acquireErr)
+		}
+		lease.Release()
+	}
+}
+
+func BenchmarkPacketPoolReceiveLease1200Parallel(b *testing.B) {
+	pool, err := NewPacketPool(1500)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := pool.SetReceiveBufferBudget(64 << 20); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			lease, acquireErr := pool.AcquireReceiveBuffer(1209)
+			if acquireErr != nil {
+				b.Fatal(acquireErr)
+			}
+			lease.Release()
 		}
 	})
 }

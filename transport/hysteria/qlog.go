@@ -235,11 +235,18 @@ func (m *Manager) quicConfig(run *managerRun, observeDefaultReno bool) *quic.Con
 	if run.pool != nil {
 		pool := run.pool
 		quicConfig.DatagramReceiveBufferAllocator = func(length int) quic.DatagramReceiveBuffer {
-			buffer, offset, release, err := pool.AcquireReceiveBuffer(length)
+			lease, err := pool.AcquireReceiveBuffer(length)
 			if err != nil {
-				return quic.DatagramReceiveBuffer{}
+				return quic.DatagramReceiveBuffer{Discard: true}
 			}
-			return quic.DatagramReceiveBuffer{Buffer: buffer, Offset: offset, Release: release}
+			buffer, offset, ok := lease.Buffer()
+			if !ok {
+				lease.Release()
+				return quic.DatagramReceiveBuffer{Discard: true}
+			}
+			return quic.DatagramReceiveBuffer{
+				Buffer: buffer, Offset: offset, Release: lease.Release, Attachment: lease,
+			}
 		}
 	}
 	var tracer func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace

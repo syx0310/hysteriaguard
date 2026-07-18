@@ -252,6 +252,50 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 	}
 }
 
+func TestManagerAllocatorMetricsIncludeEventReleasedAfterStop(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
+	stack.start(t)
+	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+	baseline := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveOwnedDirectActive
+	})
+
+	packetBytes := managerIPv4PacketProtocol(
+		[4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, connectip.IPProtocolICMP,
+		[]byte{8, 0, 0, 0, 0, 1, 0, 1},
+	)
+	packet := managerPacketWithHeadroomFromBytes(t, packetBytes, nil)
+	if result := managerSendCurrent(stack.client, stack.serverPeerID, packet); !result.Accepted() {
+		t.Fatalf("send = %+v", result)
+	}
+	event := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
+	})
+	defer event.Release()
+	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.ReceiveOwnedAdoptions > baseline.ReceiveOwnedAdoptions &&
+			snapshot.QUICDatagram.ReceiveAllocatorAcquired > baseline.QUICDatagram.ReceiveAllocatorAcquired &&
+			snapshot.QUICDatagram.ReceiveAllocatorOutstanding > 0
+	})
+
+	if err := stack.client.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stack.server.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID)
+	if stopped.QUICDatagram.ReceiveAllocatorOutstanding == 0 {
+		t.Fatal("retired session hid the event-owned receive lease")
+	}
+	event.Release()
+	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.QUICDatagram.ReceiveAllocatorAcquired == snapshot.QUICDatagram.ReceiveAllocatorReleased &&
+			snapshot.QUICDatagram.ReceiveAllocatorOutstanding == 0
+	})
+}
+
 func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
 	stack := newManagerLoopbackStackWithFallback(t, "reno")
 	stack.start(t)

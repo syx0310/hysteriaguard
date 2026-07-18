@@ -51,6 +51,8 @@ func testDatagramStats(scale uint64) session.DatagramStats {
 			ReceiveAllocatorOutstanding:   43 * scale,
 			ReceiveAllocatorHighWater:     44 * scale,
 			ReceiveAllocatorFallbacks:     45 * scale,
+			ReceiveAllocatorDiscards:      59 * scale,
+			ReceiveAllocatorDiscardBytes:  60 * scale,
 			ReceiveOwnedDelivered:         46 * scale,
 			ReceiveLegacyCopiedBytes:      47 * scale,
 			ReceiveLegacyCopyAllocations:  48 * scale,
@@ -126,6 +128,8 @@ func expectedQUICDatagramCounters(stats session.DatagramStats) QUICDatagramMetri
 		ReceiveAllocatorAcquired:      stats.QUIC.ReceiveAllocatorAcquired,
 		ReceiveAllocatorReleased:      stats.QUIC.ReceiveAllocatorReleased,
 		ReceiveAllocatorFallbacks:     stats.QUIC.ReceiveAllocatorFallbacks,
+		ReceiveAllocatorDiscards:      stats.QUIC.ReceiveAllocatorDiscards,
+		ReceiveAllocatorDiscardBytes:  stats.QUIC.ReceiveAllocatorDiscardBytes,
 		ReceiveOwnedDelivered:         stats.QUIC.ReceiveOwnedDelivered,
 		ReceiveLegacyCopiedBytes:      stats.QUIC.ReceiveLegacyCopiedBytes,
 		ReceiveLegacyCopyAllocations:  stats.QUIC.ReceiveLegacyCopyAllocations,
@@ -274,6 +278,44 @@ func TestQUICMetricSamplerSamplesStartTicksAndEnd(t *testing.T) {
 	}
 }
 
+func TestTransferredReceiveLeaseMetricsSurviveSessionGaugeRetirement(t *testing.T) {
+	metrics := NewMetrics()
+	id := transport.PeerID{1}
+	peer := metrics.peer(id)
+	binding := metrics.bindPeerDatagramGauges(id, peer)
+	pool, err := transport.NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.AcquireReceiveBuffer(1200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leases receiveLeaseMetricTracker
+	if !leases.bind(pool, lease, peer) {
+		t.Fatal("receive lease metric binding failed")
+	}
+	var tracker quicSessionMetricTracker
+	stats := session.DatagramStats{QUIC: quic.DatagramStats{
+		ReceiveAllocatorAcquired: 1, ReceiveAllocatorOutstanding: 1, ReceiveAllocatorHighWater: 1,
+	}}
+	tracker.observeDatagrams(stats, peer, binding, &leases)
+	metrics.peer(id).datagramGauges.clear(binding)
+	before := peer.snapshot(id).QUICDatagram
+	if before.ReceiveAllocatorAcquired != 1 || before.ReceiveAllocatorReleased != 0 || before.ReceiveAllocatorOutstanding != 1 {
+		t.Fatalf("retired outstanding lease metrics = %+v", before)
+	}
+
+	lease.Release()
+	stats.QUIC.ReceiveAllocatorReleased = 1
+	stats.QUIC.ReceiveAllocatorOutstanding = 0
+	tracker.observeDatagrams(stats, peer, binding, &leases)
+	after := peer.snapshot(id).QUICDatagram
+	if after.ReceiveAllocatorAcquired != 1 || after.ReceiveAllocatorReleased != 1 || after.ReceiveAllocatorOutstanding != 0 {
+		t.Fatalf("post-retirement release metrics = %+v", after)
+	}
+}
+
 func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 	metrics, err := NewMetricsWithLimit(1)
 	if err != nil {
@@ -372,6 +414,8 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		"hysteriaguard_peer_quic_datagram_receive_allocator_acquired_total",
 		"hysteriaguard_peer_quic_datagram_receive_allocator_released_total",
 		"hysteriaguard_peer_quic_datagram_receive_allocator_fallbacks_total",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_discards_total",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_discard_bytes_total",
 		"hysteriaguard_peer_quic_datagram_receive_owned_delivered_total",
 		"hysteriaguard_peer_quic_datagram_receive_legacy_copied_bytes_total",
 		"hysteriaguard_peer_quic_datagram_receive_legacy_copy_allocations_total",
@@ -423,7 +467,7 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 	}
 	wantValues := []uint64{
 		1, 2, 19, 20, 21, 22, 23, 24, 25,
-		3, 4, 5, 6, 7, 37, 38, 39, 40, 41, 42, 45, 46, 47, 48, 49,
+		3, 4, 5, 6, 7, 37, 38, 39, 40, 41, 42, 45, 59, 60, 46, 47, 48, 49,
 		8, 9, 50, 51, 10, 11, 12, 13,
 		14, 15, 16, 17, 18, 26, 27, 28, 29, 30, 52, 53, 54, 55, 56, 57, 58,
 		101, 102, 103, 104, 105,
@@ -452,7 +496,7 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		if gotValues[index] != wantValues[index] {
 			t.Fatalf("metric %s = %d, want %d", gotNames[index], gotValues[index], wantValues[index])
 		}
-		counter := index < 50
+		counter := index < 52
 		if strings.HasSuffix(gotNames[index], "_total") != counter {
 			t.Fatalf("metric kind suffix mismatch: %s", gotNames[index])
 		}

@@ -86,12 +86,13 @@ func newActiveBatchFixture(t testing.TB, sender packetBatchSession, mtu, queueBy
 	}
 	peer := &managedPeer{queue: queue, metrics: new(PeerMetrics)}
 	active := &activeSession{
-		manager:  manager,
-		run:      &managerRun{device: transport.DeviceConfig{TUNBatchSize: transport.MaxTUNBatchSize, RunGeneration: 1}},
-		peer:     peer,
-		outbound: sender,
-		ctx:      ctx,
-		cancel:   cancel,
+		receiveLeases: new(receiveLeaseMetricTracker),
+		manager:       manager,
+		run:           &managerRun{device: transport.DeviceConfig{TUNBatchSize: transport.MaxTUNBatchSize, RunGeneration: 1}},
+		peer:          peer,
+		outbound:      sender,
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	active.innerMTU.Store(int64(mtu))
 	peer.active = active

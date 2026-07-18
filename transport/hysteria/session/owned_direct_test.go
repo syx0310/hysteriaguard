@@ -238,12 +238,13 @@ func TestSessionOwnedDirectSinkRebasesCompleteL3PacketsAndReleasesDrops(t *testi
 	}
 
 	const quarterStreamPrefix = 2
+	attachment := &struct{ name string }{"lease"}
 	makeOwned := func(wire []byte, releases *atomic.Int32) quic.OwnedReceivedDatagram {
 		buffer := make([]byte, transport.PacketHeadroom+quarterStreamPrefix+len(wire))
 		offset := transport.PacketHeadroom + quarterStreamPrefix
 		copy(buffer[offset:], wire)
 		return quic.OwnedReceivedDatagram{
-			Buffer: buffer, Offset: offset, Length: len(wire), Release: func() { releases.Add(1) },
+			Buffer: buffer, Offset: offset, Length: len(wire), Release: func() { releases.Add(1) }, Attachment: attachment,
 		}
 	}
 	var validReleases, unknownReleases, malformedReleases atomic.Int32
@@ -266,8 +267,11 @@ func TestSessionOwnedDirectSinkRebasesCompleteL3PacketsAndReleasesDrops(t *testi
 		if len(batch) != 1 {
 			t.Fatalf("owned packet batch = %d, want 1", len(batch))
 		}
-		if batch[0].Offset != transport.PacketHeadroom || batch[0].Release == nil {
+		if batch[0].Offset != transport.PacketHeadroom || batch[0].Release == nil || batch[0].Attachment != attachment {
 			t.Fatalf("owned packet descriptor = %+v", batch[0])
+		}
+		if len(batch[0].Buffer) != batch[0].Offset+batch[0].Length || cap(batch[0].Buffer) != len(batch[0].Buffer) {
+			t.Fatalf("owned packet buffer bounds = len %d cap %d offset %d length %d", len(batch[0].Buffer), cap(batch[0].Buffer), batch[0].Offset, batch[0].Length)
 		}
 		got = append([]byte(nil), batch[0].Bytes()...)
 		batch[0].Bytes()[0] ^= 0x0f

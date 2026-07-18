@@ -8,11 +8,15 @@ package transport
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
 
-var ErrInvalidPacketBuffer = errors.New("invalid packet buffer")
+var (
+	ErrInvalidPacketBuffer = errors.New("invalid packet buffer")
+	ErrReceiveBufferBudget = errors.New("receive buffer budget exhausted")
+)
 
 // Packet owns one complete IP packet and its backing buffer. Bytes and Buffer
 // are borrowed views valid only until ownership is transferred or Release is
@@ -94,7 +98,7 @@ func NewPacketCopy(data []byte) *Packet {
 }
 
 func (p *Packet) Bytes() []byte {
-	if p == nil {
+	if p == nil || p.released.Load() {
 		return nil
 	}
 	return p.buffer[p.offset : p.offset+p.size]
@@ -102,7 +106,7 @@ func (p *Packet) Bytes() []byte {
 
 // Buffer returns a TUN-compatible backing slice and the payload offset.
 func (p *Packet) Buffer() ([]byte, int) {
-	if p == nil {
+	if p == nil || p.released.Load() {
 		return nil, 0
 	}
 	return p.buffer[:p.offset+p.size], p.offset
@@ -115,12 +119,12 @@ func (p *Packet) Len() int {
 	return p.size
 }
 
-// AccountedSize is the immutable payload-storage charge used by ownership
-// queues. Pool packets are charged at their full reusable payload capacity,
-// preventing tiny packets from hiding a maximum-MTU backing buffer behind a
-// byte limit. PacketHeadroom and queue-node overhead are bounded separately by
-// MaxQueuedPackets. Arbitrary objects retained by a trusted release callback
-// are not Packet-owned storage and are outside this accounting contract.
+// AccountedSize is the immutable backing-storage charge used by ownership
+// queues. Ordinary pool packets are charged at their full reusable payload
+// capacity, preventing tiny packets from hiding a maximum-MTU backing behind a
+// byte limit. Receive-adopted packets include headroom in their exact size-class
+// charge because they can exist below product queue count limits. Ordinary pool
+// headroom and queue-node overhead are bounded separately by MaxQueuedPackets.
 func (p *Packet) AccountedSize() int {
 	if p == nil {
 		return 0
@@ -160,11 +164,16 @@ func (p *Packet) ReleaseDeferred() (PacketReleaseCallbacks, bool) {
 	if p == nil || !p.released.CompareAndSwap(false, true) {
 		return PacketReleaseCallbacks{}, false
 	}
-	if p.reclaim != nil {
-		p.reclaim()
+	reclaim := p.reclaim
+	p.reclaim = nil
+	if reclaim != nil {
+		reclaim()
 	} else if p.pool != nil && p.pooledBuffer != nil {
 		p.pool.buffers.Put(p.pooledBuffer)
 	}
+	p.buffer = nil
+	p.pool = nil
+	p.pooledBuffer = nil
 	if p.release == nil {
 		return PacketReleaseCallbacks{}, true
 	}
@@ -178,26 +187,209 @@ func (p *Packet) Released() bool {
 	return p == nil || p.released.Load()
 }
 
+const (
+	receiveBufferClassBytes           = 128
+	receiveBufferAccountingShardCount = 64
+	defaultReceiveBufferLeaseCap      = 128
+	maximumReceiveBufferCacheBytes    = 16 << 20
+)
+
+const (
+	receiveLeaseAllocatorOwned uint32 = iota + 1
+	receiveLeasePacketOwned
+	receiveLeaseReleased
+)
+
+type receiveBufferHolder struct {
+	buffer     []byte
+	classIndex int
+	retention  *receiveBufferRetention
+}
+
+type receiveBufferRetention struct {
+	accounting    *receiveBufferAccounting
+	charge        int64
+	shardIndex    int
+	retained      atomic.Bool
+	cacheReserved atomic.Bool
+	cached        atomic.Bool
+}
+
+type receiveLeaseReleaseObserver struct {
+	once sync.Once
+	fn   func()
+}
+
+func (o *receiveLeaseReleaseObserver) notify() {
+	if o != nil {
+		o.once.Do(func() {
+			fn := o.fn
+			o.fn = nil
+			fn()
+		})
+	}
+}
+
+// ReceiveBufferLease is an unforgeable allocation capability returned by a
+// PacketPool. Its fields are private so only that pool can validate and transfer
+// the backing into a Packet.
+type ReceiveBufferLease struct {
+	pool      atomic.Pointer[PacketPool]
+	holder    atomic.Pointer[receiveBufferHolder]
+	requested int
+	charge    int
+	state     atomic.Uint32
+	observer  atomic.Pointer[receiveLeaseReleaseObserver]
+}
+
+// Buffer returns the writable receive storage and payload offset while the
+// lease is allocator-owned. The returned slice must not outlive Release or a
+// successful AdoptReceiveBuffer call.
+func (l *ReceiveBufferLease) Buffer() ([]byte, int, bool) {
+	if l == nil || l.state.Load() != receiveLeaseAllocatorOwned {
+		return nil, 0, false
+	}
+	holder := l.holder.Load()
+	if holder == nil {
+		return nil, 0, false
+	}
+	return holder.buffer, PacketHeadroom, true
+}
+
+// AccountedSize is the complete backing charge, including TUN headroom.
+func (l *ReceiveBufferLease) AccountedSize() int {
+	if l == nil {
+		return 0
+	}
+	return l.charge
+}
+
+// BindReleaseObserver installs one lifecycle observer. If Release already won
+// the race, the observer is notified before this method returns.
+func (l *ReceiveBufferLease) BindReleaseObserver(fn func()) bool {
+	if l == nil || fn == nil {
+		return false
+	}
+	observer := &receiveLeaseReleaseObserver{fn: fn}
+	if !l.observer.CompareAndSwap(nil, observer) {
+		return false
+	}
+	if l.state.Load() == receiveLeaseReleased {
+		observer.notify()
+	}
+	return true
+}
+
+// BindReceiveBufferLease validates pool provenance before installing a release
+// observer. It does not transfer allocator ownership.
+func (p *PacketPool) BindReceiveBufferLease(l *ReceiveBufferLease, fn func()) bool {
+	if !p.OwnsReceiveBufferLease(l) {
+		return false
+	}
+	return l.BindReleaseObserver(fn)
+}
+
+// OwnsReceiveBufferLease reports whether l is a live capability from p.
+func (p *PacketPool) OwnsReceiveBufferLease(l *ReceiveBufferLease) bool {
+	if p == nil || l == nil || l.pool.Load() != p || l.holder.Load() == nil {
+		return false
+	}
+	state := l.state.Load()
+	return state == receiveLeaseAllocatorOwned || state == receiveLeasePacketOwned
+}
+
+// Release returns the backing to its bounded cache at most once.
+func (l *ReceiveBufferLease) Release() {
+	if l == nil {
+		return
+	}
+	previous := l.state.Swap(receiveLeaseReleased)
+	if previous != receiveLeaseAllocatorOwned && previous != receiveLeasePacketOwned {
+		return
+	}
+	pool := l.pool.Swap(nil)
+	holder := l.holder.Swap(nil)
+	if pool != nil && holder != nil {
+		pool.releaseReceiveBuffer(holder, l.charge)
+	}
+	if observer := l.observer.Load(); observer != nil {
+		observer.notify()
+	}
+}
+
+// ReceiveBufferPoolStats reports storage retained by allocator-owned leases,
+// adopted packets, and the bounded reusable cache.
+type ReceiveBufferPoolStats struct {
+	BudgetBytes            int
+	LiveBytes              int
+	CachedBytes            int
+	RetainedBytes          int
+	LiveHighWaterBytes     int
+	RetainedHighWaterBytes int
+	Acquired               uint64
+	Released               uint64
+	BudgetRejects          uint64
+}
+
+type receiveBufferAccountingShard struct {
+	liveBytes     atomic.Int64
+	cachedBytes   atomic.Int64
+	liveHighWater atomic.Int64
+	acquired      atomic.Uint64
+	released      atomic.Uint64
+	_             [24]byte
+}
+
+// Accounting is separate from receiveBufferPool so an AddCleanup argument
+// cannot reach its holder target through the sync.Pool object graph. Retained
+// backing stays charged until explicit discard or cleanup, so delayed cleanup
+// can only overestimate memory use, never permit a budget overrun.
+type receiveBufferAccounting struct {
+	budget            atomic.Int64
+	cacheLimit        atomic.Int64
+	cacheReserved     atomic.Int64
+	retainedBytes     atomic.Int64
+	retainedHighWater atomic.Int64
+	budgetRejects     atomic.Uint64
+	nextShard         atomic.Uint64
+	shards            [receiveBufferAccountingShardCount]receiveBufferAccountingShard
+}
+
+type receiveBufferPool struct {
+	free       []sync.Pool
+	accounting *receiveBufferAccounting
+}
+
 // PacketPool supplies buffers with PacketHeadroom bytes before the payload.
 // Packet objects themselves are deliberately not reused: a stale Release on a
 // reused object could otherwise release a new owner's buffer.
 type PacketPool struct {
-	maxPacketSize  int
-	buffers        sync.Pool
-	receiveBuffers sync.Pool
+	maxPacketSize int
+	buffers       sync.Pool
+	receive       receiveBufferPool
 }
 
 func NewPacketPool(maxPacketSize int) (*PacketPool, error) {
 	if maxPacketSize <= 0 || maxPacketSize > MaxInnerPacketSize {
 		return nil, fmt.Errorf("max packet size %d: %w", maxPacketSize, ErrInvalidPacketBuffer)
 	}
-	pool := &PacketPool{maxPacketSize: maxPacketSize}
+	maximumPayload := maxPacketSize + PacketReceiveFramingBytes
+	maximumAccounted := PacketHeadroom + maximumPayload
+	classCount := (maximumPayload + receiveBufferClassBytes - 1) / receiveBufferClassBytes
+	defaultBudget := maximumAccounted * defaultReceiveBufferLeaseCap
+	free := make([]sync.Pool, classCount)
+	accounting := &receiveBufferAccounting{}
+	pool := &PacketPool{
+		maxPacketSize: maxPacketSize,
+		receive: receiveBufferPool{
+			free:       free,
+			accounting: accounting,
+		},
+	}
+	accounting.budget.Store(int64(defaultBudget))
+	accounting.cacheLimit.Store(int64(min(defaultBudget/4, maximumReceiveBufferCacheBytes)))
 	pool.buffers.New = func() any {
 		buffer := make([]byte, PacketHeadroom+maxPacketSize)
-		return &buffer
-	}
-	pool.receiveBuffers.New = func() any {
-		buffer := make([]byte, PacketHeadroom+maxPacketSize+PacketReceiveFramingBytes)
 		return &buffer
 	}
 	return pool, nil
@@ -205,46 +397,259 @@ func NewPacketPool(maxPacketSize int) (*PacketPool, error) {
 
 func (p *PacketPool) MaxPacketSize() int { return p.maxPacketSize }
 
-// MaxReceiveAccountedSize is the complete non-headroom backing charge retained
-// by an adopted receive packet, including the bounded wire-framing tail.
-func (p *PacketPool) MaxReceiveAccountedSize() int {
+// MaxReceivePayloadSize is the largest framed QUIC DATAGRAM payload accepted by
+// this pool.
+func (p *PacketPool) MaxReceivePayloadSize() int {
 	if p == nil {
 		return 0
 	}
 	return p.maxPacketSize + PacketReceiveFramingBytes
 }
 
-// AcquireReceiveBuffer returns pool-owned storage for one framed receive
-// payload. The caller writes at PacketHeadroom and must invoke release exactly
-// once unless the buffer is transferred to AdoptTrustedReceiveBuffer. Framing
-// bytes are removed by rebasing the slice, not by moving the inner IP packet.
-func (p *PacketPool) AcquireReceiveBuffer(size int) (buffer []byte, offset int, release func(), err error) {
-	maximum := 0
-	if p != nil {
-		maximum = p.MaxReceiveAccountedSize()
+// MaxReceiveAccountedSize is the complete backing charge retained by a maximum
+// receive packet, including TUN headroom and the bounded wire-framing tail.
+func (p *PacketPool) MaxReceiveAccountedSize() int {
+	if p == nil {
+		return 0
 	}
-	if p == nil || size < 0 || size > maximum {
-		return nil, 0, nil, fmt.Errorf("receive payload size %d exceeds pool maximum %d: %w", size, maximum, ErrInvalidPacketBuffer)
-	}
-	pooledBuffer := p.receiveBuffers.Get().(*[]byte)
-	canonical := *pooledBuffer
-	return canonical, PacketHeadroom, sync.OnceFunc(func() {
-		*pooledBuffer = canonical
-		p.receiveBuffers.Put(pooledBuffer)
-	}), nil
+	return PacketHeadroom + p.MaxReceivePayloadSize()
 }
 
-// AdoptTrustedReceiveBuffer transfers a lease returned by
-// AcquireReceiveBuffer into a Packet without copying. It is intentionally a
-// trusted integration API: arbitrary external buffers must use NewPacket so a
-// full-slice expression cannot hide an oversized allocation. buffer must be
-// rebased so the complete inner IP packet starts at PacketHeadroom.
-func (p *PacketPool) AdoptTrustedReceiveBuffer(buffer []byte, offset, size int, release func()) (*Packet, error) {
-	if p == nil || release == nil || offset != PacketHeadroom || size < 0 || size > p.maxPacketSize ||
-		offset > len(buffer) || size > len(buffer)-offset || cap(buffer) > PacketHeadroom+p.MaxReceiveAccountedSize() {
+// SetReceiveBufferBudget replaces the process-run receive backing limit. It must
+// be called before the first receive allocation.
+func (p *PacketPool) SetReceiveBufferBudget(bytes int) error {
+	if p == nil || bytes < p.MaxReceiveAccountedSize() {
+		return ErrInvalidPacketBuffer
+	}
+	accounting := p.receive.accounting
+	if accounting == nil || accounting.totalAcquired() != 0 || accounting.totalLiveBytes() != 0 {
+		return ErrInvalidPacketBuffer
+	}
+	accounting.budget.Store(int64(bytes))
+	accounting.cacheLimit.Store(int64(min(bytes/4, maximumReceiveBufferCacheBytes)))
+	return nil
+}
+
+func (p *PacketPool) receiveClass(size int) (index, charge int, ok bool) {
+	maximum := 0
+	if p != nil {
+		maximum = p.MaxReceivePayloadSize()
+	}
+	if p == nil || size < 0 || size > maximum {
+		return 0, 0, false
+	}
+	capacity := max(size, 1)
+	index = (capacity - 1) / receiveBufferClassBytes
+	capacity = min((index+1)*receiveBufferClassBytes, maximum)
+	charge = PacketHeadroom + capacity
+	return index, charge, true
+}
+
+// AcquireReceiveBuffer reserves size-classed storage for one framed DATAGRAM.
+// Its live and cached backing remain within the configured process-run budget.
+func (p *PacketPool) AcquireReceiveBuffer(size int) (*ReceiveBufferLease, error) {
+	classIndex, charge, ok := p.receiveClass(size)
+	if !ok {
+		maximum := 0
+		if p != nil {
+			maximum = p.MaxReceivePayloadSize()
+		}
+		return nil, fmt.Errorf("receive payload size %d exceeds pool maximum %d: %w", size, maximum, ErrInvalidPacketBuffer)
+	}
+
+	accounting := p.receive.accounting
+	var holder *receiveBufferHolder
+	if cached := p.receive.free[classIndex].Get(); cached != nil {
+		holder = cached.(*receiveBufferHolder)
+		retention := holder.retention
+		if !retention.cached.Swap(false) {
+			panic("transport: receive buffer cache returned a non-cached holder")
+		}
+		accounting.shards[retention.shardIndex].cachedBytes.Add(-retention.charge)
+	} else {
+		if !reserveAtomicBytes(&accounting.retainedBytes, accounting.budget.Load(), int64(charge)) {
+			accounting.budgetRejects.Add(1)
+			return nil, ErrReceiveBufferBudget
+		}
+		updateAtomicInt64HighWater(&accounting.retainedHighWater, accounting.retainedBytes.Load())
+		shardIndex := int(accounting.nextShard.Add(1)-1) & (receiveBufferAccountingShardCount - 1)
+		retention := &receiveBufferRetention{
+			accounting: accounting,
+			charge:     int64(charge),
+			shardIndex: shardIndex,
+		}
+		retention.retained.Store(true)
+		holder = &receiveBufferHolder{
+			buffer:     make([]byte, charge),
+			classIndex: classIndex,
+			retention:  retention,
+		}
+		runtime.AddCleanup(holder, cleanupReceiveBufferHolder, retention)
+	}
+	stats := &accounting.shards[holder.retention.shardIndex]
+	live := stats.liveBytes.Add(int64(charge))
+	updateAtomicInt64HighWater(&stats.liveHighWater, live)
+	stats.acquired.Add(1)
+	lease := &ReceiveBufferLease{requested: size, charge: charge}
+	lease.pool.Store(p)
+	lease.holder.Store(holder)
+	lease.state.Store(receiveLeaseAllocatorOwned)
+	return lease, nil
+}
+
+func reserveAtomicBytes(destination *atomic.Int64, limit, charge int64) bool {
+	for {
+		current := destination.Load()
+		if charge > limit-current {
+			return false
+		}
+		if destination.CompareAndSwap(current, current+charge) {
+			return true
+		}
+	}
+}
+
+func updateAtomicInt64HighWater(destination *atomic.Int64, current int64) {
+	for {
+		highWater := destination.Load()
+		if current <= highWater || destination.CompareAndSwap(highWater, current) {
+			return
+		}
+	}
+}
+
+func cleanupReceiveBufferHolder(retention *receiveBufferRetention) {
+	if retention == nil || retention.accounting == nil {
+		return
+	}
+	accounting := retention.accounting
+	if retention.cached.Swap(false) {
+		accounting.shards[retention.shardIndex].cachedBytes.Add(-retention.charge)
+	}
+	if retention.cacheReserved.Swap(false) {
+		accounting.cacheReserved.Add(-retention.charge)
+	}
+	if retention.retained.Swap(false) {
+		accounting.retainedBytes.Add(-retention.charge)
+	}
+}
+
+func (p *PacketPool) releaseReceiveBuffer(holder *receiveBufferHolder, charge int) {
+	retention := holder.retention
+	accounting := retention.accounting
+	stats := &accounting.shards[retention.shardIndex]
+	stats.liveBytes.Add(-int64(charge))
+	stats.released.Add(1)
+	// A holder keeps its cache reservation while alternating between live and
+	// cached states. The uncontended reuse path therefore avoids a global CAS.
+	if retention.cacheReserved.Load() || reserveAtomicBytes(&accounting.cacheReserved, accounting.cacheLimit.Load(), retention.charge) {
+		retention.cacheReserved.Store(true)
+		retention.cached.Store(true)
+		stats.cachedBytes.Add(retention.charge)
+		p.receive.free[holder.classIndex].Put(holder)
+		runtime.KeepAlive(holder)
+		return
+	}
+	if retention.retained.Swap(false) {
+		accounting.retainedBytes.Add(-retention.charge)
+	}
+}
+
+// ReceiveBufferStats returns a concurrent-safe receive backing snapshot. Fields
+// can advance between loads. Live high water is a conservative sum of shard
+// high-water marks and is clamped to the hard retained-backing budget.
+func (p *PacketPool) ReceiveBufferStats() ReceiveBufferPoolStats {
+	if p == nil || p.receive.accounting == nil {
+		return ReceiveBufferPoolStats{}
+	}
+	accounting := p.receive.accounting
+	liveBytes := accounting.totalLiveBytes()
+	cachedBytes := accounting.totalCachedBytes()
+	liveHighWater := accounting.totalLiveHighWaterBytes()
+	acquired := accounting.totalAcquired()
+	released := accounting.totalReleased()
+	budget := accounting.budget.Load()
+	retainedHighWater := accounting.retainedHighWater.Load()
+	return ReceiveBufferPoolStats{
+		BudgetBytes:            int(budget),
+		LiveBytes:              int(min(liveBytes, budget)),
+		CachedBytes:            int(min(cachedBytes, budget)),
+		RetainedBytes:          int(accounting.retainedBytes.Load()),
+		LiveHighWaterBytes:     int(min(liveHighWater, retainedHighWater)),
+		RetainedHighWaterBytes: int(retainedHighWater),
+		Acquired:               acquired,
+		Released:               released,
+		BudgetRejects:          accounting.budgetRejects.Load(),
+	}
+}
+
+func (a *receiveBufferAccounting) totalLiveBytes() int64 {
+	var total int64
+	for index := range a.shards {
+		total += a.shards[index].liveBytes.Load()
+	}
+	return total
+}
+
+func (a *receiveBufferAccounting) totalCachedBytes() int64 {
+	var total int64
+	for index := range a.shards {
+		total += a.shards[index].cachedBytes.Load()
+	}
+	return total
+}
+
+func (a *receiveBufferAccounting) totalLiveHighWaterBytes() int64 {
+	var total int64
+	for index := range a.shards {
+		total += a.shards[index].liveHighWater.Load()
+	}
+	return total
+}
+
+func (a *receiveBufferAccounting) totalAcquired() uint64 {
+	var total uint64
+	for index := range a.shards {
+		total += a.shards[index].acquired.Load()
+	}
+	return total
+}
+
+func (a *receiveBufferAccounting) totalReleased() uint64 {
+	var total uint64
+	for index := range a.shards {
+		total += a.shards[index].released.Load()
+	}
+	return total
+}
+
+// AdoptReceiveBuffer transfers a capability returned by this pool into a Packet
+// without copying. buffer must expose exact TUN headroom after removing no more
+// than PacketReceiveFramingBytes from the original receive payload.
+func (p *PacketPool) AdoptReceiveBuffer(lease *ReceiveBufferLease, buffer []byte, offset, size int, release func()) (*Packet, error) {
+	if p == nil || lease == nil || release == nil || lease.pool.Load() != p ||
+		lease.state.Load() != receiveLeaseAllocatorOwned || offset != PacketHeadroom || size < 0 || size > p.maxPacketSize ||
+		len(buffer) != offset+size || cap(buffer) != len(buffer) || len(buffer) == 0 {
 		return nil, ErrInvalidPacketBuffer
 	}
-	return newPacket(buffer, offset, size, p.MaxReceiveAccountedSize(), release, nil)
+	holder := lease.holder.Load()
+	if holder == nil {
+		return nil, ErrInvalidPacketBuffer
+	}
+	canonical := holder.buffer
+	framingBytes := lease.requested - size
+	if framingBytes < 0 || framingBytes > PacketReceiveFramingBytes || framingBytes >= len(canonical) ||
+		&buffer[0] != &canonical[framingBytes] {
+		return nil, ErrInvalidPacketBuffer
+	}
+	if !lease.state.CompareAndSwap(receiveLeaseAllocatorOwned, receiveLeasePacketOwned) {
+		return nil, ErrInvalidPacketBuffer
+	}
+	reclaim := func() {
+		defer lease.Release()
+		release()
+	}
+	return newPacket(buffer, offset, size, lease.charge, reclaim, nil)
 }
 
 func (p *PacketPool) Acquire(size int) (*Packet, error) {
