@@ -413,6 +413,37 @@ func TestRawDeviceMetricsSeparateQueueLifecycleReasons(t *testing.T) {
 	}
 }
 
+func TestRawDeviceMetricsSnapshotKeepsLegacyEvictionFieldsZero(t *testing.T) {
+	queue, err := newRawInboundQueue(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := &RawDevice{inbound: queue}
+	var releases atomic.Int32
+	newPacket := func() *transport.Packet {
+		return newRawReleasePacket(t, []byte{1}, 0, func() { releases.Add(1) })
+	}
+
+	mutation, callbacks := queue.enqueueDeferred(rawInboundPacket{packet: newPacket()})
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+	mutation, callbacks = queue.enqueueDeferred(rawInboundPacket{packet: newPacket()})
+	device.metrics.observeInboundQueue(mutation)
+	callbacks.Run()
+
+	snapshot := device.MetricsSnapshot()
+	if snapshot.InboundQueueTailDroppedPackets != 1 || snapshot.InboundQueueTailDroppedBytes != 1 {
+		t.Fatalf("tail-drop snapshot = %+v", snapshot)
+	}
+	if snapshot.InboundQueueEvictedPackets != 0 || snapshot.InboundQueueEvictedBytes != 0 {
+		t.Fatalf("deprecated eviction fields must remain zero: %+v", snapshot)
+	}
+	queue.close()
+	if got := releases.Load(); got != 2 {
+		t.Fatalf("release count = %d, want 2", got)
+	}
+}
+
 func TestRawInboundQueueConcurrentBatchOwnershipAndMetrics(t *testing.T) {
 	const (
 		batchSize = 16

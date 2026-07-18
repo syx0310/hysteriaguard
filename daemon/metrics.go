@@ -80,6 +80,10 @@ func writeRawDevicePrometheus(writer io.Writer, snapshot device.RawDeviceMetrics
 		{"raw_inbound_queue_accepted_bytes_total", snapshot.InboundQueueAcceptedBytes},
 		{"raw_inbound_queue_dropped_packets_total", snapshot.InboundQueueDroppedPackets},
 		{"raw_inbound_queue_dropped_bytes_total", snapshot.InboundQueueDroppedBytes},
+		// Compatibility series stay present but never disguise tail drops as
+		// resident eviction.
+		{"raw_inbound_queue_evicted_packets_total", 0},
+		{"raw_inbound_queue_evicted_bytes_total", 0},
 		{"raw_inbound_queue_tail_dropped_packets_total", snapshot.InboundQueueTailDroppedPackets},
 		{"raw_inbound_queue_tail_dropped_bytes_total", snapshot.InboundQueueTailDroppedBytes},
 		{"raw_inbound_queue_oversize_packets_total", snapshot.InboundQueueOversizePackets},

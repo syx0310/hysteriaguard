@@ -24,32 +24,38 @@ type RawDeviceMetricsSnapshot struct {
 	InboundQueueDroppedBytes       uint64
 	InboundQueueTailDroppedPackets uint64
 	InboundQueueTailDroppedBytes   uint64
-	InboundQueueOversizePackets    uint64
-	InboundQueueOversizeBytes      uint64
-	InboundQueueClosedPackets      uint64
-	InboundQueueClosedBytes        uint64
-	InboundQueueNotRunningPackets  uint64
-	InboundQueueNotRunningBytes    uint64
-	InboundQueueLifecyclePackets   uint64
-	InboundQueueLifecycleBytes     uint64
-	InboundQueueRejectedPackets    uint64
-	InboundQueueRejectedBytes      uint64
-	InboundQueuePackets            uint64
-	InboundQueueBytes              uint64
-	InboundQueueHighWaterPackets   uint64
-	InboundQueueHighWaterBytes     uint64
-	TUNRejectedPackets             uint64
-	TUNRejectedBytes               uint64
-	TUNStalePackets                uint64
-	TUNStaleBytes                  uint64
-	TUNNotRunningPackets           uint64
-	TUNNotRunningBytes             uint64
-	TUNWriteDroppedPackets         uint64
-	TUNWriteDroppedBytes           uint64
-	TUNWriteAmbiguousPackets       uint64
-	TUNWriteAmbiguousBytes         uint64
-	TUNConsumedPackets             uint64
-	TUNConsumedBytes               uint64
+	// Deprecated: the inbound queue preserves residents under pressure. This
+	// compatibility field is always zero; use InboundQueueTailDroppedPackets.
+	InboundQueueEvictedPackets uint64
+	// Deprecated: the inbound queue preserves residents under pressure. This
+	// compatibility field is always zero; use InboundQueueTailDroppedBytes.
+	InboundQueueEvictedBytes      uint64
+	InboundQueueOversizePackets   uint64
+	InboundQueueOversizeBytes     uint64
+	InboundQueueClosedPackets     uint64
+	InboundQueueClosedBytes       uint64
+	InboundQueueNotRunningPackets uint64
+	InboundQueueNotRunningBytes   uint64
+	InboundQueueLifecyclePackets  uint64
+	InboundQueueLifecycleBytes    uint64
+	InboundQueueRejectedPackets   uint64
+	InboundQueueRejectedBytes     uint64
+	InboundQueuePackets           uint64
+	InboundQueueBytes             uint64
+	InboundQueueHighWaterPackets  uint64
+	InboundQueueHighWaterBytes    uint64
+	TUNRejectedPackets            uint64
+	TUNRejectedBytes              uint64
+	TUNStalePackets               uint64
+	TUNStaleBytes                 uint64
+	TUNNotRunningPackets          uint64
+	TUNNotRunningBytes            uint64
+	TUNWriteDroppedPackets        uint64
+	TUNWriteDroppedBytes          uint64
+	TUNWriteAmbiguousPackets      uint64
+	TUNWriteAmbiguousBytes        uint64
+	TUNConsumedPackets            uint64
+	TUNConsumedBytes              uint64
 }
 
 type rawDeviceMetrics struct {
@@ -135,6 +141,8 @@ func (m *rawDeviceMetrics) snapshot(inbound *rawInboundQueue) RawDeviceMetricsSn
 		InboundQueueDroppedBytes:       m.inboundQueueDroppedBytes.Load(),
 		InboundQueueTailDroppedPackets: m.inboundQueueTailDroppedPackets.Load(),
 		InboundQueueTailDroppedBytes:   m.inboundQueueTailDroppedBytes.Load(),
+		InboundQueueEvictedPackets:     0,
+		InboundQueueEvictedBytes:       0,
 		InboundQueueOversizePackets:    m.inboundQueueOversizePackets.Load(),
 		InboundQueueOversizeBytes:      m.inboundQueueOversizeBytes.Load(),
 		InboundQueueClosedPackets:      m.inboundQueueClosedPackets.Load(),
