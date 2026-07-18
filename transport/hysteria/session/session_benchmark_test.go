@@ -27,6 +27,15 @@ type ownedDiscardDatagramStream struct {
 	*discardDatagramStream
 }
 
+type directDiscardDatagramStream struct {
+	*discardDatagramStream
+	sink http3.DatagramBatchSink
+}
+
+type benchmarkRegistration struct{}
+
+func (benchmarkRegistration) Close() error { return nil }
+
 func newDiscardDatagramStream() *discardDatagramStream {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &discardDatagramStream{ctx: ctx, cancel: cancel}
@@ -89,6 +98,11 @@ func (s *ownedDiscardDatagramStream) SendOwnedDatagramsBatch(ctx context.Context
 		}
 	}
 	return len(datagrams), nil
+}
+
+func (s *directDiscardDatagramStream) RegisterDatagramBatchSink(_ int, sink http3.DatagramBatchSink) (io.Closer, error) {
+	s.sink = sink
+	return benchmarkRegistration{}, nil
 }
 
 func benchmarkReceiveSession(b *testing.B, nativeBatch bool) *Session {
@@ -298,6 +312,43 @@ func BenchmarkSessionSendOwnedPackets(b *testing.B) {
 				if sent, err := s.SendOwnedPackets(ctx, packets); err != nil || sent != len(packets) {
 					b.Fatalf("SendOwnedPackets = (%d, %v)", sent, err)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkSessionDirectPacketSink(b *testing.B) {
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
+			stream := &directDiscardDatagramStream{discardDatagramStream: newDiscardDatagramStream()}
+			s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			s.start()
+			b.Cleanup(func() { _ = s.Close() })
+			packet := testIPv4Packet(make([]byte, 1180))
+			datagrams := make([][]byte, batchSize)
+			for index := range datagrams {
+				datagrams[index], err = connectip.AppendIPDatagram(nil, packet, DefaultMaxPacketBytes)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			registration, err := s.RegisterPacketBatchSink(batchSize, func(packets [][]byte) {
+				if len(packets) != batchSize {
+					b.Fatalf("direct packets = %d, want %d", len(packets), batchSize)
+				}
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = registration.Close() })
+			b.ReportAllocs()
+			b.SetBytes(int64(len(packet) * batchSize))
+			b.ResetTimer()
+			for b.Loop() {
+				stream.sink(datagrams)
 			}
 		})
 	}

@@ -67,8 +67,8 @@ func (s *Session) RegisterPacketBatchSink(maxBatch int, sink func([][]byte)) (io
 		MaxDatagramBytes: s.limits.MaxDatagramBytes,
 		MaxPacketBytes:   s.limits.MaxPacketBytes,
 	}
+	var packets [nativeDatagramBatchSize][]byte
 	registration, err := stream.RegisterDatagramBatchSink(maxBatch, func(datagrams [][]byte) {
-		var packets [nativeDatagramBatchSize][]byte
 		accepted := 0
 		for index, datagram := range datagrams {
 			packet, known, parseErr := connectip.ParseIPDatagramWithLimits(datagram, datagramLimits)
