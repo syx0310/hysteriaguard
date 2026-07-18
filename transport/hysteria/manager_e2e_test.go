@@ -135,6 +135,72 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	}
 }
 
+func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
+	stack.start(t)
+	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+
+	clientBefore := managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveDirectActive
+	})
+	serverBefore := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveDirectActive
+	})
+
+	clientIPv6 := netip.MustParseAddr("2001:db8:10::2").As16()
+	serverIPv6 := netip.MustParseAddr("2001:db8:11::2").As16()
+	packets := [][]byte{
+		managerIPv4PacketProtocol([4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, connectip.IPProtocolICMP, []byte{8, 0, 0, 0, 0, 1, 0, 1}),
+		managerIPv6PacketProtocol(clientIPv6, serverIPv6, connectip.IPProtocolICMPv6, []byte{128, 0, 0, 0, 0, 1, 0, 1}),
+		managerIPv4PacketProtocol([4]byte{10, 0, 0, 3}, [4]byte{10, 1, 0, 3}, 253, []byte("ipv4 protocol 253")),
+		managerIPv6PacketProtocol(clientIPv6, serverIPv6, 253, []byte("ipv6 next-header 253")),
+	}
+	released := make([]chan struct{}, len(packets))
+	for index, packetBytes := range packets {
+		released[index] = make(chan struct{})
+		packet := managerPacketWithHeadroomFromBytes(t, packetBytes, func() { close(released[index]) })
+		if result := managerSendCurrent(stack.client, stack.serverPeerID, packet); !result.Accepted() {
+			t.Fatalf("send packet %d = %+v", index, result)
+		}
+	}
+	for index := range released {
+		managerAwaitSignal(t, released[index], fmt.Sprintf("owned packet %d serialization release", index))
+	}
+
+	var received [][]byte
+	for len(received) < len(packets) {
+		event := managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+			return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
+		})
+		for _, packet := range managerEventPackets(event) {
+			received = append(received, append([]byte(nil), packet.Bytes()...))
+		}
+		event.Release()
+	}
+	if !equalPacketSet(received, packets) {
+		t.Fatalf("received L3 matrix = %x, want %x", received, packets)
+	}
+
+	clientAfter := managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.QUICDatagram.OwnedSubmitted >= clientBefore.QUICDatagram.OwnedSubmitted+uint64(len(packets)) &&
+			snapshot.QUICDatagram.OwnedSerializationReleases >= clientBefore.QUICDatagram.OwnedSerializationReleases+uint64(len(packets))
+	})
+	if clientAfter.QUICDatagram.SendCopiedBytes != clientBefore.QUICDatagram.SendCopiedBytes ||
+		clientAfter.QUICDatagram.SendCopyAllocations != clientBefore.QUICDatagram.SendCopyAllocations ||
+		clientAfter.QUICDatagram.OwnedAbandonmentReleases != clientBefore.QUICDatagram.OwnedAbandonmentReleases {
+		t.Fatalf("client fast-path counters changed unexpectedly: before=%+v after=%+v", clientBefore.QUICDatagram, clientAfter.QUICDatagram)
+	}
+	serverAfter := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.HTTP3Datagram.ReceiveDirectActive &&
+			snapshot.HTTP3Datagram.ReceiveDirectDatagrams >= serverBefore.HTTP3Datagram.ReceiveDirectDatagrams+uint64(len(packets))
+	})
+	if serverAfter.HTTP3Datagram.ReceiveQueueOverflowDrops != serverBefore.HTTP3Datagram.ReceiveQueueOverflowDrops ||
+		serverAfter.HTTP3Datagram.ReceiveDirectClosedDrops != serverBefore.HTTP3Datagram.ReceiveDirectClosedDrops {
+		t.Fatalf("server direct-path drops changed unexpectedly: before=%+v after=%+v", serverBefore.HTTP3Datagram, serverAfter.HTTP3Datagram)
+	}
+}
+
 func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
 	stack := newManagerLoopbackStackWithFallback(t, "reno")
 	stack.start(t)
@@ -457,9 +523,9 @@ func managerTryResolveLoopbackConfig(t *testing.T, server bool, port int, certif
 		peer := config.PeerConfig{
 			PeerID: managerEncodedID(32), Role: config.RoleAccept,
 			AuthProfile: config.ProfileMasqueradeToken, Token: token,
-			AllowedIPs: []string{"10.0.0.0/24"}, SourceIPs: []string{"10.0.0.0/24"}, RoutesToPeer: []string{"10.1.0.0/24"},
-			RoutesByPeer: []string{"10.0.0.0/24"},
-			QueueBytes:   1 << 16, FallbackCongestion: fallback,
+			AllowedIPs: []string{"10.0.0.0/24", "2001:db8:10::/64"}, SourceIPs: []string{"10.0.0.0/24", "2001:db8:10::/64"},
+			RoutesToPeer: []string{"10.1.0.0/24", "2001:db8:11::/64"}, RoutesByPeer: []string{"10.0.0.0/24", "2001:db8:10::/64"},
+			QueueBytes: 1 << 16, FallbackCongestion: fallback,
 		}
 		if dynamicAddress {
 			peer.AssignedToPeer = []string{"10.0.0.2/32", "10.0.0.3/32"}
@@ -482,9 +548,9 @@ func managerTryResolveLoopbackConfig(t *testing.T, server bool, port int, certif
 			PeerID: managerEncodedID(31), Role: config.RoleDial,
 			AuthProfile: config.ProfileMasqueradeToken,
 			Endpoint:    fmt.Sprintf("127.0.0.1:%d", port), ServerName: "localhost", SPKIPin: pin, Token: token,
-			AllowedIPs: []string{"10.1.0.0/24"}, SourceIPs: []string{"10.1.0.0/24"}, RoutesToPeer: []string{"10.0.0.0/24"},
-			RoutesByPeer: []string{"10.1.0.0/24"},
-			QueueBytes:   1 << 16, FallbackCongestion: fallback,
+			AllowedIPs: []string{"10.1.0.0/24", "2001:db8:11::/64"}, SourceIPs: []string{"10.1.0.0/24", "2001:db8:11::/64"},
+			RoutesToPeer: []string{"10.0.0.0/24", "2001:db8:10::/64"}, RoutesByPeer: []string{"10.1.0.0/24", "2001:db8:11::/64"},
+			QueueBytes: 1 << 16, FallbackCongestion: fallback,
 			ReconnectMin: config.Duration(200 * time.Millisecond), ReconnectMax: config.Duration(300 * time.Millisecond),
 		}
 		if dynamicAddress {
@@ -550,16 +616,53 @@ func bytesToID(value byte) [32]byte {
 }
 
 func managerIPv4Packet(source, destination [4]byte, payload []byte) []byte {
+	return managerIPv4PacketProtocol(source, destination, 17, payload)
+}
+
+func managerIPv4PacketProtocol(source, destination [4]byte, protocol byte, payload []byte) []byte {
 	packet := make([]byte, 20+len(payload))
 	packet[0] = 0x45
 	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
 	packet[8] = 64
-	packet[9] = 17
+	packet[9] = protocol
 	copy(packet[12:16], source[:])
 	copy(packet[16:20], destination[:])
 	copy(packet[20:], payload)
 	binary.BigEndian.PutUint16(packet[10:12], managerChecksum(packet[:20]))
 	return packet
+}
+
+func managerIPv6PacketProtocol(source, destination [16]byte, nextHeader byte, payload []byte) []byte {
+	packet := make([]byte, 40+len(payload))
+	packet[0] = 0x60
+	binary.BigEndian.PutUint16(packet[4:6], uint16(len(payload)))
+	packet[6] = nextHeader
+	packet[7] = 64
+	copy(packet[8:24], source[:])
+	copy(packet[24:40], destination[:])
+	copy(packet[40:], payload)
+	return packet
+}
+
+func equalPacketSet(got, want [][]byte) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	matched := make([]bool, len(want))
+	for _, gotPacket := range got {
+		found := false
+		for index, wantPacket := range want {
+			if !matched[index] && bytes.Equal(gotPacket, wantPacket) {
+				matched[index] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func managerChecksum(data []byte) uint16 {
@@ -577,6 +680,17 @@ func managerPacketFromBytes(t *testing.T, data []byte, release func()) *transpor
 	t.Helper()
 	buffer := append([]byte(nil), data...)
 	packet, err := transport.NewPacket(buffer, 0, len(buffer), release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func managerPacketWithHeadroomFromBytes(t *testing.T, data []byte, release func()) *transport.Packet {
+	t.Helper()
+	buffer := make([]byte, transport.PacketHeadroom+len(data))
+	copy(buffer[transport.PacketHeadroom:], data)
+	packet, err := transport.NewPacket(buffer, transport.PacketHeadroom, len(data), release)
 	if err != nil {
 		t.Fatal(err)
 	}

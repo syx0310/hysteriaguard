@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	// PacketHeadroom is memory-only space reserved for TUN GSO/GRO metadata.
-	// It is never transmitted on the wire.
+	// PacketHeadroom reserves memory before the inner IP packet. TUN metadata in
+	// this region is never transmitted, but transports may overwrite its tail
+	// with their own framing before serializing the packet.
 	PacketHeadroom = 16
 
 	// MaxInnerPacketSize is the largest non-jumbogram IP packet accepted by the
