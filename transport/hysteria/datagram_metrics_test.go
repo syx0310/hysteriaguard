@@ -42,8 +42,23 @@ func testDatagramStats(scale uint64) session.DatagramStats {
 			ReceiveQueueOverflowDropBytes: 5 * scale,
 			ReceiveQueueClosedDrops:       6 * scale,
 			ReceiveQueueClosedDropBytes:   7 * scale,
+			ReceiveQueueCloseCopies:       37 * scale,
+			ReceiveQueueCloseCopyBytes:    38 * scale,
+			ReceiveCopiedBytes:            39 * scale,
+			ReceiveCopyOperations:         40 * scale,
+			ReceiveAllocatorAcquired:      41 * scale,
+			ReceiveAllocatorReleased:      42 * scale,
+			ReceiveAllocatorOutstanding:   43 * scale,
+			ReceiveAllocatorHighWater:     44 * scale,
+			ReceiveAllocatorFallbacks:     45 * scale,
+			ReceiveOwnedDelivered:         46 * scale,
+			ReceiveLegacyCopiedBytes:      47 * scale,
+			ReceiveLegacyCopyAllocations:  48 * scale,
+			ReceiveQueueOwnedReleases:     49 * scale,
 			PackerFitDrops:                8 * scale,
 			PackerFitDropBytes:            9 * scale,
+			PackerBatchLimitRetains:       50 * scale,
+			PackerBatchLimitRetainBytes:   51 * scale,
 			PackerPeekLimitDrops:          10 * scale,
 			PackerPeekLimitDropBytes:      11 * scale,
 			SendQueueCloseAbandoned:       12 * scale,
@@ -71,6 +86,14 @@ func testDatagramStats(scale uint64) session.DatagramStats {
 			ReceiveDirectBytes:            28 * scale,
 			ReceiveDirectClosedDrops:      29 * scale,
 			ReceiveDirectClosedDropBytes:  30 * scale,
+			ReceiveOwnedDirectActive:      scale != 0,
+			ReceiveOwnedDirectBatches:     52 * scale,
+			ReceiveOwnedDirectDatagrams:   53 * scale,
+			ReceiveOwnedDirectBytes:       54 * scale,
+			ReceiveLegacyCopiedBytes:      55 * scale,
+			ReceiveLegacyCopyAllocations:  56 * scale,
+			ReceiveQueueCloseCopies:       57 * scale,
+			ReceiveQueueCloseCopyBytes:    58 * scale,
 			ReceiveQueueCurrent:           111 * scale,
 			ReceiveQueueCurrentBytes:      112 * scale,
 			ReceiveQueueHighWater:         113 * scale,
@@ -96,8 +119,21 @@ func expectedQUICDatagramCounters(stats session.DatagramStats) QUICDatagramMetri
 		ReceiveQueueOverflowDropBytes: stats.QUIC.ReceiveQueueOverflowDropBytes,
 		ReceiveQueueClosedDrops:       stats.QUIC.ReceiveQueueClosedDrops,
 		ReceiveQueueClosedDropBytes:   stats.QUIC.ReceiveQueueClosedDropBytes,
+		ReceiveQueueCloseCopies:       stats.QUIC.ReceiveQueueCloseCopies,
+		ReceiveQueueCloseCopyBytes:    stats.QUIC.ReceiveQueueCloseCopyBytes,
+		ReceiveCopiedBytes:            stats.QUIC.ReceiveCopiedBytes,
+		ReceiveCopyOperations:         stats.QUIC.ReceiveCopyOperations,
+		ReceiveAllocatorAcquired:      stats.QUIC.ReceiveAllocatorAcquired,
+		ReceiveAllocatorReleased:      stats.QUIC.ReceiveAllocatorReleased,
+		ReceiveAllocatorFallbacks:     stats.QUIC.ReceiveAllocatorFallbacks,
+		ReceiveOwnedDelivered:         stats.QUIC.ReceiveOwnedDelivered,
+		ReceiveLegacyCopiedBytes:      stats.QUIC.ReceiveLegacyCopiedBytes,
+		ReceiveLegacyCopyAllocations:  stats.QUIC.ReceiveLegacyCopyAllocations,
+		ReceiveQueueOwnedReleases:     stats.QUIC.ReceiveQueueOwnedReleases,
 		PackerFitDrops:                stats.QUIC.PackerFitDrops,
 		PackerFitDropBytes:            stats.QUIC.PackerFitDropBytes,
+		PackerBatchLimitRetains:       stats.QUIC.PackerBatchLimitRetains,
+		PackerBatchLimitRetainBytes:   stats.QUIC.PackerBatchLimitRetainBytes,
 		PackerPeekLimitDrops:          stats.QUIC.PackerPeekLimitDrops,
 		PackerPeekLimitDropBytes:      stats.QUIC.PackerPeekLimitDropBytes,
 		SendQueueCloseAbandoned:       stats.QUIC.SendQueueCloseAbandoned,
@@ -117,6 +153,13 @@ func expectedHTTP3DatagramCounters(stats session.DatagramStats) HTTP3DatagramMet
 		ReceiveDirectBytes:            stats.HTTP3.ReceiveDirectBytes,
 		ReceiveDirectClosedDrops:      stats.HTTP3.ReceiveDirectClosedDrops,
 		ReceiveDirectClosedDropBytes:  stats.HTTP3.ReceiveDirectClosedDropBytes,
+		ReceiveOwnedDirectBatches:     stats.HTTP3.ReceiveOwnedDirectBatches,
+		ReceiveOwnedDirectDatagrams:   stats.HTTP3.ReceiveOwnedDirectDatagrams,
+		ReceiveOwnedDirectBytes:       stats.HTTP3.ReceiveOwnedDirectBytes,
+		ReceiveLegacyCopiedBytes:      stats.HTTP3.ReceiveLegacyCopiedBytes,
+		ReceiveLegacyCopyAllocations:  stats.HTTP3.ReceiveLegacyCopyAllocations,
+		ReceiveQueueCloseCopies:       stats.HTTP3.ReceiveQueueCloseCopies,
+		ReceiveQueueCloseCopyBytes:    stats.HTTP3.ReceiveQueueCloseCopyBytes,
 	}
 }
 
@@ -161,7 +204,10 @@ func assertDatagramSnapshot(t *testing.T, got PeerMetricsSnapshot, counterScale,
 	wantCONNECTIP := expectedCONNECTIPDatagramCounters(wantCounters)
 	wantGauges := testDatagramStats(gaugeScale)
 	wantQUIC.SendQueue, wantQUIC.ReceiveQueue, wantHTTP3.ReceiveQueue = expectedDatagramGauges(wantGauges)
+	wantQUIC.ReceiveAllocatorOutstanding = wantGauges.QUIC.ReceiveAllocatorOutstanding
+	wantQUIC.ReceiveAllocatorHighWater = wantGauges.QUIC.ReceiveAllocatorHighWater
 	wantHTTP3.ReceiveDirectActive = wantGauges.HTTP3.ReceiveDirectActive
+	wantHTTP3.ReceiveOwnedDirectActive = wantGauges.HTTP3.ReceiveOwnedDirectActive
 	if got.QUICDatagram != wantQUIC || got.HTTP3Datagram != wantHTTP3 || got.CONNECTIPDatagram != wantCONNECTIP {
 		t.Fatalf("datagram snapshot = QUIC %+v HTTP/3 %+v CONNECT-IP %+v, want QUIC %+v HTTP/3 %+v CONNECT-IP %+v", got.QUICDatagram, got.HTTP3Datagram, got.CONNECTIPDatagram, wantQUIC, wantHTTP3, wantCONNECTIP)
 	}
@@ -246,6 +292,7 @@ func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 	var tracker quicSessionMetricTracker
 	tracker.observeTransport(quic.ConnectionStats{
 		GSOEnabled: true, UDPSendCalls: 31, UDPGSOSends: 32, UDPGSOSegments: 33,
+		UDPGSOPayloadBytes: 34, UDPGSOSegmentSizeBytes: 35,
 	}, overflow, nil)
 	tracker.observeDatagrams(testDatagramStats(1), overflow, nil)
 	snapshot := metrics.Snapshot()
@@ -254,7 +301,8 @@ func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 	}
 	assertDatagramSnapshot(t, *snapshot.Overflow, 1, 0)
 	if snapshot.Overflow.GSOEnabled || snapshot.Overflow.UDPSendCalls != 31 ||
-		snapshot.Overflow.UDPGSOSends != 32 || snapshot.Overflow.UDPGSOSegments != 33 {
+		snapshot.Overflow.UDPGSOSends != 32 || snapshot.Overflow.UDPGSOSegments != 33 ||
+		snapshot.Overflow.UDPGSOPayloadBytes != 34 || snapshot.Overflow.UDPGSOSegmentSizeBytes != 35 {
 		t.Fatalf("overflow transport metrics = %+v", snapshot.Overflow)
 	}
 
@@ -317,8 +365,21 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		"hysteriaguard_peer_quic_datagram_receive_queue_overflow_drop_bytes_total",
 		"hysteriaguard_peer_quic_datagram_receive_queue_closed_drops_total",
 		"hysteriaguard_peer_quic_datagram_receive_queue_closed_drop_bytes_total",
+		"hysteriaguard_peer_quic_datagram_receive_queue_close_copies_total",
+		"hysteriaguard_peer_quic_datagram_receive_queue_close_copy_bytes_total",
+		"hysteriaguard_peer_quic_datagram_receive_copied_bytes_total",
+		"hysteriaguard_peer_quic_datagram_receive_copy_operations_total",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_acquired_total",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_released_total",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_fallbacks_total",
+		"hysteriaguard_peer_quic_datagram_receive_owned_delivered_total",
+		"hysteriaguard_peer_quic_datagram_receive_legacy_copied_bytes_total",
+		"hysteriaguard_peer_quic_datagram_receive_legacy_copy_allocations_total",
+		"hysteriaguard_peer_quic_datagram_receive_queue_owned_releases_total",
 		"hysteriaguard_peer_quic_datagram_packer_fit_drops_total",
 		"hysteriaguard_peer_quic_datagram_packer_fit_drop_bytes_total",
+		"hysteriaguard_peer_quic_datagram_packer_batch_limit_retains_total",
+		"hysteriaguard_peer_quic_datagram_packer_batch_limit_retain_bytes_total",
 		"hysteriaguard_peer_quic_datagram_packer_peek_limit_drops_total",
 		"hysteriaguard_peer_quic_datagram_packer_peek_limit_drop_bytes_total",
 		"hysteriaguard_peer_quic_datagram_send_queue_close_abandoned_total",
@@ -333,6 +394,13 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		"hysteriaguard_peer_http3_datagram_receive_direct_bytes_total",
 		"hysteriaguard_peer_http3_datagram_receive_direct_closed_drops_total",
 		"hysteriaguard_peer_http3_datagram_receive_direct_closed_drop_bytes_total",
+		"hysteriaguard_peer_http3_datagram_receive_owned_direct_batches_total",
+		"hysteriaguard_peer_http3_datagram_receive_owned_direct_datagrams_total",
+		"hysteriaguard_peer_http3_datagram_receive_owned_direct_bytes_total",
+		"hysteriaguard_peer_http3_datagram_receive_legacy_copied_bytes_total",
+		"hysteriaguard_peer_http3_datagram_receive_legacy_copy_allocations_total",
+		"hysteriaguard_peer_http3_datagram_receive_queue_close_copies_total",
+		"hysteriaguard_peer_http3_datagram_receive_queue_close_copy_bytes_total",
 		"hysteriaguard_peer_quic_datagram_send_queue_packets",
 		"hysteriaguard_peer_quic_datagram_send_queue_bytes",
 		"hysteriaguard_peer_quic_datagram_send_queue_high_water_packets",
@@ -343,20 +411,24 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		"hysteriaguard_peer_quic_datagram_receive_queue_high_water_packets",
 		"hysteriaguard_peer_quic_datagram_receive_queue_high_water_bytes",
 		"hysteriaguard_peer_quic_datagram_receive_queue_oldest_age_nanoseconds",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_outstanding",
+		"hysteriaguard_peer_quic_datagram_receive_allocator_high_water",
 		"hysteriaguard_peer_http3_datagram_receive_queue_packets",
 		"hysteriaguard_peer_http3_datagram_receive_queue_bytes",
 		"hysteriaguard_peer_http3_datagram_receive_queue_high_water_packets",
 		"hysteriaguard_peer_http3_datagram_receive_queue_high_water_bytes",
 		"hysteriaguard_peer_http3_datagram_receive_queue_oldest_age_nanoseconds",
 		"hysteriaguard_peer_http3_datagram_receive_direct_active",
+		"hysteriaguard_peer_http3_datagram_receive_owned_direct_active",
 	}
 	wantValues := []uint64{
 		1, 2, 19, 20, 21, 22, 23, 24, 25,
-		3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-		14, 15, 16, 17, 18, 26, 27, 28, 29, 30,
+		3, 4, 5, 6, 7, 37, 38, 39, 40, 41, 42, 45, 46, 47, 48, 49,
+		8, 9, 50, 51, 10, 11, 12, 13,
+		14, 15, 16, 17, 18, 26, 27, 28, 29, 30, 52, 53, 54, 55, 56, 57, 58,
 		101, 102, 103, 104, 105,
-		106, 107, 108, 109, 110,
-		111, 112, 113, 114, 115, 1,
+		106, 107, 108, 109, 110, 43, 44,
+		111, 112, 113, 114, 115, 1, 1,
 	}
 	var gotNames []string
 	var gotValues []uint64
@@ -380,7 +452,7 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		if gotValues[index] != wantValues[index] {
 			t.Fatalf("metric %s = %d, want %d", gotNames[index], gotValues[index], wantValues[index])
 		}
-		counter := index < 30
+		counter := index < 50
 		if strings.HasSuffix(gotNames[index], "_total") != counter {
 			t.Fatalf("metric kind suffix mismatch: %s", gotNames[index])
 		}

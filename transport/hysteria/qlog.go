@@ -232,6 +232,16 @@ func (m *Manager) quicConfig(run *managerRun, observeDefaultReno bool) *quic.Con
 	quicConfig.MaxConnectionReceiveWindow = controlConnectionMaximumWindow
 	quicConfig.MaxIncomingStreams = 8
 	quicConfig.MaxIncomingUniStreams = 16
+	if run.pool != nil {
+		pool := run.pool
+		quicConfig.DatagramReceiveBufferAllocator = func(length int) quic.DatagramReceiveBuffer {
+			buffer, offset, release, err := pool.AcquireReceiveBuffer(length)
+			if err != nil {
+				return quic.DatagramReceiveBuffer{}
+			}
+			return quic.DatagramReceiveBuffer{Buffer: buffer, Offset: offset, Release: release}
+		}
+	}
 	var tracer func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace
 	if m.options.QUICTracer != nil {
 		tracer = m.options.QUICTracer

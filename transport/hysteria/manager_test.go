@@ -624,13 +624,30 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = manager.Close() })
 
-	run := &managerRun{spec: manager.spec}
+	run := &managerRun{spec: manager.spec, device: transport.DeviceConfig{MaxInnerPacketSize: transport.MaxInnerPacketSize}}
 	one, err := sessionInboundQueueLimit(run)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if one != manager.spec.transport.InboundQueueBytes() {
 		t.Fatalf("single-peer queue = %d", one)
+	}
+	exactResolved, _ := managerTestConfig(t, func(raw *config.Config) {
+		raw.Transport.InboundQueueBytes = 1280
+	})
+	exactManager, err := NewManager(exactResolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exactManager.Close() })
+	exact, err := sessionInboundQueueLimit(&managerRun{
+		spec: exactManager.spec, device: transport.DeviceConfig{MaxInnerPacketSize: 1280},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 1280 + transport.PacketReceiveFramingBytes; exact != want {
+		t.Fatalf("minimum configured queue with private framing = %d, want %d", exact, want)
 	}
 
 	manySpec := *manager.spec
@@ -640,12 +657,12 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 		binary.BigEndian.PutUint32(id[:4], uint32(index))
 		manySpec.peers[id] = config.ResolvedPeer{}
 	}
-	many, err := sessionInboundQueueLimit(&managerRun{spec: &manySpec})
+	many, err := sessionInboundQueueLimit(&managerRun{spec: &manySpec, device: transport.DeviceConfig{MaxInnerPacketSize: transport.MaxInnerPacketSize}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if many != transport.MaxInnerPacketSize {
-		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.MaxInnerPacketSize)
+	if many != transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
+		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
 	}
 	if many*config.MaxPeers > maximumAggregateSessionInboundQueueBytes {
 		t.Fatal("derived queues exceed aggregate payload bound")
@@ -858,14 +875,14 @@ func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	first := quic.ConnectionStats{
 		BytesSent: 100, PacketsSent: 10, BytesReceived: 200, PacketsReceived: 20,
 		BytesLost: 30, PacketsLost: 3, GSOEnabled: true,
-		UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7,
+		UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7, UDPGSOPayloadBytes: 7000, UDPGSOSegmentSizeBytes: 2400,
 	}
 	tracker.observeTransport(first, metrics, binding)
 	tracker.observeLoss(first.PacketsLost, first.BytesLost, metrics)
 	second := quic.ConnectionStats{
 		BytesSent: 90, PacketsSent: 11, BytesReceived: 210, PacketsReceived: 19,
 		BytesLost: 25, PacketsLost: 4,
-		UDPSendCalls: 4, UDPGSOSends: 3, UDPGSOSegments: 9,
+		UDPSendCalls: 4, UDPGSOSends: 3, UDPGSOSegments: 9, UDPGSOPayloadBytes: 9000, UDPGSOSegmentSizeBytes: 3600,
 	}
 	tracker.observeTransport(second, metrics, binding)
 	tracker.observeLoss(second.PacketsLost, second.BytesLost, metrics)
@@ -873,7 +890,8 @@ func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	if snapshot.OuterTXBytes != 100 || snapshot.OuterTXPackets != 11 ||
 		snapshot.OuterRXBytes != 210 || snapshot.OuterRXPackets != 20 ||
 		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 || snapshot.GSOEnabled ||
-		snapshot.UDPSendCalls != 5 || snapshot.UDPGSOSends != 3 || snapshot.UDPGSOSegments != 9 {
+		snapshot.UDPSendCalls != 5 || snapshot.UDPGSOSends != 3 || snapshot.UDPGSOSegments != 9 ||
+		snapshot.UDPGSOPayloadBytes != 9000 || snapshot.UDPGSOSegmentSizeBytes != 3600 {
 		t.Fatalf("online session counters regressed: tracker=%+v snapshot=%+v", tracker, snapshot)
 	}
 }

@@ -182,8 +182,9 @@ func (p *Packet) Released() bool {
 // Packet objects themselves are deliberately not reused: a stale Release on a
 // reused object could otherwise release a new owner's buffer.
 type PacketPool struct {
-	maxPacketSize int
-	buffers       sync.Pool
+	maxPacketSize  int
+	buffers        sync.Pool
+	receiveBuffers sync.Pool
 }
 
 func NewPacketPool(maxPacketSize int) (*PacketPool, error) {
@@ -195,28 +196,41 @@ func NewPacketPool(maxPacketSize int) (*PacketPool, error) {
 		buffer := make([]byte, PacketHeadroom+maxPacketSize)
 		return &buffer
 	}
+	pool.receiveBuffers.New = func() any {
+		buffer := make([]byte, PacketHeadroom+maxPacketSize+PacketReceiveFramingBytes)
+		return &buffer
+	}
 	return pool, nil
 }
 
 func (p *PacketPool) MaxPacketSize() int { return p.maxPacketSize }
+
+// MaxReceiveAccountedSize is the complete non-headroom backing charge retained
+// by an adopted receive packet, including the bounded wire-framing tail.
+func (p *PacketPool) MaxReceiveAccountedSize() int {
+	if p == nil {
+		return 0
+	}
+	return p.maxPacketSize + PacketReceiveFramingBytes
+}
 
 // AcquireReceiveBuffer returns pool-owned storage for one framed receive
 // payload. The caller writes at PacketHeadroom and must invoke release exactly
 // once unless the buffer is transferred to AdoptTrustedReceiveBuffer. Framing
 // bytes are removed by rebasing the slice, not by moving the inner IP packet.
 func (p *PacketPool) AcquireReceiveBuffer(size int) (buffer []byte, offset int, release func(), err error) {
-	if p == nil || size < 0 || size > p.maxPacketSize {
-		maximum := 0
-		if p != nil {
-			maximum = p.maxPacketSize
-		}
+	maximum := 0
+	if p != nil {
+		maximum = p.MaxReceiveAccountedSize()
+	}
+	if p == nil || size < 0 || size > maximum {
 		return nil, 0, nil, fmt.Errorf("receive payload size %d exceeds pool maximum %d: %w", size, maximum, ErrInvalidPacketBuffer)
 	}
-	pooledBuffer := p.buffers.Get().(*[]byte)
+	pooledBuffer := p.receiveBuffers.Get().(*[]byte)
 	canonical := *pooledBuffer
 	return canonical, PacketHeadroom, sync.OnceFunc(func() {
 		*pooledBuffer = canonical
-		p.buffers.Put(pooledBuffer)
+		p.receiveBuffers.Put(pooledBuffer)
 	}), nil
 }
 
@@ -227,10 +241,10 @@ func (p *PacketPool) AcquireReceiveBuffer(size int) (buffer []byte, offset int, 
 // rebased so the complete inner IP packet starts at PacketHeadroom.
 func (p *PacketPool) AdoptTrustedReceiveBuffer(buffer []byte, offset, size int, release func()) (*Packet, error) {
 	if p == nil || release == nil || offset != PacketHeadroom || size < 0 || size > p.maxPacketSize ||
-		offset > len(buffer) || size > len(buffer)-offset || cap(buffer) > PacketHeadroom+p.maxPacketSize {
+		offset > len(buffer) || size > len(buffer)-offset || cap(buffer) > PacketHeadroom+p.MaxReceiveAccountedSize() {
 		return nil, ErrInvalidPacketBuffer
 	}
-	return newPacket(buffer, offset, size, p.maxPacketSize, release, nil)
+	return newPacket(buffer, offset, size, p.MaxReceiveAccountedSize(), release, nil)
 }
 
 func (p *PacketPool) Acquire(size int) (*Packet, error) {

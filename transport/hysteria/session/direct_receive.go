@@ -7,14 +7,39 @@ import (
 	"io"
 	"sync"
 
+	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
+
+	"golang.zx2c4.com/wireguard/transport"
 )
 
 type datagramBatchSinkStream interface {
 	RegisterDatagramBatchSink(int, http3.DatagramBatchSink) (io.Closer, error)
 }
 
+type ownedDatagramBatchSinkStream interface {
+	RegisterOwnedDatagramBatchSink(int, http3.OwnedDatagramBatchSink) (io.Closer, error)
+}
+
 const MaxDirectReceiveBatch = http3.MaxDatagramBatchSinkSize
+
+// OwnedReceivedPacket transfers one complete validated IPv4 or IPv6 packet.
+// Release owns Buffer until invoked and may be transferred to the next owner.
+// Allocator-backed packets are rebased to exactly transport.PacketHeadroom;
+// compatibility descriptors have a nil Release and must be copied by the sink.
+type OwnedReceivedPacket struct {
+	Buffer  []byte
+	Offset  int
+	Length  int
+	Release func()
+}
+
+func (p OwnedReceivedPacket) Bytes() []byte {
+	if p.Offset < 0 || p.Length < 0 || p.Offset > len(p.Buffer) || p.Length > len(p.Buffer)-p.Offset {
+		return nil
+	}
+	return p.Buffer[p.Offset : p.Offset+p.Length]
+}
 
 type packetBatchSinkRegistration struct {
 	once         sync.Once
@@ -102,4 +127,122 @@ func (s *Session) RegisterPacketBatchSink(maxBatch int, sink func([][]byte)) (io
 		registration: registration,
 		release:      func() { s.release(s.recvDatagram) },
 	}, nil
+}
+
+// RegisterOwnedPacketBatchSink selects receive-owned direct mode. The slice is
+// borrowed, but the sink must release or transfer every descriptor before it
+// returns. Calls are serialized and registration close waits for an in-flight
+// callback; the callback therefore must not close its own registration.
+func (s *Session) RegisterOwnedPacketBatchSink(maxBatch int, sink func([]OwnedReceivedPacket)) (io.Closer, error) {
+	if sink == nil {
+		return nil, fmt.Errorf("register owned packet batch sink: nil sink")
+	}
+	stream, ok := s.stream.(ownedDatagramBatchSinkStream)
+	if !ok {
+		return nil, ErrDirectReceiveUnsupported
+	}
+	if err := s.acquire(s.stream.Context(), s.recvDatagram); err != nil {
+		return nil, err
+	}
+	if err := s.checkOpen(); err != nil {
+		s.release(s.recvDatagram)
+		return nil, err
+	}
+
+	var packets [nativeDatagramBatchSize]OwnedReceivedPacket
+	registration, err := stream.RegisterOwnedDatagramBatchSink(maxBatch, func(datagrams []quic.OwnedReceivedDatagram) {
+		accepted := 0
+		for index := range datagrams {
+			datagram := &datagrams[index]
+			wire := datagram.Data()
+			packet, disposition, parseErr := s.classifyReceivedDatagram(wire)
+			switch disposition {
+			case receiveDatagramFatal:
+				releaseOwnedReceivedDatagram(datagram)
+				releaseOwnedReceivedDatagrams(datagrams[index+1:])
+				if accepted != 0 {
+					sink(packets[:accepted])
+				}
+				clear(packets[:accepted])
+				s.finish(fmt.Errorf("receive packet %d: %w", index, parseErr))
+				return
+			case receiveDatagramUnknown, receiveDatagramMalformed:
+				releaseOwnedReceivedDatagram(datagram)
+				continue
+			case receiveDatagramValid:
+				prefixBytes := len(wire) - len(packet)
+				if prefixBytes < 0 || !datagram.StripPrefix(prefixBytes) {
+					releaseOwnedReceivedDatagram(datagram)
+					releaseOwnedReceivedDatagrams(datagrams[index+1:])
+					if accepted != 0 {
+						sink(packets[:accepted])
+					}
+					clear(packets[:accepted])
+					s.finish(fmt.Errorf("receive packet %d: invalid owned packet bounds", index))
+					return
+				}
+				buffer, offset := rebaseOwnedReceivedPacket(*datagram)
+				packets[accepted] = OwnedReceivedPacket{
+					Buffer: buffer, Offset: offset, Length: datagram.Length, Release: datagram.Release,
+				}
+				*datagram = quic.OwnedReceivedDatagram{}
+				accepted++
+			}
+		}
+		if accepted != 0 {
+			sink(packets[:accepted])
+		}
+		clear(packets[:accepted])
+	})
+	if err != nil {
+		s.release(s.recvDatagram)
+		if err == http3.ErrOwnedDatagramBatchSinkUnsupported {
+			return nil, ErrDirectReceiveUnsupported
+		}
+		return nil, fmt.Errorf("register owned packet batch sink: %w", err)
+	}
+	if registration == nil {
+		s.release(s.recvDatagram)
+		return nil, fmt.Errorf("register owned packet batch sink: nil registration")
+	}
+	if err := s.checkOpen(); err != nil {
+		_ = registration.Close()
+		s.release(s.recvDatagram)
+		return nil, err
+	}
+	return &packetBatchSinkRegistration{
+		registration: registration,
+		release:      func() { s.release(s.recvDatagram) },
+	}, nil
+}
+
+func rebaseOwnedReceivedPacket(datagram quic.OwnedReceivedDatagram) ([]byte, int) {
+	if !datagram.HasRelease() || datagram.Offset < transport.PacketHeadroom {
+		return datagram.Buffer, datagram.Offset
+	}
+	framingBytes := datagram.Offset - transport.PacketHeadroom
+	if framingBytes > len(datagram.Buffer) {
+		return datagram.Buffer, datagram.Offset
+	}
+	return datagram.Buffer[framingBytes:], transport.PacketHeadroom
+}
+
+func releaseOwnedReceivedDatagrams(datagrams []quic.OwnedReceivedDatagram) {
+	for index := range datagrams {
+		releaseOwnedReceivedDatagram(&datagrams[index])
+	}
+	clear(datagrams)
+}
+
+func releaseOwnedReceivedDatagram(datagram *quic.OwnedReceivedDatagram) {
+	if datagram == nil {
+		return
+	}
+	if datagram.Release != nil {
+		release := datagram.Release
+		*datagram = quic.OwnedReceivedDatagram{}
+		release()
+		return
+	}
+	datagram.ReleasePayload()
 }

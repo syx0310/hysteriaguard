@@ -33,7 +33,7 @@ var (
 // The catalog-derived share bounds queued payload bytes across active sessions.
 // PacketQueue separately accounts backing-buffer storage so short packets from
 // a maximum-size pool cannot bypass the actual memory budget.
-const maximumAggregateSessionInboundQueueBytes = config.MaxPeers * transport.MaxInnerPacketSize
+const maximumAggregateSessionInboundQueueBytes = config.MaxPeers * (transport.MaxInnerPacketSize + transport.PacketReceiveFramingBytes)
 
 // Capsule state can retain address and route metadata for every active peer.
 // Divide a process-wide budget by the immutable run catalog so a maximally
@@ -61,6 +61,10 @@ type packetBorrowedReceiver interface {
 
 type packetBatchSinkRegistrar interface {
 	RegisterPacketBatchSink(int, func([][]byte)) (io.Closer, error)
+}
+
+type ownedPacketBatchSinkRegistrar interface {
+	RegisterOwnedPacketBatchSink(int, func([]session.OwnedReceivedPacket)) (io.Closer, error)
 }
 
 type activeSession struct {
@@ -312,11 +316,17 @@ func sessionInboundQueueLimit(run *managerRun) (int, error) {
 		return 0, fmt.Errorf("%w: empty runtime peer catalog", ErrInvalidManagerConfig)
 	}
 	limit := run.spec.transport.InboundQueueBytes()
+	minimum := run.device.MaxInnerPacketSize + transport.PacketReceiveFramingBytes
+	if limit < minimum {
+		// Config queue bytes describe inner payload capacity. The private receive
+		// framing tail is added only when necessary to retain one maximum packet.
+		limit = minimum
+	}
 	share := maximumAggregateSessionInboundQueueBytes / len(run.spec.peers)
 	if limit > share {
 		limit = share
 	}
-	if limit < run.device.MaxInnerPacketSize {
+	if limit < minimum {
 		return 0, fmt.Errorf("%w: derived inbound queue cannot retain one run packet buffer", ErrInvalidManagerConfig)
 	}
 	return limit, nil
@@ -535,6 +545,28 @@ func (a *activeSession) registerDirectReceive() (bool, error) {
 		receiver = a.session
 	}
 	registrar, ok := receiver.(packetBatchSinkRegistrar)
+	if ownedRegistrar, ownedOK := receiver.(ownedPacketBatchSinkRegistrar); ownedOK {
+		ownedBatchSize := min(a.receiveOwnedPacketBatchSize(), session.MaxDirectReceiveBatch)
+		registration, err := ownedRegistrar.RegisterOwnedPacketBatchSink(ownedBatchSize, a.receiveDirectOwnedPacketBatch)
+		if err == nil {
+			if registration == nil {
+				return false, errors.New("register owned direct packet receive: nil registration")
+			}
+			if a.session != nil {
+				select {
+				case <-a.session.Done():
+					_ = registration.Close()
+					return false, a.session.Err()
+				default:
+				}
+			}
+			a.directSink = registration
+			return true, nil
+		}
+		if !errors.Is(err, session.ErrDirectReceiveUnsupported) {
+			return false, fmt.Errorf("register owned direct packet receive: %w", err)
+		}
+	}
 	if !ok {
 		return false, nil
 	}
@@ -810,13 +842,26 @@ func (a *activeSession) receivePackets() {
 }
 
 func (a *activeSession) receivePacketBatchSize() int {
+	if a.run == nil || a.run.pool == nil {
+		return 1
+	}
+	return a.receivePacketBatchSizeForCost(a.run.pool.MaxPacketSize())
+}
+
+func (a *activeSession) receiveOwnedPacketBatchSize() int {
+	if a.run == nil || a.run.pool == nil {
+		return 1
+	}
+	return a.receivePacketBatchSizeForCost(a.run.pool.MaxReceiveAccountedSize())
+}
+
+func (a *activeSession) receivePacketBatchSizeForCost(packetCost int) int {
 	batchSize := 1
 	if a.run == nil || a.run.device.TUNBatchSize <= 1 || a.run.device.TUNBatchSize > transport.MaxTUNBatchSize ||
-		a.run.pool == nil || a.rxQueue == nil {
+		a.rxQueue == nil || packetCost <= 0 {
 		return batchSize
 	}
 	batchSize = a.run.device.TUNBatchSize
-	packetCost := a.run.pool.MaxPacketSize()
 	queueBatch := a.rxQueue.MaxBytes() / packetCost
 	if queueBatch < 1 {
 		queueBatch = 1
@@ -907,6 +952,122 @@ func (a *activeSession) receiveDirectPacketBatch(borrowed [][]byte) {
 	var packets [session.MaxDirectReceiveBatch]*transport.Packet
 	if !a.admitReceivedPacketBatch(borrowed, packets[:len(borrowed)]) {
 		a.cancel()
+	}
+}
+
+func (a *activeSession) receiveDirectOwnedPacketBatch(owned []session.OwnedReceivedPacket) {
+	if len(owned) == 0 {
+		return
+	}
+	if len(owned) > transport.MaxTUNBatchSize || a.run == nil || a.run.pool == nil || a.rxQueue == nil {
+		a.peer.metrics.quicDrops.Add(uint64(len(owned)))
+		a.releaseOwnedReceivedPackets(owned, true)
+		a.cancel()
+		return
+	}
+	if a.ctx.Err() != nil || !a.current() {
+		a.peer.metrics.quicDrops.Add(uint64(len(owned)))
+		a.releaseOwnedReceivedPackets(owned, true)
+		return
+	}
+
+	var sizes [transport.MaxTUNBatchSize]int
+	var allowed [transport.MaxTUNBatchSize]bool
+	eligible := false
+	for index := range owned {
+		data := owned[index].Bytes()
+		if len(data) <= int(a.innerMTU.Load()) {
+			sizes[index] = len(data)
+			eligible = eligible || len(data) > 0
+		}
+	}
+	if eligible {
+		a.policer.AllowBatch(a.manager.options.Clock(), sizes[:len(owned)], allowed[:len(owned)])
+	}
+
+	var packets [transport.MaxTUNBatchSize]*transport.Packet
+	accepted := 0
+	quicDrops := 0
+	for index := range owned {
+		descriptor := &owned[index]
+		data := descriptor.Bytes()
+		allocatorOwned := descriptor.Release != nil
+		if !allowed[index] || len(data) == 0 {
+			quicDrops++
+			a.releaseOwnedReceivedPacket(descriptor, allocatorOwned)
+			continue
+		}
+
+		var packet *transport.Packet
+		var err error
+		if allocatorOwned {
+			packet, err = a.run.pool.AdoptTrustedReceiveBuffer(
+				descriptor.Buffer, descriptor.Offset, descriptor.Length, descriptor.Release,
+			)
+			if err == nil {
+				descriptor.Release = nil
+				*descriptor = session.OwnedReceivedPacket{}
+				a.peer.metrics.receiveOwnedAdoptions.Add(1)
+			}
+		}
+		if packet == nil {
+			packet, err = a.run.pool.Copy(data)
+			if err == nil {
+				a.peer.metrics.receiveFallbackCopies.Add(1)
+				a.peer.metrics.receiveFallbackCopyBytes.Add(uint64(len(data)))
+			}
+			a.releaseOwnedReceivedPacket(descriptor, false)
+		}
+		if err != nil {
+			quicDrops++
+			if allocatorOwned {
+				a.peer.metrics.receiveOwnedRejects.Add(1)
+			}
+			continue
+		}
+		packets[accepted] = packet
+		accepted++
+	}
+	clear(owned)
+	if quicDrops != 0 {
+		a.peer.metrics.quicDrops.Add(uint64(quicDrops))
+	}
+
+	if accepted == 0 {
+		return
+	}
+	result, releases := a.rxQueue.EnqueueBatchDeferred(packets[:accepted])
+	callbacks := releases.ReleaseDeferred()
+	clear(packets[:accepted])
+	if result.Dropped.Packets != 0 {
+		a.peer.metrics.rxQueueDrops.Add(uint64(result.Dropped.Packets))
+		a.peer.metrics.rxQueueDropBytes.Add(uint64(result.Dropped.Bytes))
+	}
+	queueClosed := result.Closed.Packets != 0
+	a.manager.submitCallbacks(callbacks)
+	if queueClosed {
+		a.cancel()
+	}
+}
+
+func (a *activeSession) releaseOwnedReceivedPackets(packets []session.OwnedReceivedPacket, rejected bool) {
+	for index := range packets {
+		a.releaseOwnedReceivedPacket(&packets[index], rejected)
+	}
+	clear(packets)
+}
+
+func (a *activeSession) releaseOwnedReceivedPacket(packet *session.OwnedReceivedPacket, rejected bool) {
+	if packet == nil {
+		return
+	}
+	release := packet.Release
+	*packet = session.OwnedReceivedPacket{}
+	if release != nil {
+		if rejected {
+			a.peer.metrics.receiveOwnedRejects.Add(1)
+		}
+		release()
 	}
 }
 
@@ -1079,15 +1240,17 @@ func dynamicCapsuleAllowed(spec config.ResolvedPeer, capsule connectip.Capsule, 
 }
 
 type quicSessionMetricTracker struct {
-	outerTXBytes   uint64
-	outerTXPackets uint64
-	outerRXBytes   uint64
-	outerRXPackets uint64
-	packetsLost    uint64
-	bytesLost      uint64
-	udpSendCalls   uint64
-	udpGSOSends    uint64
-	udpGSOSegments uint64
+	outerTXBytes           uint64
+	outerTXPackets         uint64
+	outerRXBytes           uint64
+	outerRXPackets         uint64
+	packetsLost            uint64
+	bytesLost              uint64
+	udpSendCalls           uint64
+	udpGSOSends            uint64
+	udpGSOSegments         uint64
+	udpGSOPayloadBytes     uint64
+	udpGSOSegmentSizeBytes uint64
 
 	quicDatagramSendSubmitted                  uint64
 	quicDatagramSendQueueFullWaitEvents        uint64
@@ -1103,8 +1266,21 @@ type quicSessionMetricTracker struct {
 	quicDatagramReceiveQueueOverflowDropBytes  uint64
 	quicDatagramReceiveQueueClosedDrops        uint64
 	quicDatagramReceiveQueueClosedDropBytes    uint64
+	quicDatagramReceiveQueueCloseCopies        uint64
+	quicDatagramReceiveQueueCloseCopyBytes     uint64
+	quicDatagramReceiveCopiedBytes             uint64
+	quicDatagramReceiveCopyOperations          uint64
+	quicDatagramReceiveAllocatorAcquired       uint64
+	quicDatagramReceiveAllocatorReleased       uint64
+	quicDatagramReceiveAllocatorFallbacks      uint64
+	quicDatagramReceiveOwnedDelivered          uint64
+	quicDatagramReceiveLegacyCopiedBytes       uint64
+	quicDatagramReceiveLegacyCopyAllocations   uint64
+	quicDatagramReceiveQueueOwnedReleases      uint64
 	quicDatagramPackerFitDrops                 uint64
 	quicDatagramPackerFitDropBytes             uint64
+	quicDatagramPackerBatchLimitRetains        uint64
+	quicDatagramPackerBatchLimitRetainBytes    uint64
 	quicDatagramPackerPeekLimitDrops           uint64
 	quicDatagramPackerPeekLimitDropBytes       uint64
 	quicDatagramSendQueueCloseAbandoned        uint64
@@ -1119,6 +1295,13 @@ type quicSessionMetricTracker struct {
 	http3DatagramReceiveDirectBytes            uint64
 	http3DatagramReceiveDirectClosedDrops      uint64
 	http3DatagramReceiveDirectClosedDropBytes  uint64
+	http3DatagramReceiveOwnedDirectBatches     uint64
+	http3DatagramReceiveOwnedDirectDatagrams   uint64
+	http3DatagramReceiveOwnedDirectBytes       uint64
+	http3DatagramReceiveLegacyCopiedBytes      uint64
+	http3DatagramReceiveLegacyCopyAllocations  uint64
+	http3DatagramReceiveQueueCloseCopies       uint64
+	http3DatagramReceiveQueueCloseCopyBytes    uint64
 	connectIPMalformedPacketDrops              uint64
 	connectIPMalformedPacketDropBytes          uint64
 	connectIPUnknownContextDrops               uint64
@@ -1136,6 +1319,8 @@ func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, 
 		observeMetricDelta(stats.UDPSendCalls, &m.udpSendCalls, &metrics.udpSendCalls)
 		observeMetricDelta(stats.UDPGSOSends, &m.udpGSOSends, &metrics.udpGSOSends)
 		observeMetricDelta(stats.UDPGSOSegments, &m.udpGSOSegments, &metrics.udpGSOSegments)
+		observeMetricDelta(stats.UDPGSOPayloadBytes, &m.udpGSOPayloadBytes, &metrics.udpGSOPayloadBytes)
+		observeMetricDelta(stats.UDPGSOSegmentSizeBytes, &m.udpGSOSegmentSizeBytes, &metrics.udpGSOSegmentSizeBytes)
 	}
 	gauges.publishTransport(stats)
 }
@@ -1170,8 +1355,21 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.DatagramStats,
 		observeMetricDelta(stats.QUIC.ReceiveQueueOverflowDropBytes, &m.quicDatagramReceiveQueueOverflowDropBytes, &metrics.quicDatagram.receiveQueueOverflowDropBytes)
 		observeMetricDelta(stats.QUIC.ReceiveQueueClosedDrops, &m.quicDatagramReceiveQueueClosedDrops, &metrics.quicDatagram.receiveQueueClosedDrops)
 		observeMetricDelta(stats.QUIC.ReceiveQueueClosedDropBytes, &m.quicDatagramReceiveQueueClosedDropBytes, &metrics.quicDatagram.receiveQueueClosedDropBytes)
+		observeMetricDelta(stats.QUIC.ReceiveQueueCloseCopies, &m.quicDatagramReceiveQueueCloseCopies, &metrics.quicDatagram.receiveQueueCloseCopies)
+		observeMetricDelta(stats.QUIC.ReceiveQueueCloseCopyBytes, &m.quicDatagramReceiveQueueCloseCopyBytes, &metrics.quicDatagram.receiveQueueCloseCopyBytes)
+		observeMetricDelta(stats.QUIC.ReceiveCopiedBytes, &m.quicDatagramReceiveCopiedBytes, &metrics.quicDatagram.receiveCopiedBytes)
+		observeMetricDelta(stats.QUIC.ReceiveCopyOperations, &m.quicDatagramReceiveCopyOperations, &metrics.quicDatagram.receiveCopyOperations)
+		observeMetricDelta(stats.QUIC.ReceiveAllocatorAcquired, &m.quicDatagramReceiveAllocatorAcquired, &metrics.quicDatagram.receiveAllocatorAcquired)
+		observeMetricDelta(stats.QUIC.ReceiveAllocatorReleased, &m.quicDatagramReceiveAllocatorReleased, &metrics.quicDatagram.receiveAllocatorReleased)
+		observeMetricDelta(stats.QUIC.ReceiveAllocatorFallbacks, &m.quicDatagramReceiveAllocatorFallbacks, &metrics.quicDatagram.receiveAllocatorFallbacks)
+		observeMetricDelta(stats.QUIC.ReceiveOwnedDelivered, &m.quicDatagramReceiveOwnedDelivered, &metrics.quicDatagram.receiveOwnedDelivered)
+		observeMetricDelta(stats.QUIC.ReceiveLegacyCopiedBytes, &m.quicDatagramReceiveLegacyCopiedBytes, &metrics.quicDatagram.receiveLegacyCopiedBytes)
+		observeMetricDelta(stats.QUIC.ReceiveLegacyCopyAllocations, &m.quicDatagramReceiveLegacyCopyAllocations, &metrics.quicDatagram.receiveLegacyCopyAllocations)
+		observeMetricDelta(stats.QUIC.ReceiveQueueOwnedReleases, &m.quicDatagramReceiveQueueOwnedReleases, &metrics.quicDatagram.receiveQueueOwnedReleases)
 		observeMetricDelta(stats.QUIC.PackerFitDrops, &m.quicDatagramPackerFitDrops, &metrics.quicDatagram.packerFitDrops)
 		observeMetricDelta(stats.QUIC.PackerFitDropBytes, &m.quicDatagramPackerFitDropBytes, &metrics.quicDatagram.packerFitDropBytes)
+		observeMetricDelta(stats.QUIC.PackerBatchLimitRetains, &m.quicDatagramPackerBatchLimitRetains, &metrics.quicDatagram.packerBatchLimitRetains)
+		observeMetricDelta(stats.QUIC.PackerBatchLimitRetainBytes, &m.quicDatagramPackerBatchLimitRetainBytes, &metrics.quicDatagram.packerBatchLimitRetainBytes)
 		observeMetricDelta(stats.QUIC.PackerPeekLimitDrops, &m.quicDatagramPackerPeekLimitDrops, &metrics.quicDatagram.packerPeekLimitDrops)
 		observeMetricDelta(stats.QUIC.PackerPeekLimitDropBytes, &m.quicDatagramPackerPeekLimitDropBytes, &metrics.quicDatagram.packerPeekLimitDropBytes)
 		observeMetricDelta(stats.QUIC.SendQueueCloseAbandoned, &m.quicDatagramSendQueueCloseAbandoned, &metrics.quicDatagram.sendQueueCloseAbandoned)
@@ -1186,6 +1384,13 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.DatagramStats,
 		observeMetricDelta(stats.HTTP3.ReceiveDirectBytes, &m.http3DatagramReceiveDirectBytes, &metrics.http3Datagram.receiveDirectBytes)
 		observeMetricDelta(stats.HTTP3.ReceiveDirectClosedDrops, &m.http3DatagramReceiveDirectClosedDrops, &metrics.http3Datagram.receiveDirectClosedDrops)
 		observeMetricDelta(stats.HTTP3.ReceiveDirectClosedDropBytes, &m.http3DatagramReceiveDirectClosedDropBytes, &metrics.http3Datagram.receiveDirectClosedDropBytes)
+		observeMetricDelta(stats.HTTP3.ReceiveOwnedDirectBatches, &m.http3DatagramReceiveOwnedDirectBatches, &metrics.http3Datagram.receiveOwnedDirectBatches)
+		observeMetricDelta(stats.HTTP3.ReceiveOwnedDirectDatagrams, &m.http3DatagramReceiveOwnedDirectDatagrams, &metrics.http3Datagram.receiveOwnedDirectDatagrams)
+		observeMetricDelta(stats.HTTP3.ReceiveOwnedDirectBytes, &m.http3DatagramReceiveOwnedDirectBytes, &metrics.http3Datagram.receiveOwnedDirectBytes)
+		observeMetricDelta(stats.HTTP3.ReceiveLegacyCopiedBytes, &m.http3DatagramReceiveLegacyCopiedBytes, &metrics.http3Datagram.receiveLegacyCopiedBytes)
+		observeMetricDelta(stats.HTTP3.ReceiveLegacyCopyAllocations, &m.http3DatagramReceiveLegacyCopyAllocations, &metrics.http3Datagram.receiveLegacyCopyAllocations)
+		observeMetricDelta(stats.HTTP3.ReceiveQueueCloseCopies, &m.http3DatagramReceiveQueueCloseCopies, &metrics.http3Datagram.receiveQueueCloseCopies)
+		observeMetricDelta(stats.HTTP3.ReceiveQueueCloseCopyBytes, &m.http3DatagramReceiveQueueCloseCopyBytes, &metrics.http3Datagram.receiveQueueCloseCopyBytes)
 		observeMetricDelta(stats.CONNECTIP.MalformedPacketDrops, &m.connectIPMalformedPacketDrops, &metrics.connectIPDatagram.malformedPacketDrops)
 		observeMetricDelta(stats.CONNECTIP.MalformedPacketDropBytes, &m.connectIPMalformedPacketDropBytes, &metrics.connectIPDatagram.malformedPacketDropBytes)
 		observeMetricDelta(stats.CONNECTIP.UnknownContextDrops, &m.connectIPUnknownContextDrops, &metrics.connectIPDatagram.unknownContextDrops)

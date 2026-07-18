@@ -13,6 +13,7 @@ import (
 
 	"golang.zx2c4.com/wireguard/config"
 	"golang.zx2c4.com/wireguard/transport"
+	"golang.zx2c4.com/wireguard/transport/hysteria/session"
 )
 
 type activeReceiveStep struct {
@@ -35,6 +36,19 @@ type activeDirectReceiver struct {
 	sink              func([][]byte)
 	requestedBatch    int
 	registrationClose atomic.Int32
+}
+
+type activeOwnedDirectReceiver struct {
+	*activeBatchReceiver
+	sink              func([]session.OwnedReceivedPacket)
+	requestedBatch    int
+	registrationClose atomic.Int32
+}
+
+func (r *activeOwnedDirectReceiver) RegisterOwnedPacketBatchSink(maxBatch int, sink func([]session.OwnedReceivedPacket)) (io.Closer, error) {
+	r.requestedBatch = maxBatch
+	r.sink = sink
+	return activeDirectRegistration{closed: &r.registrationClose}, nil
 }
 
 func (r *activeDirectReceiver) RegisterPacketBatchSink(maxBatch int, sink func([][]byte)) (io.Closer, error) {
@@ -271,6 +285,127 @@ func TestActiveSessionDirectReceiveBypassesPullAndPreservesL3Packet(t *testing.T
 	active.rxQueue.Close()
 }
 
+func TestActiveSessionOwnedDirectReceiveAdoptsWithoutCopy(t *testing.T) {
+	receiver := &activeOwnedDirectReceiver{activeBatchReceiver: new(activeBatchReceiver)}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 8, 64<<10, 1280, 1280, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+
+	direct, err := active.registerDirectReceive()
+	if err != nil || !direct {
+		t.Fatalf("registerDirectReceive = (%t, %v), want owned enabled", direct, err)
+	}
+	if receiver.requestedBatch != 8 || receiver.sink == nil {
+		t.Fatalf("owned registration batch = %d sink nil = %t", receiver.requestedBatch, receiver.sink == nil)
+	}
+	want := activeReceivePacket(7, 1200)
+	buffer, offset, poolRelease, err := active.run.pool.AcquireReceiveBuffer(len(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(buffer[offset:], want)
+	var releases atomic.Int32
+	receiver.sink([]session.OwnedReceivedPacket{{
+		Buffer: buffer, Offset: offset, Length: len(want),
+		Release: func() {
+			releases.Add(1)
+			poolRelease()
+		},
+	}})
+	if releases.Load() != 0 {
+		t.Fatal("owned receive released before queue ownership completed")
+	}
+	queued := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	if got := queued[0].Bytes(); string(got) != string(want) {
+		t.Fatalf("owned queued packet = %x, want %x", got, want)
+	}
+	queued[0].Bytes()[0] = 9
+	if buffer[offset] != 9 {
+		t.Fatal("owned direct receive copied the packet")
+	}
+	releaseActiveReceivePackets(queued)
+	if releases.Load() != 1 {
+		t.Fatalf("owned receive releases = %d, want 1", releases.Load())
+	}
+	if active.peer.metrics.receiveOwnedAdoptions.Load() != 1 || active.peer.metrics.receiveFallbackCopies.Load() != 0 || active.peer.metrics.receiveOwnedRejects.Load() != 0 {
+		t.Fatalf("owned receive metrics adopt=%d fallback=%d reject=%d", active.peer.metrics.receiveOwnedAdoptions.Load(), active.peer.metrics.receiveFallbackCopies.Load(), active.peer.metrics.receiveOwnedRejects.Load())
+	}
+	if err := active.directSink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if receiver.registrationClose.Load() != 1 {
+		t.Fatalf("owned registration closes = %d, want 1", receiver.registrationClose.Load())
+	}
+}
+
+func TestActiveSessionOwnedDirectReceiveCopiesGCCompatibilityDescriptor(t *testing.T) {
+	receiver := &activeOwnedDirectReceiver{activeBatchReceiver: new(activeBatchReceiver)}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 4, 8*128, 128, 128, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+	if direct, err := active.registerDirectReceive(); err != nil || !direct {
+		t.Fatalf("registerDirectReceive = (%t, %v)", direct, err)
+	}
+	want := activeReceivePacket(3, 64)
+	compatibility := append([]byte(nil), want...)
+	receiver.sink([]session.OwnedReceivedPacket{{Buffer: compatibility, Length: len(compatibility)}})
+	for index := range compatibility {
+		compatibility[index] = 0xff
+	}
+	queued := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	defer releaseActiveReceivePackets(queued)
+	if got := queued[0].Bytes(); string(got) != string(want) {
+		t.Fatalf("compatibility copy = %x, want %x", got, want)
+	}
+	if active.peer.metrics.receiveOwnedAdoptions.Load() != 0 || active.peer.metrics.receiveFallbackCopies.Load() != 1 || active.peer.metrics.receiveFallbackCopyBytes.Load() != uint64(len(want)) {
+		t.Fatalf("compatibility metrics adopt=%d fallback=%d bytes=%d", active.peer.metrics.receiveOwnedAdoptions.Load(), active.peer.metrics.receiveFallbackCopies.Load(), active.peer.metrics.receiveFallbackCopyBytes.Load())
+	}
+}
+
+func TestActiveSessionOwnedDirectReceiveReleasesRejectedAndQueueDroppedPackets(t *testing.T) {
+	receiver := &activeOwnedDirectReceiver{activeBatchReceiver: new(activeBatchReceiver)}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 3, 128+transport.PacketReceiveFramingBytes, 128, 128, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+	if direct, err := active.registerDirectReceive(); err != nil || !direct {
+		t.Fatalf("registerDirectReceive = (%t, %v)", direct, err)
+	}
+	var releases [3]atomic.Int32
+	descriptors := make([]session.OwnedReceivedPacket, 3)
+	for index, size := range []int{64, 129, 64} {
+		buffer, offset, poolRelease, err := active.run.pool.AcquireReceiveBuffer(min(size, 128))
+		if err != nil {
+			t.Fatal(err)
+		}
+		visible := min(size, 128)
+		copy(buffer[offset:], activeReceivePacket(byte(index+1), visible))
+		releaseIndex := index
+		releasePool := poolRelease
+		descriptors[index] = session.OwnedReceivedPacket{
+			Buffer: buffer, Offset: offset, Length: visible,
+			Release: func() {
+				releases[releaseIndex].Add(1)
+				releasePool()
+			},
+		}
+		if size > 128 {
+			descriptors[index].Length = size
+		}
+	}
+	receiver.sink(descriptors)
+	queued := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	if got := queued[0].Bytes()[0]; got != 1 {
+		t.Fatalf("FIFO resident identity = %d, want 1", got)
+	}
+	releaseActiveReceivePackets(queued)
+	if got := [3]int32{releases[0].Load(), releases[1].Load(), releases[2].Load()}; got != [3]int32{1, 1, 1} {
+		t.Fatalf("owned release counts = %v, want [1 1 1]", got)
+	}
+	if active.peer.metrics.receiveOwnedAdoptions.Load() != 2 || active.peer.metrics.receiveOwnedRejects.Load() != 1 || active.peer.metrics.rxQueueDrops.Load() != 1 {
+		t.Fatalf("owned drop metrics adopt=%d reject=%d queue=%d", active.peer.metrics.receiveOwnedAdoptions.Load(), active.peer.metrics.receiveOwnedRejects.Load(), active.peer.metrics.rxQueueDrops.Load())
+	}
+}
+
 func TestActiveSessionReceivePacketsPreservesSingleBorrowedPath(t *testing.T) {
 	receiver := &activeDualReceiver{packets: [][]byte{activeReceivePacket(1, 64)}}
 	active, cancel := newActiveReceiveBatchFixture(t, receiver, 1, 128, 128, 128, 0)
@@ -336,7 +471,7 @@ func TestActiveSessionReceiveBatchBoundedByQueueBackingCapacity(t *testing.T) {
 		t,
 		receiver,
 		transport.MaxTUNBatchSize,
-		transport.MaxInnerPacketSize,
+		transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes,
 		transport.MaxInnerPacketSize,
 		transport.MaxInnerPacketSize,
 		0,
@@ -347,7 +482,10 @@ func TestActiveSessionReceiveBatchBoundedByQueueBackingCapacity(t *testing.T) {
 	if got := active.receivePacketBatchSize(); got != 1 {
 		t.Fatalf("maximum-peer receive batch = %d, want 1", got)
 	}
-	perSessionTransient := int64(active.receivePacketBatchSize() * active.run.pool.MaxPacketSize())
+	if got := active.receiveOwnedPacketBatchSize(); got != 1 {
+		t.Fatalf("maximum-peer owned receive batch = %d, want 1", got)
+	}
+	perSessionTransient := int64(active.receiveOwnedPacketBatchSize() * active.run.pool.MaxReceiveAccountedSize())
 	aggregateTransient := int64(config.MaxPeers) * perSessionTransient
 	if aggregateTransient != int64(maximumAggregateSessionInboundQueueBytes) {
 		t.Fatalf("aggregate receive copy bound = %d, want queue budget %d", aggregateTransient, maximumAggregateSessionInboundQueueBytes)
@@ -359,13 +497,13 @@ func TestActiveSessionReceiveBatchBoundedByQueueBackingCapacity(t *testing.T) {
 	if want := int64(2 * maximumAggregateSessionInboundQueueBytes); aggregateResidentAndTransient != want {
 		t.Fatalf("aggregate resident plus receive copy bound = %d, want %d", aggregateResidentAndTransient, want)
 	}
-	if got := active.rxQueue.MaxBytes(); got != transport.MaxInnerPacketSize {
-		t.Fatalf("RX queue capacity = %d, want %d", got, transport.MaxInnerPacketSize)
+	if got := active.rxQueue.MaxBytes(); got != transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
+		t.Fatalf("RX queue capacity = %d, want %d", got, transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
 	}
 
 	// A mismatched synthetic queue is still allowed one receive so the worker
 	// can make progress and account the queue's packet-too-large rejection.
-	tooSmall, err := transport.NewPacketQueue(transport.MaxInnerPacketSize - 1)
+	tooSmall, err := transport.NewPacketQueue(transport.MaxInnerPacketSize + transport.PacketReceiveFramingBytes - 1)
 	if err != nil {
 		t.Fatal(err)
 	}

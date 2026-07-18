@@ -165,10 +165,10 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
 
 	clientBefore := managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveDirectActive
+		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveOwnedDirectActive
 	})
 	serverBefore := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveDirectActive
+		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveOwnedDirectActive
 	})
 
 	clientIPv6 := netip.MustParseAddr("2001:db8:10::2").As16()
@@ -178,6 +178,7 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 		managerIPv6PacketProtocol(clientIPv6, serverIPv6, connectip.IPProtocolICMPv6, []byte{128, 0, 0, 0, 0, 1, 0, 1}),
 		managerIPv4PacketProtocol([4]byte{10, 0, 0, 3}, [4]byte{10, 1, 0, 3}, 253, []byte("ipv4 protocol 253")),
 		managerIPv6PacketProtocol(clientIPv6, serverIPv6, 253, []byte("ipv6 next-header 253")),
+		managerIPv6PacketProtocol(clientIPv6, serverIPv6, 253, make([]byte, 1280-40)),
 	}
 	released := make([]chan struct{}, len(packets))
 	for index, packetBytes := range packets {
@@ -197,6 +198,9 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 			return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
 		})
 		for _, packet := range managerEventPackets(event) {
+			if packet.Headroom() != transport.PacketHeadroom {
+				t.Fatalf("receive-owned L3 headroom = %d, want %d", packet.Headroom(), transport.PacketHeadroom)
+			}
 			received = append(received, append([]byte(nil), packet.Bytes()...))
 		}
 		event.Release()
@@ -215,12 +219,36 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 		t.Fatalf("client fast-path counters changed unexpectedly: before=%+v after=%+v", clientBefore.QUICDatagram, clientAfter.QUICDatagram)
 	}
 	serverAfter := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.HTTP3Datagram.ReceiveDirectActive &&
-			snapshot.HTTP3Datagram.ReceiveDirectDatagrams >= serverBefore.HTTP3Datagram.ReceiveDirectDatagrams+uint64(len(packets))
+		return snapshot.HTTP3Datagram.ReceiveOwnedDirectActive &&
+			snapshot.HTTP3Datagram.ReceiveOwnedDirectDatagrams >= serverBefore.HTTP3Datagram.ReceiveOwnedDirectDatagrams+uint64(len(packets)) &&
+			snapshot.ReceiveOwnedAdoptions >= serverBefore.ReceiveOwnedAdoptions+uint64(len(packets))
 	})
 	if serverAfter.HTTP3Datagram.ReceiveQueueOverflowDrops != serverBefore.HTTP3Datagram.ReceiveQueueOverflowDrops ||
-		serverAfter.HTTP3Datagram.ReceiveDirectClosedDrops != serverBefore.HTTP3Datagram.ReceiveDirectClosedDrops {
+		serverAfter.HTTP3Datagram.ReceiveDirectClosedDrops != serverBefore.HTTP3Datagram.ReceiveDirectClosedDrops ||
+		serverAfter.ReceiveFallbackCopies != serverBefore.ReceiveFallbackCopies ||
+		serverAfter.QUICDatagram.ReceiveAllocatorFallbacks != serverBefore.QUICDatagram.ReceiveAllocatorFallbacks ||
+		serverAfter.QUICDatagram.ReceiveLegacyCopyAllocations != serverBefore.QUICDatagram.ReceiveLegacyCopyAllocations ||
+		serverAfter.HTTP3Datagram.ReceiveLegacyCopyAllocations != serverBefore.HTTP3Datagram.ReceiveLegacyCopyAllocations {
 		t.Fatalf("server direct-path drops changed unexpectedly: before=%+v after=%+v", serverBefore.HTTP3Datagram, serverAfter.HTTP3Datagram)
+	}
+	if err := stack.client.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stack.server.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	for role, snapshot := range map[string]PeerMetricsSnapshot{
+		"client": managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID),
+		"server": managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID),
+	} {
+		if snapshot.QUICDatagram.ReceiveAllocatorAcquired != snapshot.QUICDatagram.ReceiveAllocatorReleased ||
+			snapshot.QUICDatagram.ReceiveAllocatorOutstanding != 0 {
+			t.Fatalf("%s receive allocator teardown = acquired %d released %d outstanding %d", role,
+				snapshot.QUICDatagram.ReceiveAllocatorAcquired,
+				snapshot.QUICDatagram.ReceiveAllocatorReleased,
+				snapshot.QUICDatagram.ReceiveAllocatorOutstanding,
+			)
+		}
 	}
 }
 

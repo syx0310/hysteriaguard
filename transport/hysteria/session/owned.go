@@ -9,12 +9,13 @@ import (
 
 	"github.com/apernet/quic-go/http3"
 
+	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
 
 // MinimumOwnedPacketHeadroom covers the largest HTTP/3 Quarter Stream ID and
 // the one-byte CONNECT-IP Context ID 0.
-const MinimumOwnedPacketHeadroom = 9
+const MinimumOwnedPacketHeadroom = transport.PacketReceiveFramingBytes
 
 // OwnedPacket describes one complete IP packet with writable headroom before
 // Offset. Ownership of only the accepted ordered prefix transfers to Session.

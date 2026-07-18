@@ -50,6 +50,12 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	first.udpSendCalls.Add(8)
 	first.udpGSOSends.Add(9)
 	first.udpGSOSegments.Add(10)
+	first.udpGSOPayloadBytes.Add(11)
+	first.udpGSOSegmentSizeBytes.Add(12)
+	first.receiveOwnedAdoptions.Add(13)
+	first.receiveOwnedRejects.Add(14)
+	first.receiveFallbackCopies.Add(15)
+	first.receiveFallbackCopyBytes.Add(16)
 	first.datagramGauges.bind().publishTransport(quic.ConnectionStats{GSOEnabled: true})
 	bindMetricQueue(t, &first.txQueue, 6, 100)
 	bindMetricQueue(t, &first.rxQueue, 7, 100)
@@ -74,7 +80,10 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		snapshot.Peers[1].RxQueuePackets != 7 || snapshot.Peers[1].RxQueueBytes != 700 ||
 		snapshot.Peers[1].CWNDBytes != 42_000 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active ||
 		!snapshot.Peers[1].GSOEnabled || snapshot.Peers[1].UDPSendCalls != 8 ||
-		snapshot.Peers[1].UDPGSOSends != 9 || snapshot.Peers[1].UDPGSOSegments != 10 {
+		snapshot.Peers[1].UDPGSOSends != 9 || snapshot.Peers[1].UDPGSOSegments != 10 ||
+		snapshot.Peers[1].UDPGSOPayloadBytes != 11 || snapshot.Peers[1].UDPGSOSegmentSizeBytes != 12 ||
+		snapshot.Peers[1].ReceiveOwnedAdoptions != 13 || snapshot.Peers[1].ReceiveOwnedRejects != 14 ||
+		snapshot.Peers[1].ReceiveFallbackCopies != 15 || snapshot.Peers[1].ReceiveFallbackCopyBytes != 16 {
 		t.Fatalf("first peer snapshot = %+v", snapshot.Peers[1])
 	}
 
@@ -92,6 +101,12 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		"hysteriaguard_peer_udp_send_calls_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 8\n",
 		"hysteriaguard_peer_udp_gso_sends_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 9\n",
 		"hysteriaguard_peer_udp_gso_segments_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 10\n",
+		"hysteriaguard_peer_udp_gso_payload_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 11\n",
+		"hysteriaguard_peer_udp_gso_segment_size_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 12\n",
+		"hysteriaguard_peer_receive_owned_adoptions_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 13\n",
+		"hysteriaguard_peer_receive_owned_rejects_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 14\n",
+		"hysteriaguard_peer_receive_fallback_copies_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 15\n",
+		"hysteriaguard_peer_receive_fallback_copy_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 16\n",
 		"hysteriaguard_peer_tx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 6\n",
 		"hysteriaguard_peer_rx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 7\n",
 		"hysteriaguard_peer_cwnd_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 42000\n",

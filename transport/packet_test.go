@@ -269,8 +269,8 @@ func TestPacketPoolAdoptsRebasedReceiveBufferWithoutCopy(t *testing.T) {
 	if packet.Headroom() != PacketHeadroom {
 		t.Fatalf("adopted headroom = %d, want %d", packet.Headroom(), PacketHeadroom)
 	}
-	if packet.AccountedSize() != pool.MaxPacketSize() {
-		t.Fatalf("adopted storage charge = %d, want %d", packet.AccountedSize(), pool.MaxPacketSize())
+	if packet.AccountedSize() != pool.MaxReceiveAccountedSize() {
+		t.Fatalf("adopted storage charge = %d, want %d", packet.AccountedSize(), pool.MaxReceiveAccountedSize())
 	}
 	packet.Bytes()[0] = 0x60
 	if buffer[offset+framingBytes] != 0x60 {
@@ -289,7 +289,7 @@ func TestPacketPoolReceiveBufferRejectsInvalidBoundsWithoutTakingLease(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, release, err := pool.AcquireReceiveBuffer(1281); err == nil || release != nil {
+	if _, _, release, err := pool.AcquireReceiveBuffer(pool.MaxReceiveAccountedSize() + 1); err == nil || release != nil {
 		t.Fatal("oversized receive allocation was accepted")
 	}
 	buffer, _, release, err := pool.AcquireReceiveBuffer(32)
@@ -315,6 +315,29 @@ func TestPacketPoolReceiveBufferRejectsInvalidBoundsWithoutTakingLease(t *testin
 			}
 		})
 	}
+}
+
+func TestPacketPoolReceiveBufferRetainsMaximumPacketAndFraming(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSize := pool.MaxPacketSize() + PacketReceiveFramingBytes
+	buffer, offset, release, err := pool.AcquireReceiveBuffer(rawSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer[offset+PacketReceiveFramingBytes] = 0x60
+	rebased := buffer[PacketReceiveFramingBytes:]
+	packet, err := pool.AdoptTrustedReceiveBuffer(rebased, PacketHeadroom, pool.MaxPacketSize(), release)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	if packet.Bytes()[0] != 0x60 || packet.AccountedSize() != rawSize {
+		t.Fatalf("maximum receive packet byte=%x charge=%d, want 60/%d", packet.Bytes()[0], packet.AccountedSize(), rawSize)
+	}
+	packet.Release()
 }
 
 func TestPacketPoolStaleReleaseCannotReclaimCurrentLease(t *testing.T) {

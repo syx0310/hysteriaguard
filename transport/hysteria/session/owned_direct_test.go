@@ -11,8 +11,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
+	"golang.zx2c4.com/wireguard/transport"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
 
@@ -27,11 +29,16 @@ func (s *ownedFakeStream) SendOwnedDatagramsBatch(ctx context.Context, datagrams
 
 type directFakeStream struct {
 	*fakeStream
-	register func(int, http3.DatagramBatchSink) (io.Closer, error)
+	register      func(int, http3.DatagramBatchSink) (io.Closer, error)
+	registerOwned func(int, http3.OwnedDatagramBatchSink) (io.Closer, error)
 }
 
 func (s *directFakeStream) RegisterDatagramBatchSink(maxBatch int, sink http3.DatagramBatchSink) (io.Closer, error) {
 	return s.register(maxBatch, sink)
+}
+
+func (s *directFakeStream) RegisterOwnedDatagramBatchSink(maxBatch int, sink http3.OwnedDatagramBatchSink) (io.Closer, error) {
+	return s.registerOwned(maxBatch, sink)
 }
 
 type closeFunc struct {
@@ -213,6 +220,118 @@ func TestSessionDirectSinkPreservesCompleteL3Packets(t *testing.T) {
 	if !reflect.DeepEqual(received, packets) {
 		t.Fatalf("direct packets = %x, want %x", received, packets)
 	}
+}
+
+func TestSessionOwnedDirectSinkRebasesCompleteL3PacketsAndReleasesDrops(t *testing.T) {
+	valid := testIPv6PacketProtocol(253, []byte("owned"))
+	validWire, err := connectip.AppendIPDatagram(nil, valid, DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownWire, err := connectip.AppendDatagram(nil, 7, []byte("ignored"), DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedWire, err := connectip.AppendIPDatagram(nil, []byte{0x45}, DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const quarterStreamPrefix = 2
+	makeOwned := func(wire []byte, releases *atomic.Int32) quic.OwnedReceivedDatagram {
+		buffer := make([]byte, transport.PacketHeadroom+quarterStreamPrefix+len(wire))
+		offset := transport.PacketHeadroom + quarterStreamPrefix
+		copy(buffer[offset:], wire)
+		return quic.OwnedReceivedDatagram{
+			Buffer: buffer, Offset: offset, Length: len(wire), Release: func() { releases.Add(1) },
+		}
+	}
+	var validReleases, unknownReleases, malformedReleases atomic.Int32
+	var registered http3.OwnedDatagramBatchSink
+	stream := &directFakeStream{fakeStream: newFakeStream()}
+	stream.registerOwned = func(maxBatch int, sink http3.OwnedDatagramBatchSink) (io.Closer, error) {
+		if maxBatch != 4 {
+			t.Fatalf("owned max batch = %d, want 4", maxBatch)
+		}
+		registered = sink
+		return &closeFunc{}, nil
+	}
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.start()
+	var got []byte
+	registration, err := s.RegisterOwnedPacketBatchSink(4, func(batch []OwnedReceivedPacket) {
+		if len(batch) != 1 {
+			t.Fatalf("owned packet batch = %d, want 1", len(batch))
+		}
+		if batch[0].Offset != transport.PacketHeadroom || batch[0].Release == nil {
+			t.Fatalf("owned packet descriptor = %+v", batch[0])
+		}
+		got = append([]byte(nil), batch[0].Bytes()...)
+		batch[0].Bytes()[0] ^= 0x0f
+		batch[0].Release()
+		batch[0] = OwnedReceivedPacket{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = registration.Close()
+		_ = s.Close()
+	})
+
+	registered([]quic.OwnedReceivedDatagram{
+		makeOwned(unknownWire, &unknownReleases),
+		makeOwned(validWire, &validReleases),
+		makeOwned(malformedWire, &malformedReleases),
+	})
+	if !reflect.DeepEqual(got, valid) {
+		t.Fatalf("owned complete L3 packet = %x, want %x", got, valid)
+	}
+	if validReleases.Load() != 1 || unknownReleases.Load() != 1 || malformedReleases.Load() != 1 {
+		t.Fatalf("owned releases valid=%d unknown=%d malformed=%d, want 1 each", validReleases.Load(), unknownReleases.Load(), malformedReleases.Load())
+	}
+	if s.Err() != nil {
+		t.Fatalf("packet-local owned drops closed Session: %v", s.Err())
+	}
+}
+
+func TestSessionOwnedDirectSinkPreservesGCCompatibilityDescriptor(t *testing.T) {
+	want := testIPv4PacketProtocol(connectip.IPProtocolICMP, []byte("compat"))
+	wire, err := connectip.AppendIPDatagram(nil, want, DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registered http3.OwnedDatagramBatchSink
+	stream := &directFakeStream{fakeStream: newFakeStream()}
+	stream.registerOwned = func(_ int, sink http3.OwnedDatagramBatchSink) (io.Closer, error) {
+		registered = sink
+		return &closeFunc{}, nil
+	}
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.start()
+	registration, err := s.RegisterOwnedPacketBatchSink(1, func(batch []OwnedReceivedPacket) {
+		if len(batch) != 1 {
+			t.Fatalf("compatibility batch = %d, want 1", len(batch))
+		}
+		if batch[0].Release != nil || batch[0].Offset != 1 || !reflect.DeepEqual(batch[0].Bytes(), want) {
+			t.Fatalf("compatibility descriptor = %+v bytes=%x", batch[0], batch[0].Bytes())
+		}
+		batch[0] = OwnedReceivedPacket{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = registration.Close()
+		_ = s.Close()
+	})
+	registered([]quic.OwnedReceivedDatagram{{Buffer: wire, Length: len(wire)}})
 }
 
 func TestSessionDirectSinkDropsMalformedAndKeepsValidOrder(t *testing.T) {

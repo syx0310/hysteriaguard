@@ -14,6 +14,7 @@ import (
 	"github.com/apernet/quic-go/qlogwriter"
 
 	"golang.zx2c4.com/wireguard/config"
+	"golang.zx2c4.com/wireguard/transport"
 )
 
 type recordingQLogTrace struct {
@@ -213,5 +214,32 @@ func TestQUICConfigOnlyEnablesInternalTraceForPossibleReno(t *testing.T) {
 	}
 	if tracer := renoManager.quicConfig(&managerRun{spec: renoManager.spec}, peerMayUseDefaultReno(renoPeer)).Tracer; tracer == nil {
 		t.Fatal("possible Reno configuration omitted internal qlog tracing")
+	}
+}
+
+func TestQUICConfigUsesRunPacketPoolForDatagramReceive(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	pool, err := transport.NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quicConfig := manager.quicConfig(&managerRun{spec: manager.spec, pool: pool}, false)
+	if quicConfig.DatagramReceiveBufferAllocator == nil {
+		t.Fatal("QUIC receive allocator is nil")
+	}
+	allocated := quicConfig.DatagramReceiveBufferAllocator(1200)
+	if allocated.Offset != transport.PacketHeadroom || len(allocated.Buffer) != transport.PacketHeadroom+pool.MaxReceiveAccountedSize() || allocated.Release == nil {
+		t.Fatalf("QUIC receive allocation = offset %d len %d release nil %t", allocated.Offset, len(allocated.Buffer), allocated.Release == nil)
+	}
+	allocated.Release()
+	allocated.Release()
+	oversized := quicConfig.DatagramReceiveBufferAllocator(pool.MaxReceiveAccountedSize() + 1)
+	if oversized.Buffer != nil || oversized.Release != nil {
+		t.Fatalf("oversized QUIC allocation = %+v, want fallback descriptor", oversized)
 	}
 }
