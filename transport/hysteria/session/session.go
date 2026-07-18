@@ -83,7 +83,9 @@ type StreamInfo struct {
 // request stream; callers must dial a new Client for a replacement session.
 //
 // SendPacket copies packet before returning. ReceivePacket returns a new buffer
-// owned by the caller and silently discards bounded unknown Context IDs.
+// owned by the caller and silently discards bounded unknown Context IDs and
+// malformed Context 0 IP packets. Repeated malformed IP packets are bounded
+// by an abuse threshold that closes the session.
 // Datagram operations and capsule operations are serialized independently in
 // each direction. Canceling an in-progress capsule send aborts the session,
 // because cancellation of a QUIC write direction is irreversible. Canceling a
@@ -101,15 +103,16 @@ type Session struct {
 	decoder *connectip.Decoder
 	encoder *connectip.Encoder
 
-	capsules     chan connectip.Capsule
-	sendDatagram chan struct{}
-	recvDatagram chan struct{}
-	sendCapsule  chan struct{}
-	recvCapsule  chan struct{}
-	wireBuffers  sync.Pool
-	batchBuffers sync.Pool
-	recvBatches  sync.Pool
-	ownedBatch   [nativeDatagramBatchSize]http3.OwnedDatagram
+	capsules        chan connectip.Capsule
+	sendDatagram    chan struct{}
+	recvDatagram    chan struct{}
+	sendCapsule     chan struct{}
+	recvCapsule     chan struct{}
+	wireBuffers     sync.Pool
+	batchBuffers    sync.Pool
+	recvBatches     sync.Pool
+	ownedBatch      [nativeDatagramBatchSize]http3.OwnedDatagram
+	receiveCounters connectIPReceiveCounters
 
 	done      chan struct{}
 	closed    atomic.Bool
@@ -563,14 +566,6 @@ func (s *Session) ReceivePacketsBorrowedBatch(ctx context.Context, dst [][]byte)
 	if batchLimit > nativeDatagramBatchSize {
 		batchLimit = nativeDatagramBatchSize
 	}
-	parseLimits := connectip.IPParseLimits{
-		MaxPacketBytes:      s.limits.MaxPacketBytes,
-		MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
-	}
-	datagramLimits := connectip.IPDatagramLimits{
-		MaxDatagramBytes: s.limits.MaxDatagramBytes,
-		MaxPacketBytes:   s.limits.MaxPacketBytes,
-	}
 	wire := s.recvBatches.Get().(*[nativeDatagramBatchSize][]byte)
 	defer func() {
 		for index := range wire {
@@ -588,18 +583,17 @@ func (s *Session) ReceivePacketsBorrowedBatch(ctx context.Context, dst [][]byte)
 		}
 		accepted := 0
 		for wireIndex, datagram := range wire[:received] {
-			packet, known, err := connectip.ParseIPDatagramWithLimits(datagram, datagramLimits)
-			if err != nil {
-				return accepted, fmt.Errorf("receive packet %d: %w", wireIndex, err)
-			}
-			if !known {
+			packet, disposition, err := s.classifyReceivedDatagram(datagram)
+			switch disposition {
+			case receiveDatagramFatal:
+				s.finish(fmt.Errorf("receive packet %d: %w", wireIndex, err))
+				return accepted, s.checkOpen()
+			case receiveDatagramUnknown, receiveDatagramMalformed:
 				continue
+			case receiveDatagramValid:
+				dst[accepted] = packet
+				accepted++
 			}
-			if _, err := connectip.ParseIPPacket(packet, parseLimits); err != nil {
-				return accepted, fmt.Errorf("receive packet %d: %w", wireIndex, err)
-			}
-			dst[accepted] = packet
-			accepted++
 		}
 		if accepted > 0 {
 			if receiveErr != nil {
@@ -628,24 +622,17 @@ func (s *Session) receivePacketsFallbackLocked(ctx context.Context, dst [][]byte
 		if err != nil {
 			return 0, fmt.Errorf("receive packet: %w", err)
 		}
-		packet, known, err := connectip.ParseIPDatagramWithLimits(wire, connectip.IPDatagramLimits{
-			MaxDatagramBytes: s.limits.MaxDatagramBytes,
-			MaxPacketBytes:   s.limits.MaxPacketBytes,
-		})
-		if err != nil {
-			return 0, fmt.Errorf("receive packet: %w", err)
-		}
-		if !known {
+		packet, disposition, err := s.classifyReceivedDatagram(wire)
+		switch disposition {
+		case receiveDatagramFatal:
+			s.finish(fmt.Errorf("receive packet: %w", err))
+			return 0, s.checkOpen()
+		case receiveDatagramUnknown, receiveDatagramMalformed:
 			continue
+		case receiveDatagramValid:
+			dst[0] = packet
+			return 1, nil
 		}
-		if _, err := connectip.ParseIPPacket(packet, connectip.IPParseLimits{
-			MaxPacketBytes:      s.limits.MaxPacketBytes,
-			MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
-		}); err != nil {
-			return 0, fmt.Errorf("receive packet: %w", err)
-		}
-		dst[0] = packet
-		return 1, nil
 	}
 }
 
@@ -665,23 +652,16 @@ func (s *Session) receivePacket(ctx context.Context) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("receive packet: %w", err)
 		}
-		packet, known, err := connectip.ParseIPDatagramWithLimits(wire, connectip.IPDatagramLimits{
-			MaxDatagramBytes: s.limits.MaxDatagramBytes,
-			MaxPacketBytes:   s.limits.MaxPacketBytes,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("receive packet: %w", err)
-		}
-		if !known {
+		packet, disposition, err := s.classifyReceivedDatagram(wire)
+		switch disposition {
+		case receiveDatagramFatal:
+			s.finish(fmt.Errorf("receive packet: %w", err))
+			return nil, s.checkOpen()
+		case receiveDatagramUnknown, receiveDatagramMalformed:
 			continue
+		case receiveDatagramValid:
+			return packet, nil
 		}
-		if _, err := connectip.ParseIPPacket(packet, connectip.IPParseLimits{
-			MaxPacketBytes:      s.limits.MaxPacketBytes,
-			MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
-		}); err != nil {
-			return nil, fmt.Errorf("receive packet: %w", err)
-		}
-		return packet, nil
 	}
 }
 

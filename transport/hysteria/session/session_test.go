@@ -173,9 +173,18 @@ func TestSessionPacketValidationAndOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	validAfterMalformed, err := connectip.AppendIPDatagram(nil, original, limits.MaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stream.received <- malformed
-	if _, err := session.ReceivePacket(context.Background()); !errors.Is(err, connectip.ErrMalformed) {
-		t.Fatalf("malformed packet error = %v", err)
+	stream.received <- validAfterMalformed
+	if got, err := session.ReceivePacket(context.Background()); err != nil || !reflect.DeepEqual(got, original) {
+		t.Fatalf("packet after malformed drop = (%x, %v), want %x", got, err, original)
+	}
+	stats := session.DatagramStats().CONNECTIP
+	if stats.MalformedPacketDrops != 1 || stats.MalformedPacketDropBytes != 1 || stats.UnknownContextDrops != 1 || stats.UnknownContextDropBytes != uint64(len("ignored")) {
+		t.Fatalf("CONNECT-IP receive stats = %+v", stats)
 	}
 
 	stream.received <- make([]byte, limits.MaxDatagramBytes+1)
@@ -560,7 +569,7 @@ func TestSessionReceivePacketsBorrowedBatchCompactsKnownContexts(t *testing.T) {
 	}
 }
 
-func TestSessionReceivePacketsBorrowedBatchReturnsValidPrefixOnMalformed(t *testing.T) {
+func TestSessionReceivePacketsBorrowedBatchDropsMalformedAndKeepsValidOrder(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128
 	limits.MaxDatagramBytes = 129
@@ -585,8 +594,30 @@ func TestSessionReceivePacketsBorrowedBatchReturnsValidPrefixOnMalformed(t *test
 	stream.received <- validWire
 	dst := make([][]byte, 3)
 	received, err := session.ReceivePacketsBorrowedBatch(context.Background(), dst)
-	if received != 1 || !errors.Is(err, connectip.ErrMalformed) || !reflect.DeepEqual(dst[0], valid) {
-		t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v, %x), want valid prefix and malformed error", received, err, dst[:received])
+	if received != 2 || err != nil || !reflect.DeepEqual(dst[0], valid) || !reflect.DeepEqual(dst[1], valid) {
+		t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v, %x), want two valid packets", received, err, dst[:received])
+	}
+	stats := session.DatagramStats().CONNECTIP
+	if stats.MalformedPacketDrops != 1 || stats.MalformedPacketDropBytes != 1 {
+		t.Fatalf("CONNECT-IP malformed stats = %+v", stats)
+	}
+}
+
+func TestSessionReceivePacketsBorrowedBatchTreatsContextEnvelopeAsFatal(t *testing.T) {
+	stream := newNativeBatchFakeStream()
+	stream.received <- []byte{0x40}
+	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	if received, err := session.ReceivePacketsBorrowedBatch(context.Background(), make([][]byte, 1)); received != 0 || !errors.Is(err, connectip.ErrMalformed) {
+		t.Fatalf("fatal Context envelope = (%d, %v)", received, err)
+	}
+	stats := session.DatagramStats().CONNECTIP
+	if stats.ProtocolViolationCloses != 1 || stats.MalformedPacketDrops != 0 {
+		t.Fatalf("CONNECT-IP fatal envelope stats = %+v", stats)
 	}
 }
 

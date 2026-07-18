@@ -8,8 +8,6 @@ import (
 	"sync"
 
 	"github.com/apernet/quic-go/http3"
-
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
 
 type datagramBatchSinkStream interface {
@@ -59,35 +57,25 @@ func (s *Session) RegisterPacketBatchSink(maxBatch int, sink func([][]byte)) (io
 		return nil, err
 	}
 
-	parseLimits := connectip.IPParseLimits{
-		MaxPacketBytes:      s.limits.MaxPacketBytes,
-		MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
-	}
-	datagramLimits := connectip.IPDatagramLimits{
-		MaxDatagramBytes: s.limits.MaxDatagramBytes,
-		MaxPacketBytes:   s.limits.MaxPacketBytes,
-	}
 	var packets [nativeDatagramBatchSize][]byte
 	registration, err := stream.RegisterDatagramBatchSink(maxBatch, func(datagrams [][]byte) {
 		accepted := 0
 		for index, datagram := range datagrams {
-			packet, known, parseErr := connectip.ParseIPDatagramWithLimits(datagram, datagramLimits)
-			if parseErr == nil && known {
-				_, parseErr = connectip.ParseIPPacket(packet, parseLimits)
-			}
-			if parseErr != nil {
+			packet, disposition, parseErr := s.classifyReceivedDatagram(datagram)
+			switch disposition {
+			case receiveDatagramFatal:
 				if accepted != 0 {
 					sink(packets[:accepted])
 				}
 				clear(packets[:accepted])
 				s.finish(fmt.Errorf("receive packet %d: %w", index, parseErr))
 				return
-			}
-			if !known {
+			case receiveDatagramUnknown, receiveDatagramMalformed:
 				continue
+			case receiveDatagramValid:
+				packets[accepted] = packet
+				accepted++
 			}
-			packets[accepted] = packet
-			accepted++
 		}
 		if accepted != 0 {
 			sink(packets[:accepted])

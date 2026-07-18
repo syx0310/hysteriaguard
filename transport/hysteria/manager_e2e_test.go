@@ -44,7 +44,7 @@ type managerLoopbackStack struct {
 	serverRun     uint64
 }
 
-func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
+func TestManagerTokenQUICEndToEndMalformedPacketIsolationAndProtocolReconnect(t *testing.T) {
 	stack := newManagerLoopbackStack(t)
 	stack.start(t)
 	earlyPacket := managerIPv4Packet([4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, bytes.Repeat([]byte{0x40}, 24))
@@ -115,11 +115,34 @@ func TestManagerTokenQUICEndToEndAndMalformedDatagramReconnect(t *testing.T) {
 	if quarterStreamID >= 64 {
 		t.Fatalf("test session Quarter Stream ID %d needs multi-byte varint", quarterStreamID)
 	}
-	// Raw QUIC DATAGRAM payload: Quarter Stream ID, known Context ID 0, then
-	// no IP header. The receiver must terminate the session instead of leaving
-	// an apparently-active session with a dead receive pump.
+	// Raw QUIC DATAGRAM payload: Quarter Stream ID, known Context ID 0, then no
+	// IP header. This is a malformed inner L3 packet, not a CONNECT-IP envelope
+	// violation, so it must be dropped without replacing the active session.
+	serverBeforeMalformed := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID)
 	if err := active.session.QUICConn().SendDatagram([]byte{byte(quarterStreamID), 0}); err != nil {
-		t.Fatalf("send malformed HTTP Datagram: %v", err)
+		t.Fatalf("send malformed inner packet: %v", err)
+	}
+	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
+		return snapshot.Active && snapshot.SessionStarts == serverBeforeMalformed.SessionStarts &&
+			snapshot.CONNECTIPDatagram.MalformedPacketDrops > serverBeforeMalformed.CONNECTIPDatagram.MalformedPacketDrops
+	})
+	afterMalformed := managerIPv4Packet([4]byte{10, 0, 0, 3}, [4]byte{10, 1, 0, 3}, []byte("packet after malformed Context 0 payload"))
+	if result := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, afterMalformed, nil)); !result.Accepted() {
+		t.Fatalf("send after malformed packet = %+v", result)
+	}
+	received = managerWaitEvent(t, stack.server, func(event transport.Event) bool {
+		return event.PeerID == stack.clientPeerID && event.Generation == serverUp.Generation && managerEventIsPacket(event)
+	})
+	receivedPacket = managerSingleEventPacket(t, received)
+	if !bytes.Equal(receivedPacket.Bytes(), afterMalformed) {
+		t.Fatalf("packet after malformed drop = %x, want %x", receivedPacket.Bytes(), afterMalformed)
+	}
+	received.Release()
+
+	// A truncated multi-byte Context ID is a malformed CONNECT-IP envelope.
+	// It is fatal and must drive the normal session replacement path.
+	if err := active.session.QUICConn().SendDatagram([]byte{byte(quarterStreamID), 0x40}); err != nil {
+		t.Fatalf("send malformed Context envelope: %v", err)
 	}
 	managerWaitEvent(t, stack.server, func(event transport.Event) bool {
 		return event.PeerID == stack.clientPeerID && event.Type == transport.EventSessionDown && event.Generation == serverUp.Generation

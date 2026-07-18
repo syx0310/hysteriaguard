@@ -219,37 +219,38 @@ func (g *packetQueueGauge) snapshot() (packets, bytes int64) {
 }
 
 type PeerMetrics struct {
-	txPackets        atomic.Uint64
-	txBytes          atomic.Uint64
-	rxPackets        atomic.Uint64
-	rxBytes          atomic.Uint64
-	outerTXPackets   atomic.Uint64
-	outerTXBytes     atomic.Uint64
-	outerRXPackets   atomic.Uint64
-	outerRXBytes     atomic.Uint64
-	txQueueDrops     atomic.Uint64
-	txQueueDropBytes atomic.Uint64 // Visible inner payload, not storage charge.
-	rxQueueDrops     atomic.Uint64
-	rxQueueDropBytes atomic.Uint64 // Visible inner payload, not storage charge.
-	quicDrops        atomic.Uint64
-	icmpPacketTooBig atomic.Uint64
-	reconnects       atomic.Uint64
-	sessionStarts    atomic.Uint64
-	sessionFailures  atomic.Uint64
-	txQueue          packetQueueGauge // Immutable Packet.AccountedSize charge.
-	rxQueue          packetQueueGauge // Immutable Packet.AccountedSize charge.
-	innerMTU         atomic.Int64
-	rttNanos         atomic.Int64
-	cwndBytes        atomic.Int64
-	packetsLost      atomic.Uint64
-	bytesLost        atomic.Uint64
-	udpSendCalls     atomic.Uint64
-	udpGSOSends      atomic.Uint64
-	udpGSOSegments   atomic.Uint64
-	quicDatagram     quicDatagramCounters
-	http3Datagram    http3DatagramCounters
-	datagramGauges   datagramSessionGauge
-	active           atomic.Bool
+	txPackets         atomic.Uint64
+	txBytes           atomic.Uint64
+	rxPackets         atomic.Uint64
+	rxBytes           atomic.Uint64
+	outerTXPackets    atomic.Uint64
+	outerTXBytes      atomic.Uint64
+	outerRXPackets    atomic.Uint64
+	outerRXBytes      atomic.Uint64
+	txQueueDrops      atomic.Uint64
+	txQueueDropBytes  atomic.Uint64 // Visible inner payload, not storage charge.
+	rxQueueDrops      atomic.Uint64
+	rxQueueDropBytes  atomic.Uint64 // Visible inner payload, not storage charge.
+	quicDrops         atomic.Uint64
+	icmpPacketTooBig  atomic.Uint64
+	reconnects        atomic.Uint64
+	sessionStarts     atomic.Uint64
+	sessionFailures   atomic.Uint64
+	txQueue           packetQueueGauge // Immutable Packet.AccountedSize charge.
+	rxQueue           packetQueueGauge // Immutable Packet.AccountedSize charge.
+	innerMTU          atomic.Int64
+	rttNanos          atomic.Int64
+	cwndBytes         atomic.Int64
+	packetsLost       atomic.Uint64
+	bytesLost         atomic.Uint64
+	udpSendCalls      atomic.Uint64
+	udpGSOSends       atomic.Uint64
+	udpGSOSegments    atomic.Uint64
+	quicDatagram      quicDatagramCounters
+	http3Datagram     http3DatagramCounters
+	connectIPDatagram connectIPDatagramCounters
+	datagramGauges    datagramSessionGauge
+	active            atomic.Bool
 }
 
 type quicDatagramCounters struct {
@@ -288,6 +289,15 @@ type http3DatagramCounters struct {
 	receiveDirectClosedDropBytes  atomic.Uint64
 }
 
+type connectIPDatagramCounters struct {
+	malformedPacketDrops       atomic.Uint64
+	malformedPacketDropBytes   atomic.Uint64
+	unknownContextDrops        atomic.Uint64
+	unknownContextDropBytes    atomic.Uint64
+	malformedPacketAbuseCloses atomic.Uint64
+	protocolViolationCloses    atomic.Uint64
+}
+
 type MetricsSnapshot struct {
 	AuthFailures uint64
 	AuthLimited  uint64
@@ -298,40 +308,41 @@ type MetricsSnapshot struct {
 }
 
 type PeerMetricsSnapshot struct {
-	PeerID           transport.PeerID
-	TxPackets        uint64
-	TxBytes          uint64
-	RxPackets        uint64
-	RxBytes          uint64
-	OuterTXPackets   uint64
-	OuterTXBytes     uint64
-	OuterRXPackets   uint64
-	OuterRXBytes     uint64
-	TxQueueDrops     uint64
-	TxQueueDropBytes uint64 // Visible dropped inner payload bytes.
-	RxQueueDrops     uint64
-	RxQueueDropBytes uint64 // Visible dropped inner payload bytes.
-	QUICDrops        uint64
-	ICMPPacketTooBig uint64
-	Reconnects       uint64
-	SessionStarts    uint64
-	SessionFailures  uint64
-	TxQueuePackets   int64
-	TxQueueBytes     int64 // Queued payload-storage charge.
-	RxQueuePackets   int64
-	RxQueueBytes     int64 // Queued payload-storage charge.
-	InnerMTU         int64
-	RTTNanos         int64
-	CWNDBytes        int64
-	PacketsLost      uint64
-	BytesLost        uint64
-	GSOEnabled       bool
-	UDPSendCalls     uint64
-	UDPGSOSends      uint64
-	UDPGSOSegments   uint64
-	QUICDatagram     QUICDatagramMetricsSnapshot
-	HTTP3Datagram    HTTP3DatagramMetricsSnapshot
-	Active           bool
+	PeerID            transport.PeerID
+	TxPackets         uint64
+	TxBytes           uint64
+	RxPackets         uint64
+	RxBytes           uint64
+	OuterTXPackets    uint64
+	OuterTXBytes      uint64
+	OuterRXPackets    uint64
+	OuterRXBytes      uint64
+	TxQueueDrops      uint64
+	TxQueueDropBytes  uint64 // Visible dropped inner payload bytes.
+	RxQueueDrops      uint64
+	RxQueueDropBytes  uint64 // Visible dropped inner payload bytes.
+	QUICDrops         uint64
+	ICMPPacketTooBig  uint64
+	Reconnects        uint64
+	SessionStarts     uint64
+	SessionFailures   uint64
+	TxQueuePackets    int64
+	TxQueueBytes      int64 // Queued payload-storage charge.
+	RxQueuePackets    int64
+	RxQueueBytes      int64 // Queued payload-storage charge.
+	InnerMTU          int64
+	RTTNanos          int64
+	CWNDBytes         int64
+	PacketsLost       uint64
+	BytesLost         uint64
+	GSOEnabled        bool
+	UDPSendCalls      uint64
+	UDPGSOSends       uint64
+	UDPGSOSegments    uint64
+	QUICDatagram      QUICDatagramMetricsSnapshot
+	HTTP3Datagram     HTTP3DatagramMetricsSnapshot
+	CONNECTIPDatagram CONNECTIPDatagramMetricsSnapshot
+	Active            bool
 }
 
 // DatagramQueueMetricsSnapshot is a current-session queue gauge snapshot.
@@ -388,6 +399,17 @@ type HTTP3DatagramMetricsSnapshot struct {
 	ReceiveDirectClosedDrops      uint64
 	ReceiveDirectClosedDropBytes  uint64
 	ReceiveQueue                  DatagramQueueMetricsSnapshot
+}
+
+// CONNECTIPDatagramMetricsSnapshot reports packet-local validation drops and
+// the bounded conditions that terminate an authenticated CONNECT-IP session.
+type CONNECTIPDatagramMetricsSnapshot struct {
+	MalformedPacketDrops       uint64
+	MalformedPacketDropBytes   uint64
+	UnknownContextDrops        uint64
+	UnknownContextDropBytes    uint64
+	MalformedPacketAbuseCloses uint64
+	ProtocolViolationCloses    uint64
 }
 
 func NewMetrics() *Metrics {
@@ -529,40 +551,41 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 	http3Datagram.ReceiveQueue = exportDatagramQueueGauge(datagramGauges.http3Receive)
 	http3Datagram.ReceiveDirectActive = datagramGauges.http3ReceiveDirectActive
 	return PeerMetricsSnapshot{
-		PeerID:           id,
-		TxPackets:        p.txPackets.Load(),
-		TxBytes:          p.txBytes.Load(),
-		RxPackets:        p.rxPackets.Load(),
-		RxBytes:          p.rxBytes.Load(),
-		OuterTXPackets:   p.outerTXPackets.Load(),
-		OuterTXBytes:     p.outerTXBytes.Load(),
-		OuterRXPackets:   p.outerRXPackets.Load(),
-		OuterRXBytes:     p.outerRXBytes.Load(),
-		TxQueueDrops:     p.txQueueDrops.Load(),
-		TxQueueDropBytes: p.txQueueDropBytes.Load(),
-		RxQueueDrops:     p.rxQueueDrops.Load(),
-		RxQueueDropBytes: p.rxQueueDropBytes.Load(),
-		QUICDrops:        p.quicDrops.Load(),
-		ICMPPacketTooBig: p.icmpPacketTooBig.Load(),
-		Reconnects:       p.reconnects.Load(),
-		SessionStarts:    p.sessionStarts.Load(),
-		SessionFailures:  p.sessionFailures.Load(),
-		TxQueuePackets:   txQueuePackets,
-		TxQueueBytes:     txQueueBytes,
-		RxQueuePackets:   rxQueuePackets,
-		RxQueueBytes:     rxQueueBytes,
-		InnerMTU:         p.innerMTU.Load(),
-		RTTNanos:         p.rttNanos.Load(),
-		CWNDBytes:        p.cwndBytes.Load(),
-		PacketsLost:      p.packetsLost.Load(),
-		BytesLost:        p.bytesLost.Load(),
-		GSOEnabled:       datagramGauges.quicGSOEnabled,
-		UDPSendCalls:     p.udpSendCalls.Load(),
-		UDPGSOSends:      p.udpGSOSends.Load(),
-		UDPGSOSegments:   p.udpGSOSegments.Load(),
-		QUICDatagram:     quicDatagram,
-		HTTP3Datagram:    http3Datagram,
-		Active:           p.active.Load(),
+		PeerID:            id,
+		TxPackets:         p.txPackets.Load(),
+		TxBytes:           p.txBytes.Load(),
+		RxPackets:         p.rxPackets.Load(),
+		RxBytes:           p.rxBytes.Load(),
+		OuterTXPackets:    p.outerTXPackets.Load(),
+		OuterTXBytes:      p.outerTXBytes.Load(),
+		OuterRXPackets:    p.outerRXPackets.Load(),
+		OuterRXBytes:      p.outerRXBytes.Load(),
+		TxQueueDrops:      p.txQueueDrops.Load(),
+		TxQueueDropBytes:  p.txQueueDropBytes.Load(),
+		RxQueueDrops:      p.rxQueueDrops.Load(),
+		RxQueueDropBytes:  p.rxQueueDropBytes.Load(),
+		QUICDrops:         p.quicDrops.Load(),
+		ICMPPacketTooBig:  p.icmpPacketTooBig.Load(),
+		Reconnects:        p.reconnects.Load(),
+		SessionStarts:     p.sessionStarts.Load(),
+		SessionFailures:   p.sessionFailures.Load(),
+		TxQueuePackets:    txQueuePackets,
+		TxQueueBytes:      txQueueBytes,
+		RxQueuePackets:    rxQueuePackets,
+		RxQueueBytes:      rxQueueBytes,
+		InnerMTU:          p.innerMTU.Load(),
+		RTTNanos:          p.rttNanos.Load(),
+		CWNDBytes:         p.cwndBytes.Load(),
+		PacketsLost:       p.packetsLost.Load(),
+		BytesLost:         p.bytesLost.Load(),
+		GSOEnabled:        datagramGauges.quicGSOEnabled,
+		UDPSendCalls:      p.udpSendCalls.Load(),
+		UDPGSOSends:       p.udpGSOSends.Load(),
+		UDPGSOSegments:    p.udpGSOSegments.Load(),
+		QUICDatagram:      quicDatagram,
+		HTTP3Datagram:     http3Datagram,
+		CONNECTIPDatagram: p.connectIPDatagramCounterSnapshot(),
+		Active:            p.active.Load(),
 	}
 }
 
@@ -572,30 +595,31 @@ func (p *PeerMetrics) counterSnapshot() PeerMetricsSnapshot {
 	}
 	quicDatagram, http3Datagram := p.datagramCounterSnapshot()
 	return PeerMetricsSnapshot{
-		TxPackets:        p.txPackets.Load(),
-		TxBytes:          p.txBytes.Load(),
-		RxPackets:        p.rxPackets.Load(),
-		RxBytes:          p.rxBytes.Load(),
-		OuterTXPackets:   p.outerTXPackets.Load(),
-		OuterTXBytes:     p.outerTXBytes.Load(),
-		OuterRXPackets:   p.outerRXPackets.Load(),
-		OuterRXBytes:     p.outerRXBytes.Load(),
-		TxQueueDrops:     p.txQueueDrops.Load(),
-		TxQueueDropBytes: p.txQueueDropBytes.Load(),
-		RxQueueDrops:     p.rxQueueDrops.Load(),
-		RxQueueDropBytes: p.rxQueueDropBytes.Load(),
-		QUICDrops:        p.quicDrops.Load(),
-		ICMPPacketTooBig: p.icmpPacketTooBig.Load(),
-		Reconnects:       p.reconnects.Load(),
-		SessionStarts:    p.sessionStarts.Load(),
-		SessionFailures:  p.sessionFailures.Load(),
-		PacketsLost:      p.packetsLost.Load(),
-		BytesLost:        p.bytesLost.Load(),
-		UDPSendCalls:     p.udpSendCalls.Load(),
-		UDPGSOSends:      p.udpGSOSends.Load(),
-		UDPGSOSegments:   p.udpGSOSegments.Load(),
-		QUICDatagram:     quicDatagram,
-		HTTP3Datagram:    http3Datagram,
+		TxPackets:         p.txPackets.Load(),
+		TxBytes:           p.txBytes.Load(),
+		RxPackets:         p.rxPackets.Load(),
+		RxBytes:           p.rxBytes.Load(),
+		OuterTXPackets:    p.outerTXPackets.Load(),
+		OuterTXBytes:      p.outerTXBytes.Load(),
+		OuterRXPackets:    p.outerRXPackets.Load(),
+		OuterRXBytes:      p.outerRXBytes.Load(),
+		TxQueueDrops:      p.txQueueDrops.Load(),
+		TxQueueDropBytes:  p.txQueueDropBytes.Load(),
+		RxQueueDrops:      p.rxQueueDrops.Load(),
+		RxQueueDropBytes:  p.rxQueueDropBytes.Load(),
+		QUICDrops:         p.quicDrops.Load(),
+		ICMPPacketTooBig:  p.icmpPacketTooBig.Load(),
+		Reconnects:        p.reconnects.Load(),
+		SessionStarts:     p.sessionStarts.Load(),
+		SessionFailures:   p.sessionFailures.Load(),
+		PacketsLost:       p.packetsLost.Load(),
+		BytesLost:         p.bytesLost.Load(),
+		UDPSendCalls:      p.udpSendCalls.Load(),
+		UDPGSOSends:       p.udpGSOSends.Load(),
+		UDPGSOSegments:    p.udpGSOSegments.Load(),
+		QUICDatagram:      quicDatagram,
+		HTTP3Datagram:     http3Datagram,
+		CONNECTIPDatagram: p.connectIPDatagramCounterSnapshot(),
 	}
 }
 
@@ -638,6 +662,20 @@ func (p *PeerMetrics) datagramCounterSnapshot() (QUICDatagramMetricsSnapshot, HT
 		ReceiveDirectClosedDropBytes:  p.http3Datagram.receiveDirectClosedDropBytes.Load(),
 	}
 	return quicSnapshot, http3Snapshot
+}
+
+func (p *PeerMetrics) connectIPDatagramCounterSnapshot() CONNECTIPDatagramMetricsSnapshot {
+	if p == nil {
+		return CONNECTIPDatagramMetricsSnapshot{}
+	}
+	return CONNECTIPDatagramMetricsSnapshot{
+		MalformedPacketDrops:       p.connectIPDatagram.malformedPacketDrops.Load(),
+		MalformedPacketDropBytes:   p.connectIPDatagram.malformedPacketDropBytes.Load(),
+		UnknownContextDrops:        p.connectIPDatagram.unknownContextDrops.Load(),
+		UnknownContextDropBytes:    p.connectIPDatagram.unknownContextDropBytes.Load(),
+		MalformedPacketAbuseCloses: p.connectIPDatagram.malformedPacketAbuseCloses.Load(),
+		ProtocolViolationCloses:    p.connectIPDatagram.protocolViolationCloses.Load(),
+	}
 }
 
 func exportDatagramQueueGauge(gauge datagramQueueGaugeSnapshot) DatagramQueueMetricsSnapshot {
@@ -747,6 +785,12 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"http3_datagram_receive_direct_bytes_total", peer.HTTP3Datagram.ReceiveDirectBytes},
 		{"http3_datagram_receive_direct_closed_drops_total", peer.HTTP3Datagram.ReceiveDirectClosedDrops},
 		{"http3_datagram_receive_direct_closed_drop_bytes_total", peer.HTTP3Datagram.ReceiveDirectClosedDropBytes},
+		{"connect_ip_malformed_packet_drops_total", peer.CONNECTIPDatagram.MalformedPacketDrops},
+		{"connect_ip_malformed_packet_drop_bytes_total", peer.CONNECTIPDatagram.MalformedPacketDropBytes},
+		{"connect_ip_unknown_context_drops_total", peer.CONNECTIPDatagram.UnknownContextDrops},
+		{"connect_ip_unknown_context_drop_bytes_total", peer.CONNECTIPDatagram.UnknownContextDropBytes},
+		{"connect_ip_malformed_packet_abuse_closes_total", peer.CONNECTIPDatagram.MalformedPacketAbuseCloses},
+		{"connect_ip_protocol_violation_closes_total", peer.CONNECTIPDatagram.ProtocolViolationCloses},
 	}
 	for _, value := range values {
 		if _, err := fmt.Fprintf(writer, "hysteriaguard_peer_%s{peer_id=%q} %d\n", value.name, label, value.value); err != nil {

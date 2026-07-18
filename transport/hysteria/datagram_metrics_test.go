@@ -19,6 +19,14 @@ import (
 
 func testDatagramStats(scale uint64) session.DatagramStats {
 	return session.DatagramStats{
+		CONNECTIP: session.CONNECTIPDatagramStats{
+			MalformedPacketDrops:       31 * scale,
+			MalformedPacketDropBytes:   32 * scale,
+			UnknownContextDrops:        33 * scale,
+			UnknownContextDropBytes:    34 * scale,
+			MalformedPacketAbuseCloses: 35 * scale,
+			ProtocolViolationCloses:    36 * scale,
+		},
 		QUIC: quic.DatagramStats{
 			SendSubmitted:                 1 * scale,
 			SendQueueFullWaitEvents:       2 * scale,
@@ -112,6 +120,17 @@ func expectedHTTP3DatagramCounters(stats session.DatagramStats) HTTP3DatagramMet
 	}
 }
 
+func expectedCONNECTIPDatagramCounters(stats session.DatagramStats) CONNECTIPDatagramMetricsSnapshot {
+	return CONNECTIPDatagramMetricsSnapshot{
+		MalformedPacketDrops:       stats.CONNECTIP.MalformedPacketDrops,
+		MalformedPacketDropBytes:   stats.CONNECTIP.MalformedPacketDropBytes,
+		UnknownContextDrops:        stats.CONNECTIP.UnknownContextDrops,
+		UnknownContextDropBytes:    stats.CONNECTIP.UnknownContextDropBytes,
+		MalformedPacketAbuseCloses: stats.CONNECTIP.MalformedPacketAbuseCloses,
+		ProtocolViolationCloses:    stats.CONNECTIP.ProtocolViolationCloses,
+	}
+}
+
 func expectedDatagramGauges(stats session.DatagramStats) (DatagramQueueMetricsSnapshot, DatagramQueueMetricsSnapshot, DatagramQueueMetricsSnapshot) {
 	return DatagramQueueMetricsSnapshot{
 			Packets:              stats.QUIC.SendQueueCurrent,
@@ -139,11 +158,12 @@ func assertDatagramSnapshot(t *testing.T, got PeerMetricsSnapshot, counterScale,
 	wantCounters := testDatagramStats(counterScale)
 	wantQUIC := expectedQUICDatagramCounters(wantCounters)
 	wantHTTP3 := expectedHTTP3DatagramCounters(wantCounters)
+	wantCONNECTIP := expectedCONNECTIPDatagramCounters(wantCounters)
 	wantGauges := testDatagramStats(gaugeScale)
 	wantQUIC.SendQueue, wantQUIC.ReceiveQueue, wantHTTP3.ReceiveQueue = expectedDatagramGauges(wantGauges)
 	wantHTTP3.ReceiveDirectActive = wantGauges.HTTP3.ReceiveDirectActive
-	if got.QUICDatagram != wantQUIC || got.HTTP3Datagram != wantHTTP3 {
-		t.Fatalf("datagram snapshot = QUIC %+v HTTP/3 %+v, want QUIC %+v HTTP/3 %+v", got.QUICDatagram, got.HTTP3Datagram, wantQUIC, wantHTTP3)
+	if got.QUICDatagram != wantQUIC || got.HTTP3Datagram != wantHTTP3 || got.CONNECTIPDatagram != wantCONNECTIP {
+		t.Fatalf("datagram snapshot = QUIC %+v HTTP/3 %+v CONNECT-IP %+v, want QUIC %+v HTTP/3 %+v CONNECT-IP %+v", got.QUICDatagram, got.HTTP3Datagram, got.CONNECTIPDatagram, wantQUIC, wantHTTP3, wantCONNECTIP)
 	}
 }
 
@@ -363,6 +383,18 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 		counter := index < 30
 		if strings.HasSuffix(gotNames[index], "_total") != counter {
 			t.Fatalf("metric kind suffix mismatch: %s", gotNames[index])
+		}
+	}
+	for _, expected := range []string{
+		"hysteriaguard_peer_connect_ip_malformed_packet_drops_total{peer_id=\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 31\n",
+		"hysteriaguard_peer_connect_ip_malformed_packet_drop_bytes_total{peer_id=\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 32\n",
+		"hysteriaguard_peer_connect_ip_unknown_context_drops_total{peer_id=\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 33\n",
+		"hysteriaguard_peer_connect_ip_unknown_context_drop_bytes_total{peer_id=\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 34\n",
+		"hysteriaguard_peer_connect_ip_malformed_packet_abuse_closes_total{peer_id=\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 35\n",
+		"hysteriaguard_peer_connect_ip_protocol_violation_closes_total{peer_id=\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 36\n",
+	} {
+		if !strings.Contains(first.String(), expected) {
+			t.Fatalf("CONNECT-IP metrics output missing %q:\n%s", expected, first.String())
 		}
 	}
 }

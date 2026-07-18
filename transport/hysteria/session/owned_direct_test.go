@@ -215,7 +215,7 @@ func TestSessionDirectSinkPreservesCompleteL3Packets(t *testing.T) {
 	}
 }
 
-func TestSessionDirectSinkDeliversValidPrefixBeforeMalformed(t *testing.T) {
+func TestSessionDirectSinkDropsMalformedAndKeepsValidOrder(t *testing.T) {
 	valid := testIPv4PacketProtocol(253, []byte("valid"))
 	validDatagram, err := connectip.AppendIPDatagram(nil, valid, DefaultMaxPacketBytes)
 	if err != nil {
@@ -237,7 +237,7 @@ func TestSessionDirectSinkDeliversValidPrefixBeforeMalformed(t *testing.T) {
 	}
 	s.start()
 	var received [][]byte
-	registration, err := s.RegisterPacketBatchSink(2, func(batch [][]byte) {
+	registration, err := s.RegisterPacketBatchSink(3, func(batch [][]byte) {
 		for _, packet := range batch {
 			received = append(received, append([]byte(nil), packet...))
 		}
@@ -245,18 +245,25 @@ func TestSessionDirectSinkDeliversValidPrefixBeforeMalformed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = registration.Close() })
+	t.Cleanup(func() {
+		_ = registration.Close()
+		_ = s.Close()
+	})
 
-	registered([][]byte{validDatagram, malformed})
-	if !reflect.DeepEqual(received, [][]byte{valid}) {
-		t.Fatalf("valid prefix = %x, want %x", received, valid)
+	registered([][]byte{validDatagram, malformed, validDatagram})
+	if !reflect.DeepEqual(received, [][]byte{valid, valid}) {
+		t.Fatalf("valid packets = %x, want two copies of %x", received, valid)
 	}
-	if !errors.Is(s.Err(), connectip.ErrMalformed) {
-		t.Fatalf("session error = %v, want malformed packet", s.Err())
+	if s.Err() != nil {
+		t.Fatalf("packet-local malformed input closed Session: %v", s.Err())
+	}
+	stats := s.DatagramStats().CONNECTIP
+	if stats.MalformedPacketDrops != 1 || stats.MalformedPacketDropBytes != 1 || stats.MalformedPacketAbuseCloses != 0 {
+		t.Fatalf("CONNECT-IP malformed stats = %+v", stats)
 	}
 }
 
-func TestSessionDirectSinkRejectsMalformedRegistrationBacklog(t *testing.T) {
+func TestSessionDirectSinkDropsMalformedRegistrationBacklog(t *testing.T) {
 	malformed, err := connectip.AppendIPDatagram(nil, []byte{0x45}, DefaultMaxPacketBytes)
 	if err != nil {
 		t.Fatal(err)
@@ -275,10 +282,190 @@ func TestSessionDirectSinkRejectsMalformedRegistrationBacklog(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	registration, err := s.RegisterPacketBatchSink(1, func([][]byte) {})
-	if registration != nil || !errors.Is(err, ErrClosed) || !errors.Is(err, connectip.ErrMalformed) {
-		t.Fatalf("RegisterPacketBatchSink = (%v, %v), want closed malformed backlog", registration, err)
+	if registration == nil || err != nil {
+		t.Fatalf("RegisterPacketBatchSink = (%v, %v), want live registration", registration, err)
+	}
+	if registrationCloses.Load() != 0 || s.Err() != nil {
+		t.Fatalf("malformed backlog closed registration=%d session=%v", registrationCloses.Load(), s.Err())
+	}
+	if err := registration.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if registrationCloses.Load() != 1 {
-		t.Fatalf("underlying registration closes = %d, want 1", registrationCloses.Load())
+		t.Fatalf("explicit underlying registration closes = %d, want 1", registrationCloses.Load())
+	}
+}
+
+func TestSessionDirectSinkTreatsContextEnvelopeAsFatal(t *testing.T) {
+	var registrationCloses atomic.Int32
+	stream := &directFakeStream{fakeStream: newFakeStream()}
+	stream.register = func(_ int, sink http3.DatagramBatchSink) (io.Closer, error) {
+		sink([][]byte{{0x40}})
+		return &closeFunc{fn: func() { registrationCloses.Add(1) }}, nil
+	}
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.start()
+	t.Cleanup(func() { _ = s.Close() })
+
+	registration, err := s.RegisterPacketBatchSink(1, func([][]byte) {})
+	if registration != nil || !errors.Is(err, ErrClosed) || !errors.Is(err, connectip.ErrMalformed) {
+		t.Fatalf("RegisterPacketBatchSink = (%v, %v), want fatal Context envelope", registration, err)
+	}
+	if registrationCloses.Load() != 1 {
+		t.Fatalf("fatal envelope registration closes = %d, want 1", registrationCloses.Load())
+	}
+	stats := s.DatagramStats().CONNECTIP
+	if stats.ProtocolViolationCloses != 1 || stats.MalformedPacketDrops != 0 {
+		t.Fatalf("CONNECT-IP protocol violation stats = %+v", stats)
+	}
+}
+
+func TestSessionDirectSinkBoundsConsecutiveMalformedPackets(t *testing.T) {
+	malformed, err := connectip.AppendIPDatagram(nil, []byte{0x45}, DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registered http3.DatagramBatchSink
+	stream := &directFakeStream{fakeStream: newFakeStream()}
+	stream.register = func(_ int, sink http3.DatagramBatchSink) (io.Closer, error) {
+		registered = sink
+		return &closeFunc{}, nil
+	}
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.start()
+	registration, err := s.RegisterPacketBatchSink(maxConsecutiveMalformedIPPackets, func([][]byte) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = registration.Close()
+		_ = s.Close()
+	})
+
+	datagrams := make([][]byte, maxConsecutiveMalformedIPPackets)
+	for index := range datagrams {
+		datagrams[index] = malformed
+	}
+	registered(datagrams)
+	if !errors.Is(s.Err(), connectip.ErrMalformed) {
+		t.Fatalf("abuse Session error = %v, want malformed threshold", s.Err())
+	}
+	stats := s.DatagramStats().CONNECTIP
+	if stats.MalformedPacketDrops != maxConsecutiveMalformedIPPackets || stats.MalformedPacketDropBytes != maxConsecutiveMalformedIPPackets || stats.MalformedPacketAbuseCloses != 1 || stats.ProtocolViolationCloses != 0 {
+		t.Fatalf("CONNECT-IP abuse stats = %+v", stats)
+	}
+}
+
+func TestSessionDirectSinkValidPacketResetsMalformedAbuseStreak(t *testing.T) {
+	validPacket := testIPv4PacketProtocol(253, []byte("valid"))
+	valid, err := connectip.AppendIPDatagram(nil, validPacket, DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformed, err := connectip.AppendIPDatagram(nil, []byte{0x45}, DefaultMaxPacketBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registered http3.DatagramBatchSink
+	stream := &directFakeStream{fakeStream: newFakeStream()}
+	stream.register = func(_ int, sink http3.DatagramBatchSink) (io.Closer, error) {
+		registered = sink
+		return &closeFunc{}, nil
+	}
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.start()
+	var received int
+	registration, err := s.RegisterPacketBatchSink(maxConsecutiveMalformedIPPackets, func(batch [][]byte) {
+		received += len(batch)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = registration.Close()
+		_ = s.Close()
+	})
+
+	belowThreshold := make([][]byte, maxConsecutiveMalformedIPPackets-1)
+	for index := range belowThreshold {
+		belowThreshold[index] = malformed
+	}
+	registered(belowThreshold)
+	registered([][]byte{valid})
+	registered(belowThreshold)
+	if s.Err() != nil || received != 1 {
+		t.Fatalf("reset streak result = error %v received %d, want live Session and one packet", s.Err(), received)
+	}
+	stats := s.DatagramStats().CONNECTIP
+	wantDrops := uint64(2 * (maxConsecutiveMalformedIPPackets - 1))
+	if stats.MalformedPacketDrops != wantDrops || stats.MalformedPacketAbuseCloses != 0 {
+		t.Fatalf("CONNECT-IP reset stats = %+v, want %d drops and no close", stats, wantDrops)
+	}
+
+	registered([][]byte{malformed})
+	if !errors.Is(s.Err(), connectip.ErrMalformed) {
+		t.Fatalf("post-reset abuse Session error = %v, want malformed threshold", s.Err())
+	}
+	stats = s.DatagramStats().CONNECTIP
+	if stats.MalformedPacketDrops != wantDrops+1 || stats.MalformedPacketAbuseCloses != 1 {
+		t.Fatalf("CONNECT-IP post-reset abuse stats = %+v", stats)
+	}
+}
+
+func TestSessionDirectSinkDropsOversizeContextZeroPacket(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxPacketBytes = 20
+	limits.MaxDatagramBytes = 64
+	oversizePacket := testIPv4PacketProtocol(253, []byte{1})
+	oversize, err := connectip.AppendIPDatagram(nil, oversizePacket, len(oversizePacket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validPacket := testIPv4PacketProtocol(253, nil)
+	valid, err := connectip.AppendIPDatagram(nil, validPacket, len(validPacket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var registered http3.DatagramBatchSink
+	stream := &directFakeStream{fakeStream: newFakeStream()}
+	stream.register = func(_ int, sink http3.DatagramBatchSink) (io.Closer, error) {
+		registered = sink
+		return &closeFunc{}, nil
+	}
+	s, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.start()
+	var received [][]byte
+	registration, err := s.RegisterPacketBatchSink(2, func(batch [][]byte) {
+		for _, packet := range batch {
+			received = append(received, append([]byte(nil), packet...))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = registration.Close()
+		_ = s.Close()
+	})
+
+	registered([][]byte{oversize, valid})
+	if !reflect.DeepEqual(received, [][]byte{validPacket}) || s.Err() != nil {
+		t.Fatalf("oversize-local result = packets %x error %v", received, s.Err())
+	}
+	stats := s.DatagramStats().CONNECTIP
+	if stats.MalformedPacketDrops != 1 || stats.MalformedPacketDropBytes != uint64(len(oversizePacket)) {
+		t.Fatalf("CONNECT-IP oversize stats = %+v", stats)
 	}
 }

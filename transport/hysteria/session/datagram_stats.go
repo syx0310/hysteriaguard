@@ -11,8 +11,9 @@ import (
 // a CONNECT-IP session. QUIC byte counters include the complete QUIC DATAGRAM
 // payload; HTTP/3 byte counters exclude the Quarter Stream ID.
 type DatagramStats struct {
-	QUIC  quic.DatagramStats
-	HTTP3 http3.DatagramStats
+	QUIC      quic.DatagramStats
+	HTTP3     http3.DatagramStats
+	CONNECTIP CONNECTIPDatagramStats
 }
 
 type datagramStatsStream interface {
@@ -42,6 +43,7 @@ func (s *Session) DatagramStats() DatagramStats {
 		return DatagramStats{}
 	}
 	var stats DatagramStats
+	stats.CONNECTIP = s.connectIPDatagramStats()
 	if s.conn != nil {
 		stats.QUIC = s.conn.DatagramStats()
 	}

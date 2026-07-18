@@ -1116,6 +1116,12 @@ type quicSessionMetricTracker struct {
 	http3DatagramReceiveDirectBytes            uint64
 	http3DatagramReceiveDirectClosedDrops      uint64
 	http3DatagramReceiveDirectClosedDropBytes  uint64
+	connectIPMalformedPacketDrops              uint64
+	connectIPMalformedPacketDropBytes          uint64
+	connectIPUnknownContextDrops               uint64
+	connectIPUnknownContextDropBytes           uint64
+	connectIPMalformedPacketAbuseCloses        uint64
+	connectIPProtocolViolationCloses           uint64
 }
 
 func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, metrics *PeerMetrics, gauges *datagramSessionGaugeBinding) {
@@ -1177,6 +1183,12 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.DatagramStats,
 		observeMetricDelta(stats.HTTP3.ReceiveDirectBytes, &m.http3DatagramReceiveDirectBytes, &metrics.http3Datagram.receiveDirectBytes)
 		observeMetricDelta(stats.HTTP3.ReceiveDirectClosedDrops, &m.http3DatagramReceiveDirectClosedDrops, &metrics.http3Datagram.receiveDirectClosedDrops)
 		observeMetricDelta(stats.HTTP3.ReceiveDirectClosedDropBytes, &m.http3DatagramReceiveDirectClosedDropBytes, &metrics.http3Datagram.receiveDirectClosedDropBytes)
+		observeMetricDelta(stats.CONNECTIP.MalformedPacketDrops, &m.connectIPMalformedPacketDrops, &metrics.connectIPDatagram.malformedPacketDrops)
+		observeMetricDelta(stats.CONNECTIP.MalformedPacketDropBytes, &m.connectIPMalformedPacketDropBytes, &metrics.connectIPDatagram.malformedPacketDropBytes)
+		observeMetricDelta(stats.CONNECTIP.UnknownContextDrops, &m.connectIPUnknownContextDrops, &metrics.connectIPDatagram.unknownContextDrops)
+		observeMetricDelta(stats.CONNECTIP.UnknownContextDropBytes, &m.connectIPUnknownContextDropBytes, &metrics.connectIPDatagram.unknownContextDropBytes)
+		observeMetricDelta(stats.CONNECTIP.MalformedPacketAbuseCloses, &m.connectIPMalformedPacketAbuseCloses, &metrics.connectIPDatagram.malformedPacketAbuseCloses)
+		observeMetricDelta(stats.CONNECTIP.ProtocolViolationCloses, &m.connectIPProtocolViolationCloses, &metrics.connectIPDatagram.protocolViolationCloses)
 	}
 	gauges.publish(stats)
 }
