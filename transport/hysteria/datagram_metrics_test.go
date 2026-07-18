@@ -59,8 +59,6 @@ func testDatagramStats(scale uint64) session.DatagramStats {
 			ReceiveQueueOwnedReleases:     49 * scale,
 			PackerFitDrops:                8 * scale,
 			PackerFitDropBytes:            9 * scale,
-			PackerBatchLimitRetains:       50 * scale,
-			PackerBatchLimitRetainBytes:   51 * scale,
 			PackerPeekLimitDrops:          10 * scale,
 			PackerPeekLimitDropBytes:      11 * scale,
 			SendQueueCloseAbandoned:       12 * scale,
@@ -136,8 +134,6 @@ func expectedQUICDatagramCounters(stats session.DatagramStats) QUICDatagramMetri
 		ReceiveQueueOwnedReleases:     stats.QUIC.ReceiveQueueOwnedReleases,
 		PackerFitDrops:                stats.QUIC.PackerFitDrops,
 		PackerFitDropBytes:            stats.QUIC.PackerFitDropBytes,
-		PackerBatchLimitRetains:       stats.QUIC.PackerBatchLimitRetains,
-		PackerBatchLimitRetainBytes:   stats.QUIC.PackerBatchLimitRetainBytes,
 		PackerPeekLimitDrops:          stats.QUIC.PackerPeekLimitDrops,
 		PackerPeekLimitDropBytes:      stats.QUIC.PackerPeekLimitDropBytes,
 		SendQueueCloseAbandoned:       stats.QUIC.SendQueueCloseAbandoned,
@@ -384,7 +380,6 @@ func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 	var tracker quicSessionMetricTracker
 	tracker.observeTransport(quic.ConnectionStats{
 		GSOEnabled: true, UDPSendCalls: 31, UDPGSOSends: 32, UDPGSOSegments: 33,
-		UDPGSOPayloadBytes: 34, UDPGSOSegmentSizeBytes: 35,
 	}, overflow, nil)
 	tracker.observeDatagrams(testDatagramStats(1), overflow, nil)
 	snapshot := metrics.Snapshot()
@@ -393,8 +388,7 @@ func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 	}
 	assertDatagramSnapshot(t, *snapshot.Overflow, 1, 0)
 	if snapshot.Overflow.GSOEnabled || snapshot.Overflow.UDPSendCalls != 31 ||
-		snapshot.Overflow.UDPGSOSends != 32 || snapshot.Overflow.UDPGSOSegments != 33 ||
-		snapshot.Overflow.UDPGSOPayloadBytes != 34 || snapshot.Overflow.UDPGSOSegmentSizeBytes != 35 {
+		snapshot.Overflow.UDPGSOSends != 32 || snapshot.Overflow.UDPGSOSegments != 33 {
 		t.Fatalf("overflow transport metrics = %+v", snapshot.Overflow)
 	}
 
@@ -518,7 +512,7 @@ func TestDatagramPrometheusMetricInventoryAndMapping(t *testing.T) {
 	wantValues := []uint64{
 		1, 2, 19, 20, 21, 22, 23, 24, 25,
 		3, 4, 5, 6, 7, 37, 38, 39, 40, 41, 42, 45, 59, 60, 46, 47, 48, 49,
-		8, 9, 50, 51, 10, 11, 12, 13,
+		8, 9, 0, 0, 10, 11, 12, 13,
 		14, 15, 16, 17, 18, 26, 27, 28, 29, 30, 52, 53, 54, 55, 56, 57, 58,
 		101, 102, 103, 104, 105,
 		106, 107, 108, 109, 110, 43, 44,

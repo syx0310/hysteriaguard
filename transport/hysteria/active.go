@@ -1373,8 +1373,6 @@ func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, 
 		observeMetricDelta(stats.UDPSendCalls, &m.udpSendCalls, &metrics.udpSendCalls)
 		observeMetricDelta(stats.UDPGSOSends, &m.udpGSOSends, &metrics.udpGSOSends)
 		observeMetricDelta(stats.UDPGSOSegments, &m.udpGSOSegments, &metrics.udpGSOSegments)
-		observeMetricDelta(stats.UDPGSOPayloadBytes, &m.udpGSOPayloadBytes, &metrics.udpGSOPayloadBytes)
-		observeMetricDelta(stats.UDPGSOSegmentSizeBytes, &m.udpGSOSegmentSizeBytes, &metrics.udpGSOSegmentSizeBytes)
 	}
 	gauges.publishTransport(stats)
 }
@@ -1430,8 +1428,6 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.DatagramStats,
 		observeMetricDelta(stats.QUIC.ReceiveQueueOwnedReleases, &m.quicDatagramReceiveQueueOwnedReleases, &metrics.quicDatagram.receiveQueueOwnedReleases)
 		observeMetricDelta(stats.QUIC.PackerFitDrops, &m.quicDatagramPackerFitDrops, &metrics.quicDatagram.packerFitDrops)
 		observeMetricDelta(stats.QUIC.PackerFitDropBytes, &m.quicDatagramPackerFitDropBytes, &metrics.quicDatagram.packerFitDropBytes)
-		observeMetricDelta(stats.QUIC.PackerBatchLimitRetains, &m.quicDatagramPackerBatchLimitRetains, &metrics.quicDatagram.packerBatchLimitRetains)
-		observeMetricDelta(stats.QUIC.PackerBatchLimitRetainBytes, &m.quicDatagramPackerBatchLimitRetainBytes, &metrics.quicDatagram.packerBatchLimitRetainBytes)
 		observeMetricDelta(stats.QUIC.PackerPeekLimitDrops, &m.quicDatagramPackerPeekLimitDrops, &metrics.quicDatagram.packerPeekLimitDrops)
 		observeMetricDelta(stats.QUIC.PackerPeekLimitDropBytes, &m.quicDatagramPackerPeekLimitDropBytes, &metrics.quicDatagram.packerPeekLimitDropBytes)
 		observeMetricDelta(stats.QUIC.SendQueueCloseAbandoned, &m.quicDatagramSendQueueCloseAbandoned, &metrics.quicDatagram.sendQueueCloseAbandoned)

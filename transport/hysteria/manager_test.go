@@ -879,14 +879,14 @@ func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	first := quic.ConnectionStats{
 		BytesSent: 100, PacketsSent: 10, BytesReceived: 200, PacketsReceived: 20,
 		BytesLost: 30, PacketsLost: 3, GSOEnabled: true,
-		UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7, UDPGSOPayloadBytes: 7000, UDPGSOSegmentSizeBytes: 2400,
+		UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7,
 	}
 	tracker.observeTransport(first, metrics, binding)
 	tracker.observeLoss(first.PacketsLost, first.BytesLost, metrics)
 	second := quic.ConnectionStats{
 		BytesSent: 90, PacketsSent: 11, BytesReceived: 210, PacketsReceived: 19,
 		BytesLost: 25, PacketsLost: 4,
-		UDPSendCalls: 4, UDPGSOSends: 3, UDPGSOSegments: 9, UDPGSOPayloadBytes: 9000, UDPGSOSegmentSizeBytes: 3600,
+		UDPSendCalls: 4, UDPGSOSends: 3, UDPGSOSegments: 9,
 	}
 	tracker.observeTransport(second, metrics, binding)
 	tracker.observeLoss(second.PacketsLost, second.BytesLost, metrics)
@@ -894,8 +894,7 @@ func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	if snapshot.OuterTXBytes != 100 || snapshot.OuterTXPackets != 11 ||
 		snapshot.OuterRXBytes != 210 || snapshot.OuterRXPackets != 20 ||
 		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 || snapshot.GSOEnabled ||
-		snapshot.UDPSendCalls != 5 || snapshot.UDPGSOSends != 3 || snapshot.UDPGSOSegments != 9 ||
-		snapshot.UDPGSOPayloadBytes != 9000 || snapshot.UDPGSOSegmentSizeBytes != 3600 {
+		snapshot.UDPSendCalls != 5 || snapshot.UDPGSOSends != 3 || snapshot.UDPGSOSegments != 9 {
 		t.Fatalf("online session counters regressed: tracker=%+v snapshot=%+v", tracker, snapshot)
 	}
 }
