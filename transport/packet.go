@@ -685,7 +685,10 @@ func (p *PacketPool) AdoptReceiveBuffer(lease *ReceiveBufferLease, buffer []byte
 		return nil, ErrInvalidPacketBuffer
 	}
 	reclaim := func() {
-		defer capability.releasePacketOwned()
+		// Publish the product-owned release before the fork exposes its lower
+		// allocator release. A sampler between the two then subtracts the bound
+		// release instead of permanently counting both layers.
+		capability.releasePacketOwned()
 		release()
 	}
 	return newPacket(buffer, offset, size, int(capability.charge), reclaim, nil)

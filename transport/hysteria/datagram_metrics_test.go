@@ -316,6 +316,56 @@ func TestTransferredReceiveLeaseMetricsSurviveSessionGaugeRetirement(t *testing.
 	}
 }
 
+func TestPacketOwnedReleasePublishesBoundMetricBeforeForkRelease(t *testing.T) {
+	pool, err := transport.NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.AcquireReceiveBuffer(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := NewMetrics()
+	id := transport.PeerID{1}
+	peer := metrics.peer(id)
+	var leases receiveLeaseMetricTracker
+	if !leases.bind(pool, lease, peer) {
+		lease.Release()
+		t.Fatal("bind receive lease metrics")
+	}
+	stats := session.DatagramStats{QUIC: quic.DatagramStats{
+		ReceiveAllocatorAcquired:    1,
+		ReceiveAllocatorOutstanding: 1,
+	}}
+	var tracker quicSessionMetricTracker
+	tracker.observeDatagrams(stats, peer, nil, &leases)
+	buffer, offset, ok := lease.Buffer()
+	if !ok {
+		lease.Release()
+		t.Fatal("receive lease has no buffer")
+	}
+	exact := buffer[: offset+64 : offset+64]
+	packet, err := pool.AdoptReceiveBuffer(lease, exact, offset, 64, func() {
+		lease.Release()
+		stats.QUIC.ReceiveAllocatorReleased = 1
+		stats.QUIC.ReceiveAllocatorOutstanding = 0
+		tracker.observeDatagrams(stats, peer, nil, &leases)
+	})
+	if err != nil {
+		lease.Release()
+		t.Fatal(err)
+	}
+	packet.Release()
+	snapshot := peer.snapshot(id).QUICDatagram
+	if snapshot.ReceiveAllocatorAcquired != 1 || snapshot.ReceiveAllocatorReleased != 1 || snapshot.ReceiveAllocatorOutstanding != 0 {
+		t.Fatalf("packet-owned release metrics = acquired %d released %d outstanding %d, want 1/1/0",
+			snapshot.ReceiveAllocatorAcquired,
+			snapshot.ReceiveAllocatorReleased,
+			snapshot.ReceiveAllocatorOutstanding,
+		)
+	}
+}
+
 func TestDatagramMetricsOverflowHasCountersWithoutGauges(t *testing.T) {
 	metrics, err := NewMetricsWithLimit(1)
 	if err != nil {
