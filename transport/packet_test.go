@@ -241,6 +241,82 @@ func TestPacketPoolConcurrentReleaseReturnsBufferOnce(t *testing.T) {
 	second.Release()
 }
 
+func TestPacketPoolAdoptsRebasedReceiveBufferWithoutCopy(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const framingBytes = 3
+	want := []byte{0x45, 0, 0, 4}
+	buffer, offset, release, err := pool.AcquireReceiveBuffer(framingBytes + len(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(buffer[offset:offset+framingBytes], []byte{0, 0, 0})
+	copy(buffer[offset+framingBytes:], want)
+
+	// HTTP/3 and CONNECT-IP consume framing by advancing Offset. Rebase the
+	// backing slice by the same amount to restore the exact TUN headroom.
+	rebased := buffer[framingBytes:]
+	packet, err := pool.AdoptTrustedReceiveBuffer(rebased, PacketHeadroom, len(want), release)
+	if err != nil {
+		release()
+		t.Fatal(err)
+	}
+	if got := packet.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("adopted bytes = %x, want %x", got, want)
+	}
+	if packet.Headroom() != PacketHeadroom {
+		t.Fatalf("adopted headroom = %d, want %d", packet.Headroom(), PacketHeadroom)
+	}
+	if packet.AccountedSize() != pool.MaxPacketSize() {
+		t.Fatalf("adopted storage charge = %d, want %d", packet.AccountedSize(), pool.MaxPacketSize())
+	}
+	packet.Bytes()[0] = 0x60
+	if buffer[offset+framingBytes] != 0x60 {
+		t.Fatal("adoption copied the receive payload")
+	}
+	if !packet.Release() || packet.Release() {
+		t.Fatal("adopted packet release was not idempotent")
+	}
+	// The allocator callback is independently idempotent across descriptor
+	// copies, as required by the QUIC receive API.
+	release()
+}
+
+func TestPacketPoolReceiveBufferRejectsInvalidBoundsWithoutTakingLease(t *testing.T) {
+	pool, err := NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, release, err := pool.AcquireReceiveBuffer(1281); err == nil || release != nil {
+		t.Fatal("oversized receive allocation was accepted")
+	}
+	buffer, _, release, err := pool.AcquireReceiveBuffer(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, test := range []struct {
+		name    string
+		buffer  []byte
+		offset  int
+		size    int
+		release func()
+	}{
+		{name: "headroom", buffer: buffer, offset: PacketHeadroom - 1, size: 1, release: release},
+		{name: "size", buffer: buffer, offset: PacketHeadroom, size: 1281, release: release},
+		{name: "bounds", buffer: buffer[:PacketHeadroom], offset: PacketHeadroom, size: 1, release: release},
+		{name: "release", buffer: buffer, offset: PacketHeadroom, size: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if packet, err := pool.AdoptTrustedReceiveBuffer(test.buffer, test.offset, test.size, test.release); err == nil || packet != nil {
+				t.Fatal("invalid receive buffer was adopted")
+			}
+		})
+	}
+}
+
 func TestPacketPoolStaleReleaseCannotReclaimCurrentLease(t *testing.T) {
 	oldProcs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(oldProcs)

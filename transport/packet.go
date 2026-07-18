@@ -200,6 +200,39 @@ func NewPacketPool(maxPacketSize int) (*PacketPool, error) {
 
 func (p *PacketPool) MaxPacketSize() int { return p.maxPacketSize }
 
+// AcquireReceiveBuffer returns pool-owned storage for one framed receive
+// payload. The caller writes at PacketHeadroom and must invoke release exactly
+// once unless the buffer is transferred to AdoptTrustedReceiveBuffer. Framing
+// bytes are removed by rebasing the slice, not by moving the inner IP packet.
+func (p *PacketPool) AcquireReceiveBuffer(size int) (buffer []byte, offset int, release func(), err error) {
+	if p == nil || size < 0 || size > p.maxPacketSize {
+		maximum := 0
+		if p != nil {
+			maximum = p.maxPacketSize
+		}
+		return nil, 0, nil, fmt.Errorf("receive payload size %d exceeds pool maximum %d: %w", size, maximum, ErrInvalidPacketBuffer)
+	}
+	pooledBuffer := p.buffers.Get().(*[]byte)
+	canonical := *pooledBuffer
+	return canonical, PacketHeadroom, sync.OnceFunc(func() {
+		*pooledBuffer = canonical
+		p.buffers.Put(pooledBuffer)
+	}), nil
+}
+
+// AdoptTrustedReceiveBuffer transfers a lease returned by
+// AcquireReceiveBuffer into a Packet without copying. It is intentionally a
+// trusted integration API: arbitrary external buffers must use NewPacket so a
+// full-slice expression cannot hide an oversized allocation. buffer must be
+// rebased so the complete inner IP packet starts at PacketHeadroom.
+func (p *PacketPool) AdoptTrustedReceiveBuffer(buffer []byte, offset, size int, release func()) (*Packet, error) {
+	if p == nil || release == nil || offset != PacketHeadroom || size < 0 || size > p.maxPacketSize ||
+		offset > len(buffer) || size > len(buffer)-offset || cap(buffer) > PacketHeadroom+p.maxPacketSize {
+		return nil, ErrInvalidPacketBuffer
+	}
+	return newPacket(buffer, offset, size, p.maxPacketSize, release, nil)
+}
+
 func (p *PacketPool) Acquire(size int) (*Packet, error) {
 	if size < 0 || size > p.maxPacketSize {
 		return nil, fmt.Errorf("packet size %d exceeds pool maximum %d: %w", size, p.maxPacketSize, ErrInvalidPacketBuffer)
