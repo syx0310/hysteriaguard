@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"sort"
 	"sync"
@@ -45,6 +46,10 @@ type packetBatchSession interface {
 	Close() error
 }
 
+type ownedPacketBatchSession interface {
+	SendOwnedPackets(context.Context, []session.OwnedPacket) (int, error)
+}
+
 type packetBatchReceiver interface {
 	ReceivePacketsBorrowedBatch(context.Context, [][]byte) (int, error)
 	Close() error
@@ -52,6 +57,10 @@ type packetBatchReceiver interface {
 
 type packetBorrowedReceiver interface {
 	ReceivePacketBorrowed(context.Context) ([]byte, error)
+}
+
+type packetBatchSinkRegistrar interface {
+	RegisterPacketBatchSink(int, func([][]byte)) (io.Closer, error)
 }
 
 type activeSession struct {
@@ -80,6 +89,54 @@ type activeSession struct {
 	reprobe     chan struct{}
 	workers     sync.WaitGroup
 	setupCtx    context.Context
+	directSink  io.Closer
+	ownedOff    bool
+}
+
+// ownedPacketReleaseBatch lets one callback serve a whole accepted batch.
+// QUIC may invoke callbacks before SendOwnedPackets returns, so finalization
+// publishes the accepted prefix only after the send result is known.
+type ownedPacketReleaseBatch struct {
+	manager         *Manager
+	packets         []*transport.Packet
+	released        atomic.Int32
+	acceptedPlusOne atomic.Int32
+	once            sync.Once
+}
+
+func newOwnedPacketReleaseBatch(manager *Manager, packets []*transport.Packet) *ownedPacketReleaseBatch {
+	return &ownedPacketReleaseBatch{
+		manager: manager,
+		packets: append([]*transport.Packet(nil), packets...),
+	}
+}
+
+func (b *ownedPacketReleaseBatch) releaseOne() {
+	released := b.released.Add(1)
+	acceptedPlusOne := b.acceptedPlusOne.Load()
+	if acceptedPlusOne != 0 && released == acceptedPlusOne-1 {
+		b.releaseAccepted(int(acceptedPlusOne - 1))
+	}
+}
+
+func (b *ownedPacketReleaseBatch) finalize(accepted int) {
+	clear(b.packets[accepted:])
+	b.acceptedPlusOne.Store(int32(accepted + 1))
+	if int(b.released.Load()) == accepted {
+		b.releaseAccepted(accepted)
+	}
+}
+
+func (b *ownedPacketReleaseBatch) releaseAccepted(accepted int) {
+	b.once.Do(func() {
+		var callbacks transport.PacketReleaseCallbacks
+		for _, packet := range b.packets[:accepted] {
+			deferred, _ := packet.ReleaseDeferred()
+			callbacks.Append(deferred)
+		}
+		clear(b.packets[:accepted])
+		b.manager.submitCallbacks(callbacks)
+	})
 }
 
 func (m *Manager) runDialSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session) (bool, error) {
@@ -397,6 +454,15 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 		m.clearActiveSession(active)
 		return pmtu.ErrMinimumMTUUnavailable
 	}
+	directReceive, err := active.registerDirectReceive()
+	if err != nil {
+		active.cancel()
+		_ = active.session.Close()
+		_, releases := active.rxQueue.CloseDeferred()
+		m.submitCallbacks(releases.ReleaseDeferred())
+		m.clearActiveSession(active)
+		return err
+	}
 	active.peer.metrics.sessionStarts.Add(1)
 	window, observed := active.currentCongestionWindow()
 	active.updateCongestionWindow(window, observed)
@@ -424,7 +490,9 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	}
 
 	active.startWorker(active.sendPackets)
-	active.startWorker(active.receivePackets)
+	if !directReceive {
+		active.startWorker(active.receivePackets)
+	}
 	active.startWorker(active.dispatchPackets)
 	active.startWorker(active.receiveCapsules)
 	active.startWorker(active.collectQUICStats)
@@ -435,6 +503,9 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	}
 	active.cancel()
 	_ = active.session.Close()
+	if active.directSink != nil {
+		_ = active.directSink.Close()
+	}
 	_, releases := active.rxQueue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	active.workers.Wait()
@@ -453,6 +524,41 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	})
 	m.submitCallbacks(callbacks)
 	return active.session.Err()
+}
+
+func (a *activeSession) registerDirectReceive() (bool, error) {
+	if err := a.ctx.Err(); err != nil {
+		return false, err
+	}
+	receiver := any(a.inbound)
+	if a.inbound == nil {
+		receiver = a.session
+	}
+	registrar, ok := receiver.(packetBatchSinkRegistrar)
+	if !ok {
+		return false, nil
+	}
+	batchSize := min(a.receivePacketBatchSize(), session.MaxDirectReceiveBatch)
+	registration, err := registrar.RegisterPacketBatchSink(batchSize, a.receiveDirectPacketBatch)
+	if err != nil {
+		if errors.Is(err, session.ErrDirectReceiveUnsupported) {
+			return false, nil
+		}
+		return false, fmt.Errorf("register direct packet receive: %w", err)
+	}
+	if registration == nil {
+		return false, errors.New("register direct packet receive: nil registration")
+	}
+	if a.session != nil {
+		select {
+		case <-a.session.Done():
+			_ = registration.Close()
+			return false, a.session.Err()
+		default:
+		}
+	}
+	a.directSink = registration
+	return true, nil
 }
 
 func (a *activeSession) startWorker(worker func()) {
@@ -528,18 +634,50 @@ func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads 
 		for last < len(packets) && packets[last].Len() <= mtu {
 			last++
 		}
-		for index := first; index < last; index++ {
-			payloads[index-first] = packets[index].Bytes()
-		}
 		attempted := last - first
-		sent, err := sender.SendPackets(a.ctx, payloads[:attempted])
-		clear(payloads[:attempted])
+		var sent int
+		var err error
+		ownedSender, owned := sender.(ownedPacketBatchSession)
+		if owned && !a.ownedOff && packetsHaveOwnedHeadroom(packets[first:last]) {
+			descriptors := make([]session.OwnedPacket, attempted)
+			releases := newOwnedPacketReleaseBatch(a.manager, packets[first:last])
+			releaseOne := releases.releaseOne
+			for index, packet := range packets[first:last] {
+				buffer, offset := packet.Buffer()
+				descriptors[index] = session.OwnedPacket{
+					Buffer:  buffer,
+					Offset:  offset,
+					Length:  packet.Len(),
+					Release: releaseOne,
+				}
+			}
+			sent, err = ownedSender.SendOwnedPackets(a.ctx, descriptors)
+			clear(descriptors)
+			releases.finalize(max(0, min(sent, attempted)))
+			if sent == 0 && errors.Is(err, session.ErrOwnedDatagramsUnsupported) {
+				a.ownedOff = true
+				owned = false
+			}
+		} else {
+			owned = false
+		}
+		if !owned {
+			for index := first; index < last; index++ {
+				payloads[index-first] = packets[index].Bytes()
+			}
+			sent, err = sender.SendPackets(a.ctx, payloads[:attempted])
+			clear(payloads[:attempted])
+		}
 		if sent < 0 {
 			sent = 0
 		} else if sent > attempted {
 			sent = attempted
 		}
-		a.releaseOutbound(packets[first : first+sent])
+		if owned {
+			a.recordOutbound(packets[first : first+sent])
+		} else {
+			a.releaseOutbound(packets[first : first+sent])
+		}
 		first += sent
 
 		if err == nil && sent == attempted {
@@ -580,20 +718,35 @@ func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads 
 	return true
 }
 
+func packetsHaveOwnedHeadroom(packets []*transport.Packet) bool {
+	for _, packet := range packets {
+		if packet == nil || packet.Headroom() < session.MinimumOwnedPacketHeadroom {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *activeSession) releaseOutbound(packets []*transport.Packet) {
 	if len(packets) == 0 {
 		return
 	}
 	var callbacks transport.PacketReleaseCallbacks
-	var bytes uint64
 	for _, packet := range packets {
-		bytes += uint64(packet.Len())
 		deferred, _ := packet.ReleaseDeferred()
 		callbacks.Append(deferred)
 	}
+	a.recordOutbound(packets)
+	a.manager.submitCallbacks(callbacks)
+}
+
+func (a *activeSession) recordOutbound(packets []*transport.Packet) {
+	var bytes uint64
+	for _, packet := range packets {
+		bytes += uint64(packet.Len())
+	}
 	a.peer.metrics.txPackets.Add(uint64(len(packets)))
 	a.peer.metrics.txBytes.Add(bytes)
-	a.manager.submitCallbacks(callbacks)
 }
 
 func (a *activeSession) requeueOutbound(packets []*transport.Packet) {
@@ -729,9 +882,37 @@ func (a *activeSession) receivePacketBatch(receiver packetBatchReceiver, borrowe
 		}
 	}
 
+	queueOpen := a.admitReceivedPacketBatch(borrowed[:received], packets)
+	clear(borrowed[received:])
+	if receiveErr != nil {
+		if a.ctx.Err() == nil {
+			_ = receiver.Close()
+		}
+		return false
+	}
+	return queueOpen
+}
+
+func (a *activeSession) receiveDirectPacketBatch(borrowed [][]byte) {
+	if len(borrowed) == 0 {
+		return
+	}
+	if a.ctx.Err() != nil || !a.current() {
+		a.peer.metrics.quicDrops.Add(uint64(len(borrowed)))
+		return
+	}
+	var packets [session.MaxDirectReceiveBatch]*transport.Packet
+	if !a.admitReceivedPacketBatch(borrowed, packets[:len(borrowed)]) {
+		a.cancel()
+	}
+}
+
+// admitReceivedPacketBatch consumes borrowed packet views before returning and
+// transfers accepted pool copies to the active generation's bounded RX queue.
+func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*transport.Packet) bool {
 	accepted := 0
 	quicDrops := 0
-	for _, data := range borrowed[:received] {
+	for _, data := range borrowed {
 		if len(data) > int(a.innerMTU.Load()) || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
 			quicDrops++
 			continue
@@ -762,12 +943,6 @@ func (a *activeSession) receivePacketBatch(receiver packetBatchReceiver, borrowe
 		}
 		queueClosed = result.Closed.Packets != 0
 		a.manager.submitCallbacks(callbacks)
-	}
-	if receiveErr != nil {
-		if a.ctx.Err() == nil {
-			_ = receiver.Close()
-		}
-		return false
 	}
 	return !queueClosed
 }

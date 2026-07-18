@@ -30,6 +30,28 @@ type activeBatchReceiver struct {
 	closeCalls  atomic.Int32
 }
 
+type activeDirectReceiver struct {
+	*activeBatchReceiver
+	sink              func([][]byte)
+	requestedBatch    int
+	registrationClose atomic.Int32
+}
+
+func (r *activeDirectReceiver) RegisterPacketBatchSink(maxBatch int, sink func([][]byte)) (io.Closer, error) {
+	r.requestedBatch = maxBatch
+	r.sink = sink
+	return activeDirectRegistration{closed: &r.registrationClose}, nil
+}
+
+type activeDirectRegistration struct {
+	closed *atomic.Int32
+}
+
+func (r activeDirectRegistration) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
 func (r *activeBatchReceiver) ReceivePacketsBorrowedBatch(_ context.Context, dst [][]byte) (int, error) {
 	r.mu.Lock()
 	requestIndex := r.next
@@ -209,6 +231,44 @@ func TestActiveSessionReceivePacketsUsesConfiguredBatchAndCopiesBeforeNextReceiv
 			t.Fatalf("queued packet %d identity = %d, want %d", index, got, want)
 		}
 	}
+}
+
+func TestActiveSessionDirectReceiveBypassesPullAndPreservesL3Packet(t *testing.T) {
+	receiver := &activeDirectReceiver{activeBatchReceiver: new(activeBatchReceiver)}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 8, 64<<10, 1280, 1280, 0)
+	defer cancel()
+
+	direct, err := active.registerDirectReceive()
+	if err != nil || !direct {
+		t.Fatalf("registerDirectReceive = (%t, %v), want enabled", direct, err)
+	}
+	if receiver.requestedBatch != 8 || receiver.sink == nil {
+		t.Fatalf("direct registration batch = %d sink nil = %t", receiver.requestedBatch, receiver.sink == nil)
+	}
+	packet := managerIPv4Packet([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2}, []byte("l3-protocol-253"))
+	packet[9] = 253
+	packet[10], packet[11] = 0, 0
+	checksum := managerChecksum(packet[:20])
+	packet[10], packet[11] = byte(checksum>>8), byte(checksum)
+	want := append([]byte(nil), packet...)
+	borrowed := [][]byte{packet}
+	receiver.sink(borrowed)
+	if receiver.next != 0 {
+		t.Fatal("direct receive invoked the pull receiver")
+	}
+
+	received := dequeueActiveReceivePackets(t, active.rxQueue, 1)
+	if got := received[0].Bytes(); string(got) != string(want) {
+		t.Fatalf("direct L3 packet = %x, want %x", got, want)
+	}
+	releaseActiveReceivePackets(received)
+	if err := active.directSink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if receiver.registrationClose.Load() != 1 {
+		t.Fatalf("registration closes = %d, want 1", receiver.registrationClose.Load())
+	}
+	active.rxQueue.Close()
 }
 
 func TestActiveSessionReceivePacketsPreservesSingleBorrowedPath(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	quic "github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
 )
@@ -19,6 +20,10 @@ type discardDatagramStream struct {
 }
 
 type nativeDiscardDatagramStream struct {
+	*discardDatagramStream
+}
+
+type ownedDiscardDatagramStream struct {
 	*discardDatagramStream
 }
 
@@ -72,6 +77,18 @@ func (s *nativeDiscardDatagramStream) ReceiveDatagramsBatch(ctx context.Context,
 		dst[index] = s.recv
 	}
 	return len(dst), nil
+}
+
+func (s *ownedDiscardDatagramStream) SendOwnedDatagramsBatch(ctx context.Context, datagrams []http3.OwnedDatagram) (int, error) {
+	if cause := context.Cause(ctx); cause != nil {
+		return 0, cause
+	}
+	for _, datagram := range datagrams {
+		if datagram.Release != nil {
+			datagram.Release()
+		}
+	}
+	return len(datagrams), nil
 }
 
 func benchmarkReceiveSession(b *testing.B, nativeBatch bool) *Session {
@@ -251,6 +268,37 @@ func BenchmarkSessionSendPacketsNative(b *testing.B) {
 	for _, batchSize := range []int{1, 16, 32} {
 		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
 			benchmarkSessionSendPackets(b, true, batchSize)
+		})
+	}
+}
+
+func BenchmarkSessionSendOwnedPackets(b *testing.B) {
+	for _, batchSize := range []int{1, 16, 32} {
+		b.Run(strconv.Itoa(batchSize), func(b *testing.B) {
+			stream := &ownedDiscardDatagramStream{discardDatagramStream: newDiscardDatagramStream()}
+			s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			s.start()
+			b.Cleanup(func() { _ = s.Close() })
+			packet := testIPv4Packet(make([]byte, 1180))
+			packets := make([]OwnedPacket, batchSize)
+			for index := range packets {
+				buffer := make([]byte, MinimumOwnedPacketHeadroom+len(packet))
+				copy(buffer[MinimumOwnedPacketHeadroom:], packet)
+				packets[index] = OwnedPacket{Buffer: buffer, Offset: MinimumOwnedPacketHeadroom, Length: len(packet)}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			b.Cleanup(cancel)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(packet) * batchSize))
+			b.ResetTimer()
+			for b.Loop() {
+				if sent, err := s.SendOwnedPackets(ctx, packets); err != nil || sent != len(packets) {
+					b.Fatalf("SendOwnedPackets = (%d, %v)", sent, err)
+				}
+			}
 		})
 	}
 }

@@ -109,6 +109,7 @@ type Session struct {
 	wireBuffers  sync.Pool
 	batchBuffers sync.Pool
 	recvBatches  sync.Pool
+	ownedBatch   [nativeDatagramBatchSize]http3.OwnedDatagram
 
 	done      chan struct{}
 	closed    atomic.Bool
