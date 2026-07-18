@@ -231,25 +231,37 @@ func (o *receiveLeaseReleaseObserver) notify() {
 }
 
 // ReceiveBufferLease is an unforgeable allocation capability returned by a
-// PacketPool. Its fields are private so only that pool can validate and transfer
-// the backing into a Packet.
+// PacketPool. Value copies share one private state machine, so copying a public
+// descriptor cannot duplicate ownership of its backing.
 type ReceiveBufferLease struct {
+	capability *receiveBufferLeaseCapability
+}
+
+type receiveBufferLeaseCapability struct {
 	pool      atomic.Pointer[PacketPool]
 	holder    atomic.Pointer[receiveBufferHolder]
-	requested int
-	charge    int
-	state     atomic.Uint32
 	observer  atomic.Pointer[receiveLeaseReleaseObserver]
+	requested uint32
+	charge    uint32
+	state     atomic.Uint32
+}
+
+// Keep the public wrapper and its private state in one escaping allocation.
+// This preserves copy-safe shared state without adding another hot-path alloc.
+type receiveBufferLeaseAllocation struct {
+	lease      ReceiveBufferLease
+	capability receiveBufferLeaseCapability
 }
 
 // Buffer returns the writable receive storage and payload offset while the
 // lease is allocator-owned. The returned slice must not outlive Release or a
 // successful AdoptReceiveBuffer call.
 func (l *ReceiveBufferLease) Buffer() ([]byte, int, bool) {
-	if l == nil || l.state.Load() != receiveLeaseAllocatorOwned {
+	capability := l.sharedCapability()
+	if capability == nil || capability.state.Load() != receiveLeaseAllocatorOwned {
 		return nil, 0, false
 	}
-	holder := l.holder.Load()
+	holder := capability.holder.Load()
 	if holder == nil {
 		return nil, 0, false
 	}
@@ -258,23 +270,25 @@ func (l *ReceiveBufferLease) Buffer() ([]byte, int, bool) {
 
 // AccountedSize is the complete backing charge, including TUN headroom.
 func (l *ReceiveBufferLease) AccountedSize() int {
-	if l == nil {
+	capability := l.sharedCapability()
+	if capability == nil {
 		return 0
 	}
-	return l.charge
+	return int(capability.charge)
 }
 
 // BindReleaseObserver installs one lifecycle observer. If Release already won
 // the race, the observer is notified before this method returns.
 func (l *ReceiveBufferLease) BindReleaseObserver(fn func()) bool {
-	if l == nil || fn == nil {
+	capability := l.sharedCapability()
+	if capability == nil || fn == nil {
 		return false
 	}
 	observer := &receiveLeaseReleaseObserver{fn: fn}
-	if !l.observer.CompareAndSwap(nil, observer) {
+	if !capability.observer.CompareAndSwap(nil, observer) {
 		return false
 	}
-	if l.state.Load() == receiveLeaseReleased {
+	if capability.state.Load() == receiveLeaseReleased {
 		observer.notify()
 	}
 	return true
@@ -291,30 +305,39 @@ func (p *PacketPool) BindReceiveBufferLease(l *ReceiveBufferLease, fn func()) bo
 
 // OwnsReceiveBufferLease reports whether l is a live capability from p.
 func (p *PacketPool) OwnsReceiveBufferLease(l *ReceiveBufferLease) bool {
-	if p == nil || l == nil || l.pool.Load() != p || l.holder.Load() == nil {
+	capability := l.sharedCapability()
+	if p == nil || capability == nil || capability.pool.Load() != p || capability.holder.Load() == nil {
 		return false
 	}
-	state := l.state.Load()
+	state := capability.state.Load()
 	return state == receiveLeaseAllocatorOwned || state == receiveLeasePacketOwned
 }
 
 // Release returns the backing to its bounded cache at most once.
 func (l *ReceiveBufferLease) Release() {
-	if l == nil {
+	capability := l.sharedCapability()
+	if capability == nil {
 		return
 	}
-	previous := l.state.Swap(receiveLeaseReleased)
+	previous := capability.state.Swap(receiveLeaseReleased)
 	if previous != receiveLeaseAllocatorOwned && previous != receiveLeasePacketOwned {
 		return
 	}
-	pool := l.pool.Swap(nil)
-	holder := l.holder.Swap(nil)
+	pool := capability.pool.Swap(nil)
+	holder := capability.holder.Swap(nil)
 	if pool != nil && holder != nil {
-		pool.releaseReceiveBuffer(holder, l.charge)
+		pool.releaseReceiveBuffer(holder, int(capability.charge))
 	}
-	if observer := l.observer.Load(); observer != nil {
+	if observer := capability.observer.Load(); observer != nil {
 		observer.notify()
 	}
+}
+
+func (l *ReceiveBufferLease) sharedCapability() *receiveBufferLeaseCapability {
+	if l == nil {
+		return nil
+	}
+	return l.capability
 }
 
 // ReceiveBufferPoolStats reports storage retained by allocator-owned leases,
@@ -490,11 +513,14 @@ func (p *PacketPool) AcquireReceiveBuffer(size int) (*ReceiveBufferLease, error)
 	live := stats.liveBytes.Add(int64(charge))
 	updateAtomicInt64HighWater(&stats.liveHighWater, live)
 	stats.acquired.Add(1)
-	lease := &ReceiveBufferLease{requested: size, charge: charge}
-	lease.pool.Store(p)
-	lease.holder.Store(holder)
-	lease.state.Store(receiveLeaseAllocatorOwned)
-	return lease, nil
+	allocation := new(receiveBufferLeaseAllocation)
+	allocation.lease.capability = &allocation.capability
+	allocation.capability.requested = uint32(size)
+	allocation.capability.charge = uint32(charge)
+	allocation.capability.pool.Store(p)
+	allocation.capability.holder.Store(holder)
+	allocation.capability.state.Store(receiveLeaseAllocatorOwned)
+	return &allocation.lease, nil
 }
 
 func reserveAtomicBytes(destination *atomic.Int64, limit, charge int64) bool {
@@ -627,29 +653,30 @@ func (a *receiveBufferAccounting) totalReleased() uint64 {
 // without copying. buffer must expose exact TUN headroom after removing no more
 // than PacketReceiveFramingBytes from the original receive payload.
 func (p *PacketPool) AdoptReceiveBuffer(lease *ReceiveBufferLease, buffer []byte, offset, size int, release func()) (*Packet, error) {
-	if p == nil || lease == nil || release == nil || lease.pool.Load() != p ||
-		lease.state.Load() != receiveLeaseAllocatorOwned || offset != PacketHeadroom || size < 0 || size > p.maxPacketSize ||
+	capability := lease.sharedCapability()
+	if p == nil || capability == nil || release == nil || capability.pool.Load() != p ||
+		capability.state.Load() != receiveLeaseAllocatorOwned || offset != PacketHeadroom || size < 0 || size > p.maxPacketSize ||
 		len(buffer) != offset+size || cap(buffer) != len(buffer) || len(buffer) == 0 {
 		return nil, ErrInvalidPacketBuffer
 	}
-	holder := lease.holder.Load()
+	holder := capability.holder.Load()
 	if holder == nil {
 		return nil, ErrInvalidPacketBuffer
 	}
 	canonical := holder.buffer
-	framingBytes := lease.requested - size
+	framingBytes := int(capability.requested) - size
 	if framingBytes < 0 || framingBytes > PacketReceiveFramingBytes || framingBytes >= len(canonical) ||
 		&buffer[0] != &canonical[framingBytes] {
 		return nil, ErrInvalidPacketBuffer
 	}
-	if !lease.state.CompareAndSwap(receiveLeaseAllocatorOwned, receiveLeasePacketOwned) {
+	if !capability.state.CompareAndSwap(receiveLeaseAllocatorOwned, receiveLeasePacketOwned) {
 		return nil, ErrInvalidPacketBuffer
 	}
 	reclaim := func() {
 		defer lease.Release()
 		release()
 	}
-	return newPacket(buffer, offset, size, lease.charge, reclaim, nil)
+	return newPacket(buffer, offset, size, int(capability.charge), reclaim, nil)
 }
 
 func (p *PacketPool) Acquire(size int) (*Packet, error) {

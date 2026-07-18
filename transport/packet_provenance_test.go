@@ -44,3 +44,38 @@ func TestZeroValueReceiveLeaseCannotForgePoolProvenance(t *testing.T) {
 		t.Fatal("zero-value receive lease forged pool provenance")
 	}
 }
+
+func TestReceiveLeaseValueCopySharesOneOwnershipState(t *testing.T) {
+	pool, err := transport.NewPacketPool(1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := pool.AcquireReceiveBuffer(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone := *lease
+	buffer, offset, ok := lease.Buffer()
+	if !ok {
+		t.Fatal("original receive lease has no writable buffer")
+	}
+	exact := buffer[: offset+64 : offset+64]
+	packet, err := pool.AdoptReceiveBuffer(lease, exact, offset, 64, lease.Release)
+	if err != nil {
+		lease.Release()
+		t.Fatal(err)
+	}
+	if duplicate, duplicateErr := pool.AdoptReceiveBuffer(&clone, exact, offset, 64, clone.Release); duplicateErr == nil || duplicate != nil {
+		if duplicate != nil {
+			duplicate.Release()
+		}
+		packet.Release()
+		t.Fatal("receive lease value copy duplicated backing ownership")
+	}
+	packet.Release()
+	clone.Release()
+	stats := pool.ReceiveBufferStats()
+	if stats.Acquired != 1 || stats.Released != 1 || stats.LiveBytes != 0 || stats.LiveBytes < 0 {
+		t.Fatalf("copied receive lease lifecycle stats = %+v", stats)
+	}
+}

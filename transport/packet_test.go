@@ -486,7 +486,7 @@ func TestPacketPoolReceiveCacheCleanupReturnsRetainedBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	lease.Release()
-	if lease.pool.Load() != nil || lease.holder.Load() != nil {
+	if lease.capability.pool.Load() != nil || lease.capability.holder.Load() != nil {
 		t.Fatal("released receive lease retained its pool or backing holder")
 	}
 	stats := pool.ReceiveBufferStats()
@@ -541,7 +541,7 @@ func TestReceiveBufferLeaseReleaseObserverRacesExactlyOnce(t *testing.T) {
 		if notifications.Load() != 1 {
 			t.Fatalf("release notifications = %d, want 1", notifications.Load())
 		}
-		if observer := lease.observer.Load(); observer == nil || observer.fn != nil {
+		if observer := lease.capability.observer.Load(); observer == nil || observer.fn != nil {
 			t.Fatal("released receive lease retained its observer callback")
 		}
 		stats := pool.ReceiveBufferStats()
