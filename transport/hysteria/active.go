@@ -910,10 +910,26 @@ func (a *activeSession) receiveDirectPacketBatch(borrowed [][]byte) {
 // admitReceivedPacketBatch consumes borrowed packet views before returning and
 // transfers accepted pool copies to the active generation's bounded RX queue.
 func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*transport.Packet) bool {
+	if len(borrowed) > transport.MaxTUNBatchSize || len(packets) < len(borrowed) {
+		return false
+	}
+	var sizes [transport.MaxTUNBatchSize]int
+	var allowed [transport.MaxTUNBatchSize]bool
+	eligible := false
+	for index, data := range borrowed {
+		if len(data) <= int(a.innerMTU.Load()) {
+			sizes[index] = len(data)
+			eligible = eligible || len(data) > 0
+		}
+	}
+	if eligible {
+		a.policer.AllowBatch(a.manager.options.Clock(), sizes[:len(borrowed)], allowed[:len(borrowed)])
+	}
+
 	accepted := 0
 	quicDrops := 0
-	for _, data := range borrowed {
-		if len(data) > int(a.innerMTU.Load()) || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
+	for index, data := range borrowed {
+		if !allowed[index] {
 			quicDrops++
 			continue
 		}

@@ -1,6 +1,7 @@
 package congestion
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -114,5 +115,81 @@ func TestNewPolicerRejectsInvalidBurst(t *testing.T) {
 	}
 	if err := nilPolicer.Reconfigure(1, 1, time.Now()); err == nil {
 		t.Fatal("nil policer was reconfigured")
+	}
+}
+
+func TestPolicerAllowBatchMatchesSequentialAtOneTimestamp(t *testing.T) {
+	start := time.Unix(400, 0)
+	sequential, err := NewPolicer(1000, 1000, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batched, err := NewPolicer(1000, 1000, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sequential.Allow(start, 900) || !batched.Allow(start, 900) {
+		t.Fatal("failed to seed equivalent policer state")
+	}
+
+	sizes := []int{0, 75, 80, -1, 25, 20}
+	now := start.Add(100 * time.Millisecond)
+	want := make([]bool, len(sizes))
+	wantCount := 0
+	for index, size := range sizes {
+		want[index] = sequential.Allow(now, size)
+		if want[index] {
+			wantCount++
+		}
+	}
+	got := make([]bool, len(sizes))
+	if gotCount := batched.AllowBatch(now, sizes, got); gotCount != wantCount {
+		t.Fatalf("accepted count = %d, want %d", gotCount, wantCount)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("decision %d = %v, want %v", index, got[index], want[index])
+		}
+	}
+	if got := batched.Allow(now, 20); got != sequential.Allow(now, 20) {
+		t.Fatalf("post-batch decision = %v, want sequential state", got)
+	}
+}
+
+func TestPolicerAllowBatchShortDestinationDoesNotConsume(t *testing.T) {
+	now := time.Unix(500, 0)
+	p, err := NewPolicer(100, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := []bool{true}
+	if got := p.AllowBatch(now, []int{60, 40}, allowed); got != 0 || allowed[0] {
+		t.Fatalf("short destination result = %d, allowed=%v", got, allowed)
+	}
+	if !p.Allow(now, 100) {
+		t.Fatal("short destination consumed tokens")
+	}
+}
+
+var benchmarkPolicerAccepted int
+
+func BenchmarkPolicerAllowBatch(b *testing.B) {
+	for _, size := range []int{1, 16, 32} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			p, err := NewPolicer(0, 0, time.Time{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			sizes := make([]int, size)
+			allowed := make([]bool, size)
+			for index := range sizes {
+				sizes[index] = 1200
+			}
+			b.ReportAllocs()
+			b.ReportMetric(float64(size), "packets/op")
+			for b.Loop() {
+				benchmarkPolicerAccepted = p.AllowBatch(time.Time{}, sizes, allowed)
+			}
+		})
 	}
 }

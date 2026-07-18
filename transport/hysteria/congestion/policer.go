@@ -44,12 +44,60 @@ func (p *Policer) Allow(now time.Time, size int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.refillAtLocked(now)
+	return p.allowLocked(size)
+}
+
+// AllowBatch applies the same ordered decisions as repeated Allow calls with
+// the same timestamp while taking the bucket lock once. allowed must have room
+// for every size; a short destination rejects the batch without changing the
+// bucket. The returned count is the number of true entries written.
+func (p *Policer) AllowBatch(now time.Time, sizes []int, allowed []bool) int {
+	clear(allowed)
+	if p == nil || len(allowed) < len(sizes) || len(sizes) == 0 {
+		return 0
+	}
+	allowed = allowed[:len(sizes)]
+	hasPositiveSize := false
+	for _, size := range sizes {
+		if size > 0 {
+			hasPositiveSize = true
+			break
+		}
+	}
+	if !hasPositiveSize {
+		return 0
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refillAtLocked(now)
+	accepted := 0
+	for index, size := range sizes {
+		if p.allowLocked(size) {
+			allowed[index] = true
+			accepted++
+		}
+	}
+	return accepted
+}
+
+func (p *Policer) refillAtLocked(now time.Time) {
 	if p.rate == 0 {
-		return true
+		return
 	}
 	if now.After(p.last) {
 		p.refill(now.Sub(p.last))
 		p.last = now
+	}
+}
+
+func (p *Policer) allowLocked(size int) bool {
+	if size <= 0 {
+		return false
+	}
+	if p.rate == 0 {
+		return true
 	}
 	if uint64(size) > p.tokens {
 		return false

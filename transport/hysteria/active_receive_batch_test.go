@@ -466,6 +466,36 @@ func TestActiveSessionReceiveBatchAggregatesPolicerDrops(t *testing.T) {
 	}
 }
 
+func TestActiveSessionReceiveBatchUsesOnePolicerTimestamp(t *testing.T) {
+	receiver := &activeBatchReceiver{steps: []activeReceiveStep{{packets: [][]byte{
+		activeReceivePacket(1, 64),
+		activeReceivePacket(2, 64),
+		activeReceivePacket(3, 129),
+	}}}}
+	active, cancel := newActiveReceiveBatchFixture(t, receiver, 3, 3*128, 128, 128, 0)
+	defer cancel()
+	defer active.rxQueue.Close()
+	var clockCalls atomic.Int32
+	active.manager.options.Clock = func() time.Time {
+		clockCalls.Add(1)
+		return time.Unix(600, 0)
+	}
+	var borrowed [3][]byte
+	var scratch [3]*transport.Packet
+
+	if !active.receivePacketBatch(receiver, borrowed[:], scratch[:]) {
+		t.Fatal("batched policer timestamp stopped the receive worker")
+	}
+	if got := clockCalls.Load(); got != 1 {
+		t.Fatalf("policer clock calls = %d, want 1", got)
+	}
+	if got := active.peer.metrics.quicDrops.Load(); got != 1 {
+		t.Fatalf("QUIC drops = %d, want one oversize packet", got)
+	}
+	packets := dequeueActiveReceivePackets(t, active.rxQueue, 2)
+	releaseActiveReceivePackets(packets)
+}
+
 func TestActiveSessionReceiveBatchClosedQueueReleasesBatchWithoutClosingTransport(t *testing.T) {
 	receiver := &activeBatchReceiver{steps: []activeReceiveStep{{packets: [][]byte{
 		activeReceivePacket(1, 64),
