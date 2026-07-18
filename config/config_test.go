@@ -92,6 +92,21 @@ func TestLoadRejectsUnknownField(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsProxyPayloadModes(t *testing.T) {
+	for _, field := range []string{
+		`PayloadMode = "hybrid-tcp-split"`,
+		`TCPProxy = true`,
+		`UDPProxy = true`,
+	} {
+		t.Run(strings.Fields(field)[0], func(t *testing.T) {
+			data := strings.Replace(minimalConfig(), "[[Peer]]", "[Transport]\n"+field+"\n\n[[Peer]]", 1)
+			if _, err := Load([]byte(data)); err == nil {
+				t.Fatalf("non-L3 transport field accepted: %s", field)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsMixedAcceptProfiles(t *testing.T) {
 	data := minimalConfig() + `
 

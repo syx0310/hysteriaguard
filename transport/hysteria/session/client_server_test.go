@@ -72,6 +72,10 @@ func TestConnectIPEndToEnd(t *testing.T) {
 	packets := [][]byte{
 		testIPv4Packet([]byte("v4 payload")),
 		testIPv6Packet([]byte("v6 payload")),
+		testIPv4PacketProtocol(connectip.IPProtocolICMP, []byte("icmpv4 payload")),
+		testIPv6PacketProtocol(connectip.IPProtocolICMPv6, []byte("icmpv6 payload")),
+		testIPv4PacketProtocol(253, []byte("experimental v4 payload")),
+		testIPv6PacketProtocol(253, []byte("experimental v6 payload")),
 	}
 	for _, packet := range packets {
 		if err := clientSession.SendPacket(testContext(t), packet); err != nil {

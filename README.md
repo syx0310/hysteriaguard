@@ -8,6 +8,12 @@ This is not WireGuard-over-QUIC. It does not emit WireGuard handshake or
 transport messages, does not interoperate with WireGuard peers, and does not
 support the `wg` CLI or WireGuard UAPI.
 
+The TUN data plane is always layer 3. Every CONNECT-IP Context ID 0 datagram
+contains one complete IPv4 or IPv6 packet, including its IP header. ICMP and
+non-TCP/UDP IP protocols are carried unchanged. HysteriaGuard does not provide
+an HY2-style TCP/UDP-only TUN stack, locally terminate inner transport flows,
+or split TCP flows into reliable QUIC streams.
+
 ## Build
 
 Go 1.25 or newer is required.

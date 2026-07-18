@@ -1188,11 +1188,15 @@ func (s *fakeStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 func testIPv4Packet(payload []byte) []byte {
+	return testIPv4PacketProtocol(17, payload)
+}
+
+func testIPv4PacketProtocol(protocol byte, payload []byte) []byte {
 	packet := make([]byte, 20+len(payload))
 	packet[0] = 0x45
 	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
 	packet[8] = 64
-	packet[9] = 17
+	packet[9] = protocol
 	copy(packet[12:16], []byte{192, 0, 2, 1})
 	copy(packet[16:20], []byte{198, 51, 100, 2})
 	copy(packet[20:], payload)
@@ -1200,10 +1204,14 @@ func testIPv4Packet(payload []byte) []byte {
 }
 
 func testIPv6Packet(payload []byte) []byte {
+	return testIPv6PacketProtocol(17, payload)
+}
+
+func testIPv6PacketProtocol(protocol byte, payload []byte) []byte {
 	packet := make([]byte, 40+len(payload))
 	packet[0] = 0x60
 	binary.BigEndian.PutUint16(packet[4:6], uint16(len(payload)))
-	packet[6] = 17
+	packet[6] = protocol
 	packet[7] = 64
 	packet[8] = 0x20
 	packet[9] = 0x01
