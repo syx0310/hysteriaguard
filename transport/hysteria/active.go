@@ -21,8 +21,14 @@ import (
 	"golang.zx2c4.com/wireguard/transport/hysteria/congestion"
 	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/bbr"
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/fec"
 	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
 	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+)
+
+const (
+	fecFlushDelay     = 2 * time.Millisecond
+	fecSampleInterval = 40 * time.Millisecond
 )
 
 var (
@@ -47,6 +53,10 @@ type packetBatchSession interface {
 
 type ownedPacketBatchSession interface {
 	SendOwnedPackets(context.Context, []session.OwnedPacket) (int, error)
+}
+
+type extensionDatagramSender interface {
+	SendExtensionDatagrams(context.Context, [][]byte) (int, error)
 }
 
 type packetBatchReceiver interface {
@@ -95,6 +105,10 @@ type activeSession struct {
 	directSink    io.Closer
 	ownedOff      bool
 	receiveLeases *receiveLeaseMetricTracker
+	fecController *fec.Controller
+	fecEncoder    *fec.Encoder
+	fecFeedbackCh chan []byte
+	fecMaxInner   atomic.Int64
 }
 
 type receiveLeaseMetricTracker struct {
@@ -316,13 +330,57 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	if err != nil {
 		return nil, err
 	}
-	policer, err := newPeerPolicer(spec.MaxRx(), inboundQueueBytes, result.InnerMTU, m.options.Clock())
+	policerRate := spec.MaxRx()
+	if server && run.spec.transport.IgnoreClientBandwidth() {
+		policerRate = 0
+	}
+	verifiedMTU := result.InnerMTU
+	var fecCtrl *fec.Controller
+	var fecEnc *fec.Encoder
+	var fecFeedbackCh chan []byte
+	fecMaxInner := 0
+	if connected.FECNegotiated() {
+		transportInnerCeiling := connected.TransportInnerCeiling(sizeError)
+		fecSafe := transportInnerCeiling - fec.MaxDatagramOverhead
+		if fecSafe >= pmtu.MinimumIPv6InnerMTU && verifiedMTU > fecSafe {
+			verifiedMTU = fecSafe
+		}
+		fecMaxInner = connected.MaxDatagramBytes() - 1 - fec.MaxDatagramOverhead
+		if fecSafe > 0 && fecSafe < fecMaxInner {
+			fecMaxInner = fecSafe
+		}
+		fecCtrl = fec.NewController(fec.DefaultDataShards)
+		// Initialize transport loss baseline at (0, 0) so losses during QUIC
+		// handshake and PMTU discovery activate FEC immediately.
+		fecCtrl.ObserveTransport(0, 0)
+		fecEnc = fec.NewEncoder(fec.DefaultDataShards, fecCtrl)
+		fecDec := fec.NewDecoder()
+		fecFeedbackCh = make(chan []byte, 64)
+		connected.EnableFECReceive(
+			fecDec,
+			m.options.Clock,
+			func(fb fec.Feedback) {
+				fecCtrl.ObserveFeedback(fb)
+			},
+			func(wire []byte) {
+				select {
+				case fecFeedbackCh <- wire:
+					peer.signalSend()
+				default:
+				}
+			},
+			func(recovered int) {
+				peer.metrics.fecPacketsRecovered.Add(uint64(recovered))
+			},
+		)
+	}
+	policer, err := newPeerPolicer(policerRate, inboundQueueBytes, verifiedMTU, m.options.Clock())
 	if err != nil {
 		_, releases := rxQueue.CloseDeferred()
 		m.submitCallbacks(releases.ReleaseDeferred())
 		return nil, err
 	}
-	return &activeSession{
+	active := &activeSession{
 		manager:       m,
 		run:           run,
 		peer:          peer,
@@ -340,10 +398,15 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		controller:    controller,
 		observation:   observation,
 		receiveLeases: new(receiveLeaseMetricTracker),
-		verifiedMTU:   result.InnerMTU,
+		fecController: fecCtrl,
+		fecEncoder:    fecEnc,
+		fecFeedbackCh: fecFeedbackCh,
+		verifiedMTU:   verifiedMTU,
 		reprobe:       make(chan struct{}, 1),
 		setupCtx:      ctx,
-	}, nil
+	}
+	active.fecMaxInner.Store(int64(fecMaxInner))
+	return active, nil
 }
 
 func sessionInboundQueueLimit(run *managerRun) (int, error) {
@@ -657,22 +720,452 @@ func (a *activeSession) sendPackets() {
 	if a.run != nil && a.run.device.TUNBatchSize > 0 && a.run.device.TUNBatchSize <= len(packets) {
 		batchSize = a.run.device.TUNBatchSize
 	}
-	for {
-		count := a.peer.queue.DequeueBatch(a.ctx, packets[:batchSize])
-		if count == 0 {
-			return
-		}
-		if !a.sendOutboundBatch(packets[:count], payloads[:count]) {
+	// Compatibility path for unit fixtures that construct managedPeer without
+	// AddPeer (no priorityQueue / sendWake / FEC).
+	if (a.peer.priorityQueue == nil || a.peer.sendWake == nil) && a.fecEncoder == nil {
+		for {
+			count := a.peer.queue.DequeueBatch(a.ctx, packets[:batchSize])
+			if count == 0 {
+				return
+			}
+			if !a.sendOutboundBatch(packets[:count], payloads[:count]) {
+				clear(packets[:count])
+				return
+			}
 			clear(packets[:count])
+		}
+	}
+
+	var prioPackets [transport.MaxTUNBatchSize]*transport.Packet
+	var codel codelAQM
+	var flushTimer *time.Timer
+	var flushC <-chan time.Time
+	var lastSample time.Time
+	var samplePkts int
+	var cachedRTT time.Duration
+
+	stopFlushTimer := func() {
+		if flushTimer != nil {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushC = nil
+		}
+	}
+	armFlushTimer := func() {
+		if flushC != nil {
 			return
 		}
-		clear(packets[:count])
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(fecFlushDelay)
+		} else {
+			flushTimer.Reset(fecFlushDelay)
+		}
+		flushC = flushTimer.C
+	}
+	defer stopFlushTimer()
+
+	for {
+		if a.ctx.Err() != nil {
+			return
+		}
+		if !a.drainFECFeedback() {
+			return
+		}
+		now := time.Now()
+		if a.manager != nil && a.manager.options.Clock != nil {
+			now = a.manager.options.Clock()
+		}
+		if a.session != nil && a.session.QUICConn() != nil && (lastSample.IsZero() || now.Sub(lastSample) >= fecSampleInterval || samplePkts >= 32) {
+			a.sampleTransportForFEC(&cachedRTT)
+			lastSample = now
+			samplePkts = 0
+		}
+
+		// 1. Drain priority/control lane first (never CoDel-dropped).
+		if a.peer.priorityQueue != nil {
+			if prioCount := a.peer.priorityQueue.TryDequeueBatch(prioPackets[:batchSize]); prioCount > 0 {
+				if !a.sendOutboundLane(prioPackets[:prioCount], payloads[:prioCount], true) {
+					clear(prioPackets[:prioCount])
+					return
+				}
+				clear(prioPackets[:prioCount])
+				samplePkts += prioCount
+				if a.fecEncoder != nil && a.fecEncoder.Pending() {
+					armFlushTimer()
+				} else {
+					stopFlushTimer()
+				}
+				continue
+			}
+		}
+
+		// 2. Drain bulk lane with RFC 8289 CoDel AQM + RFC 3168 ECN CE.
+		if bulkCount := a.peer.queue.TryDequeueBatch(packets[:batchSize]); bulkCount > 0 {
+			kept := bulkCount
+			if a.session != nil && a.manager != nil {
+				kept = 0
+				var droppedCallbacks transport.PacketReleaseCallbacks
+				var staleDropCount, staleDropBytes, ecnCount uint64
+				for i := 0; i < bulkCount; i++ {
+					pkt := packets[i]
+					action := codel.decide(now, pkt.EnqueuedAt(), cachedRTT, pkt.Bytes())
+					if action == codelDrop {
+						staleDropCount++
+						staleDropBytes += uint64(pkt.Len())
+						deferred, _ := pkt.ReleaseDeferred()
+						droppedCallbacks.Append(deferred)
+						continue
+					}
+					if action == codelMarkedECN {
+						ecnCount++
+					}
+					packets[kept] = pkt
+					kept++
+				}
+				if staleDropCount > 0 {
+					a.peer.metrics.staleDrops.Add(staleDropCount)
+					a.peer.metrics.txQueueDrops.Add(staleDropCount)
+					a.peer.metrics.txQueueDropBytes.Add(staleDropBytes)
+					a.manager.submitCallbacks(droppedCallbacks)
+				}
+				if ecnCount > 0 {
+					a.peer.metrics.ecnMarked.Add(ecnCount)
+				}
+			}
+			if kept > 0 {
+				if !a.sendOutboundLane(packets[:kept], payloads[:kept], false) {
+					clear(packets[:bulkCount])
+					return
+				}
+				samplePkts += kept
+			}
+			clear(packets[:bulkCount])
+			if a.fecEncoder != nil && a.fecEncoder.Pending() {
+				armFlushTimer()
+			} else {
+				stopFlushTimer()
+			}
+			continue
+		}
+
+		// 3. Both queues empty: check closed state and wait for work or flush timer.
+		_, _, _, bulkClosed := a.peer.queue.Stats()
+		if bulkClosed {
+			return
+		}
+		if a.fecEncoder != nil && a.fecEncoder.Pending() {
+			armFlushTimer()
+		} else {
+			stopFlushTimer()
+		}
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.peer.sendWake:
+		case <-flushC:
+			flushC = nil
+			if !a.flushFECParity() {
+				return
+			}
+		}
 	}
 }
 
-// sendOutboundBatch consumes ownership of packets. It returns false after
-// restoring every unsent packet in FIFO order when the active session must end.
+func (a *activeSession) sampleTransportForFEC(cachedRTT *time.Duration) {
+	if a.session == nil || a.session.QUICConn() == nil {
+		return
+	}
+	stats := a.session.QUICConn().ConnectionStats()
+	if stats.SmoothedRTT > 0 {
+		*cachedRTT = stats.SmoothedRTT
+	}
+	if a.fecController == nil {
+		return
+	}
+	packetsLost := stats.PacketsLost
+	if a.controller != nil {
+		if controllerStats, observed := congestion.Snapshot(a.controller); observed {
+			packetsLost, _ = customControllerLoss(stats, controllerStats)
+		}
+	}
+	a.fecController.ObserveTransport(stats.PacketsSent, packetsLost)
+}
+
+func (a *activeSession) drainFECFeedback() bool {
+	if a.fecFeedbackCh == nil {
+		return true
+	}
+	sender := a.outbound
+	if sender == nil {
+		sender = a.session
+	}
+	extSender, ok := sender.(extensionDatagramSender)
+	if !ok {
+		return true
+	}
+	var batch [32][]byte
+	for {
+		n := 0
+		for n < len(batch) {
+			select {
+			case wire := <-a.fecFeedbackCh:
+				batch[n] = wire
+				n++
+			default:
+				goto sendNow
+			}
+		}
+	sendNow:
+		if n == 0 {
+			return true
+		}
+		if _, err := extSender.SendExtensionDatagrams(a.ctx, batch[:n]); err != nil {
+			clear(batch[:n])
+			if a.ctx.Err() != nil {
+				return false
+			}
+			return true
+		}
+		clear(batch[:n])
+		if n < len(batch) {
+			return true
+		}
+	}
+}
+
+func (a *activeSession) flushFECParity() bool {
+	if a.fecEncoder == nil || !a.fecEncoder.Pending() {
+		return true
+	}
+	if !a.fecEncoder.Active() {
+		_, _, _ = a.fecEncoder.Flush()
+		return true
+	}
+	sender := a.outbound
+	if sender == nil {
+		sender = a.session
+	}
+	extSender, ok := sender.(extensionDatagramSender)
+	if !ok {
+		_, _, _ = a.fecEncoder.Flush()
+		return true
+	}
+	parities, nParity, err := a.fecEncoder.Flush()
+	if err != nil || len(parities) == 0 {
+		return true
+	}
+	if _, err := extSender.SendExtensionDatagrams(a.ctx, parities); err != nil {
+		if a.handleFECSendError(sender, err) {
+			return true
+		}
+		_ = sender.Close()
+		return false
+	}
+	if nParity > 0 {
+		a.peer.metrics.fecShardsSent.Add(uint64(nParity))
+	}
+	return true
+}
+
+func (a *activeSession) handleFECSendError(sender packetBatchSession, err error) bool {
+	if errors.Is(err, session.ErrPacketValidation) {
+		a.peer.metrics.quicDrops.Add(1)
+		return true
+	}
+	var tooLarge *quic.DatagramTooLargeError
+	if errors.As(err, &tooLarge) {
+		a.peer.metrics.quicDrops.Add(1)
+		rawCeiling := sender.ProbeInnerPacketCeiling(tooLarge)
+		fecCeiling := rawCeiling - fec.MaxDatagramOverhead
+		if fecCeiling >= pmtu.MinimumIPv6InnerMTU {
+			a.fecMaxInner.Store(int64(fecCeiling))
+			a.lowerMTU(fecCeiling)
+			a.manager.emitContext(a.ctx, transport.Event{
+				PeerID:        a.peer.id,
+				RunGeneration: a.run.device.RunGeneration,
+				Incarnation:   a.incarnation,
+				Generation:    a.generation,
+				Type:          transport.EventPathMTUChanged,
+				InnerMTU:      fecCeiling,
+			})
+			return true
+		}
+		if rawCeiling >= pmtu.MinimumIPv6InnerMTU {
+			if fecCeiling > 0 {
+				a.fecMaxInner.Store(int64(fecCeiling))
+			} else {
+				a.fecMaxInner.Store(0)
+			}
+			a.lowerMTU(rawCeiling)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *activeSession) sendOutboundLane(packets []*transport.Packet, payloads [][]byte, isPriority bool) bool {
+	if len(packets) == 0 {
+		return true
+	}
+	fecActive := a.fecEncoder != nil && a.fecEncoder.Active()
+	if !fecActive {
+		if a.fecEncoder != nil && a.fecEncoder.Pending() {
+			_, _, _ = a.fecEncoder.Flush()
+		}
+		ok := a.sendOutboundBatchToQueue(packets, payloads, isPriority)
+		if ok && isPriority {
+			a.peer.metrics.priorityPacketsSent.Add(uint64(len(packets)))
+		}
+		return ok
+	}
+
+	sender := a.outbound
+	if sender == nil {
+		sender = a.session
+	}
+	extSender, hasExt := sender.(extensionDatagramSender)
+	if sender == nil || !hasExt {
+		return a.sendOutboundBatchToQueue(packets, payloads, isPriority)
+	}
+
+	var extBatch [][]byte
+	var batchCallbacks transport.PacketReleaseCallbacks
+	var batchTxPkts, batchTxBytes, batchParity, batchPrioSent, batchPrioDups uint64
+
+	flushExt := func() bool {
+		if len(extBatch) == 0 {
+			return true
+		}
+		_, err := extSender.SendExtensionDatagrams(a.ctx, extBatch)
+		extBatch = extBatch[:0]
+		if err != nil {
+			a.manager.submitCallbacks(batchCallbacks)
+			batchCallbacks = transport.PacketReleaseCallbacks{}
+			batchTxPkts, batchTxBytes, batchParity, batchPrioSent, batchPrioDups = 0, 0, 0, 0, 0
+			if a.handleFECSendError(sender, err) {
+				return true
+			}
+			return false
+		}
+		a.manager.submitCallbacks(batchCallbacks)
+		batchCallbacks = transport.PacketReleaseCallbacks{}
+		if batchTxPkts > 0 {
+			a.peer.metrics.txPackets.Add(batchTxPkts)
+			a.peer.metrics.txBytes.Add(batchTxBytes)
+		}
+		if batchParity > 0 {
+			a.peer.metrics.fecShardsSent.Add(batchParity)
+		}
+		if batchPrioSent > 0 {
+			a.peer.metrics.priorityPacketsSent.Add(batchPrioSent)
+		}
+		if batchPrioDups > 0 {
+			a.peer.metrics.priorityDuplicatesSent.Add(batchPrioDups)
+		}
+		batchTxPkts, batchTxBytes, batchParity, batchPrioSent, batchPrioDups = 0, 0, 0, 0, 0
+		return true
+	}
+
+	for index := 0; index < len(packets); index++ {
+		if a.ctx.Err() != nil || !a.current() {
+			_ = flushExt()
+			a.requeueOutboundToQueue(packets[index:], isPriority)
+			return false
+		}
+		pkt := packets[index]
+		mtu := int(a.innerMTU.Load())
+		if pkt.Len() > mtu {
+			if !flushExt() {
+				a.requeueOutboundToQueue(packets[index:], isPriority)
+				_ = sender.Close()
+				return false
+			}
+			a.emitOutboundTooLarge(pkt, mtu, false)
+			continue
+		}
+		fecLimit := int(a.fecMaxInner.Load())
+		if fecLimit <= 0 || pkt.Len() > fecLimit {
+			if !flushExt() {
+				a.requeueOutboundToQueue(packets[index:], isPriority)
+				_ = sender.Close()
+				return false
+			}
+			if !a.sendOutboundBatchToQueue(packets[index:index+1], payloads[:1], isPriority) {
+				a.requeueOutboundToQueue(packets[index+1:], isPriority)
+				return false
+			}
+			if isPriority {
+				a.peer.metrics.priorityPacketsSent.Add(1)
+			}
+			continue
+		}
+		raw := pkt.Bytes()
+		dgs, nParity, err := a.fecEncoder.Add(raw)
+		if err != nil || len(dgs) == 0 {
+			if !flushExt() {
+				a.requeueOutboundToQueue(packets[index:], isPriority)
+				_ = sender.Close()
+				return false
+			}
+			if !a.sendOutboundBatchToQueue(packets[index:index+1], payloads[:1], isPriority) {
+				a.requeueOutboundToQueue(packets[index+1:], isPriority)
+				return false
+			}
+			if isPriority {
+				a.peer.metrics.priorityPacketsSent.Add(1)
+			}
+			continue
+		}
+		extBatch = append(extBatch, dgs...)
+		// Loss-adaptive redundant transmission for TCP SYN/SYN-ACK/FIN/RST using
+		// the FEC Data Shard (automatically deduplicated by fec.Decoder).
+		if isPriority && classifyL3Packet(raw) == l3ClassControl {
+			loss := a.fecController.LossRate()
+			dups := 0
+			if loss >= 0.08 {
+				dups = 2
+			} else if loss >= 0.01 {
+				dups = 1
+			}
+			for range dups {
+				extBatch = append(extBatch, dgs[0])
+				batchPrioDups++
+			}
+		}
+		batchTxPkts++
+		batchTxBytes += uint64(pkt.Len())
+		batchParity += uint64(nParity)
+		if isPriority {
+			batchPrioSent++
+		}
+		deferred, _ := pkt.ReleaseDeferred()
+		batchCallbacks.Append(deferred)
+		if len(extBatch) >= 24 {
+			if !flushExt() {
+				a.requeueOutboundToQueue(packets[index+1:], isPriority)
+				_ = sender.Close()
+				return false
+			}
+		}
+	}
+	if !flushExt() {
+		_ = sender.Close()
+		return false
+	}
+	return true
+}
+
 func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads [][]byte) bool {
+	return a.sendOutboundBatchToQueue(packets, payloads, false)
+}
+
+// sendOutboundBatchToQueue consumes ownership of packets. It returns false after
+// restoring every unsent packet in FIFO order when the active session must end.
+func (a *activeSession) sendOutboundBatchToQueue(packets []*transport.Packet, payloads [][]byte, isPriority bool) bool {
 	if len(packets) == 0 {
 		return true
 	}
@@ -681,13 +1174,13 @@ func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads 
 		sender = a.session
 	}
 	if sender == nil {
-		a.requeueOutbound(packets)
+		a.requeueOutboundToQueue(packets, isPriority)
 		return false
 	}
 
 	for first := 0; first < len(packets); {
 		if a.ctx.Err() != nil || !a.current() {
-			a.requeueOutbound(packets[first:])
+			a.requeueOutboundToQueue(packets[first:], isPriority)
 			return false
 		}
 		mtu := int(a.innerMTU.Load())
@@ -778,7 +1271,7 @@ func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads 
 				continue
 			}
 		}
-		a.requeueOutbound(packets[first:])
+		a.requeueOutboundToQueue(packets[first:], isPriority)
 		_ = sender.Close()
 		return false
 	}
@@ -817,10 +1310,26 @@ func (a *activeSession) recordOutbound(packets []*transport.Packet) {
 }
 
 func (a *activeSession) requeueOutbound(packets []*transport.Packet) {
-	result, releases := a.peer.queue.PrependBatchDeferred(packets)
+	a.requeueOutboundToQueue(packets, false)
+}
+
+func (a *activeSession) requeueOutboundToQueue(packets []*transport.Packet, isPriority bool) {
+	queue := a.peer.queue
+	if isPriority && a.peer.priorityQueue != nil {
+		queue = a.peer.priorityQueue
+	}
+	result, releases := queue.PrependBatchDeferred(packets)
 	callbacks := releases.ReleaseDeferred()
 	a.manager.recordTXBatchQueueDrops(a.peer.metrics, result)
 	a.manager.submitCallbacks(callbacks)
+}
+
+func (a *activeSession) maxInboundPacketSize() int {
+	mtu := int(a.innerMTU.Load())
+	if a.run != nil && a.run.device.MaxInnerPacketSize > mtu {
+		return a.run.device.MaxInnerPacketSize
+	}
+	return mtu
 }
 
 func (a *activeSession) lowerMTU(ceiling int) {
@@ -919,7 +1428,7 @@ func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receive
 			}
 			return
 		}
-		if len(data) > int(a.innerMTU.Load()) || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
+		if len(data) > a.maxInboundPacketSize() || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
 			data = nil
 			a.peer.metrics.quicDrops.Add(1)
 			continue
@@ -1009,9 +1518,10 @@ func (a *activeSession) receiveDirectOwnedPacketBatch(owned []session.OwnedRecei
 	var sizes [transport.MaxTUNBatchSize]int
 	var allowed [transport.MaxTUNBatchSize]bool
 	eligible := false
+	maxInbound := a.maxInboundPacketSize()
 	for index := range owned {
 		data := owned[index].Bytes()
-		if len(data) <= int(a.innerMTU.Load()) {
+		if len(data) <= maxInbound {
 			sizes[index] = len(data)
 			eligible = eligible || len(data) > 0
 		}
@@ -1132,8 +1642,9 @@ func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*t
 	var sizes [transport.MaxTUNBatchSize]int
 	var allowed [transport.MaxTUNBatchSize]bool
 	eligible := false
+	maxInbound := a.maxInboundPacketSize()
 	for index, data := range borrowed {
-		if len(data) <= int(a.innerMTU.Load()) {
+		if len(data) <= maxInbound {
 			sizes[index] = len(data)
 			eligible = eligible || len(data) > 0
 		}
@@ -1584,6 +2095,21 @@ func (a *activeSession) performReprobe() {
 	}
 	if !a.current() {
 		return
+	}
+	if a.session.FECNegotiated() {
+		if sizeError, sizeErr := a.session.CurrentDatagramSizeError(); sizeErr == nil {
+			fecSafe := a.session.TransportInnerCeiling(sizeError) - fec.MaxDatagramOverhead
+			if fecSafe >= pmtu.MinimumIPv6InnerMTU && result.InnerMTU > fecSafe {
+				result.InnerMTU = fecSafe
+			}
+			fecLimit := a.session.MaxDatagramBytes() - 1 - fec.MaxDatagramOverhead
+			if fecSafe > 0 && fecSafe < fecLimit {
+				fecLimit = fecSafe
+			}
+			if fecLimit > 0 {
+				a.fecMaxInner.Store(int64(fecLimit))
+			}
+		}
 	}
 	for {
 		old := a.innerMTU.Load()

@@ -303,12 +303,17 @@ func (l *listenerRuntime) authenticate(ctx context.Context, connection session.A
 	if lease, _ := ctx.Value(admissionLeaseKey{}).(*admissionLease); lease != nil {
 		lease.release()
 	}
+	negotiatedFEC := ""
+	if request.FEC == connectip.FECProtocolRSv1 {
+		negotiatedFEC = connectip.FECProtocolRSv1
+	}
 	return session.Authentication{
 		PeerID: connectip.PeerID(id),
 		ReceiveBandwidth: connectip.BandwidthResponse{
 			Auto:           decision.Response.Auto,
 			BytesPerSecond: decision.Response.Limit,
 		},
+		FEC: negotiatedFEC,
 	}, nil
 }
 

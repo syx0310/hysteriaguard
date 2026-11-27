@@ -86,28 +86,66 @@ func (s *Session) RegisterPacketBatchSink(maxBatch int, sink func([][]byte)) (io
 
 	var packets [nativeDatagramBatchSize][]byte
 	registration, err := stream.RegisterDatagramBatchSink(maxBatch, func(datagrams [][]byte) {
+		fecCfg := s.fecReceive.Load()
 		accepted := 0
-		for index, datagram := range datagrams {
-			packet, disposition, parseErr := s.classifyReceivedDatagram(datagram)
-			switch disposition {
-			case receiveDatagramFatal:
-				if accepted != 0 {
-					sink(packets[:accepted])
-				}
+		flush := func() {
+			if accepted != 0 {
+				sink(packets[:accepted])
 				clear(packets[:accepted])
-				s.finish(fmt.Errorf("receive packet %d: %w", index, parseErr))
-				return
-			case receiveDatagramUnknown, receiveDatagramMalformed:
-				continue
-			case receiveDatagramValid:
-				packets[accepted] = packet
-				accepted++
+				accepted = 0
 			}
 		}
-		if accepted != 0 {
-			sink(packets[:accepted])
+		for index, datagram := range datagrams {
+			if fecCfg == nil {
+				packet, disposition, parseErr := s.classifyReceivedDatagram(datagram)
+				switch disposition {
+				case receiveDatagramFatal:
+					flush()
+					s.finish(fmt.Errorf("receive packet %d: %w", index, parseErr))
+					return
+				case receiveDatagramUnknown, receiveDatagramMalformed:
+					continue
+				case receiveDatagramValid:
+					if accepted == len(packets) {
+						flush()
+					}
+					packets[accepted] = packet
+					accepted++
+				}
+				continue
+			}
+			packet, fecPackets, disposition, parseErr := s.classifyReceivedDatagramFEC(datagram, fecCfg)
+			switch disposition {
+			case receiveDatagramFatal:
+				for _, pkt := range fecPackets {
+					if accepted == len(packets) {
+						flush()
+					}
+					packets[accepted] = pkt
+					accepted++
+				}
+				flush()
+				s.finish(fmt.Errorf("receive packet %d: %w", index, parseErr))
+				return
+			case receiveDatagramUnknown, receiveDatagramMalformed, receiveDatagramConsumed:
+				continue
+			case receiveDatagramValid:
+				if accepted == len(packets) {
+					flush()
+				}
+				packets[accepted] = packet
+				accepted++
+			case receiveDatagramFECPackets:
+				for _, pkt := range fecPackets {
+					if accepted == len(packets) {
+						flush()
+					}
+					packets[accepted] = pkt
+					accepted++
+				}
+			}
 		}
-		clear(packets[:accepted])
+		flush()
 	})
 	if err != nil {
 		s.release(s.recvDatagram)
@@ -153,22 +191,42 @@ func (s *Session) RegisterOwnedPacketBatchSink(maxBatch int, sink func([]OwnedRe
 
 	var packets [nativeDatagramBatchSize]OwnedReceivedPacket
 	registration, err := stream.RegisterOwnedDatagramBatchSink(maxBatch, func(datagrams []quic.OwnedReceivedDatagram) {
+		fecCfg := s.fecReceive.Load()
 		accepted := 0
+		flush := func() {
+			if accepted != 0 {
+				sink(packets[:accepted])
+				clear(packets[:accepted])
+				accepted = 0
+			}
+		}
 		for index := range datagrams {
 			datagram := &datagrams[index]
 			wire := datagram.Data()
-			packet, disposition, parseErr := s.classifyReceivedDatagram(wire)
+			var packet []byte
+			var fecPackets [][]byte
+			var disposition receiveDatagramDisposition
+			var parseErr error
+			if fecCfg == nil {
+				packet, disposition, parseErr = s.classifyReceivedDatagram(wire)
+			} else {
+				packet, fecPackets, disposition, parseErr = s.classifyReceivedDatagramFEC(wire, fecCfg)
+			}
 			switch disposition {
 			case receiveDatagramFatal:
 				releaseOwnedReceivedDatagram(datagram)
 				releaseOwnedReceivedDatagrams(datagrams[index+1:])
-				if accepted != 0 {
-					sink(packets[:accepted])
+				for _, pkt := range fecPackets {
+					if accepted == len(packets) {
+						flush()
+					}
+					packets[accepted] = OwnedReceivedPacket{Buffer: pkt, Offset: 0, Length: len(pkt)}
+					accepted++
 				}
-				clear(packets[:accepted])
+				flush()
 				s.finish(fmt.Errorf("receive packet %d: %w", index, parseErr))
 				return
-			case receiveDatagramUnknown, receiveDatagramMalformed:
+			case receiveDatagramUnknown, receiveDatagramMalformed, receiveDatagramConsumed:
 				releaseOwnedReceivedDatagram(datagram)
 				continue
 			case receiveDatagramValid:
@@ -176,12 +234,12 @@ func (s *Session) RegisterOwnedPacketBatchSink(maxBatch int, sink func([]OwnedRe
 				if prefixBytes < 0 || !datagram.StripPrefix(prefixBytes) {
 					releaseOwnedReceivedDatagram(datagram)
 					releaseOwnedReceivedDatagrams(datagrams[index+1:])
-					if accepted != 0 {
-						sink(packets[:accepted])
-					}
-					clear(packets[:accepted])
+					flush()
 					s.finish(fmt.Errorf("receive packet %d: invalid owned packet bounds", index))
 					return
+				}
+				if accepted == len(packets) {
+					flush()
 				}
 				buffer, offset := rebaseOwnedReceivedPacket(*datagram)
 				packets[accepted] = OwnedReceivedPacket{
@@ -190,12 +248,18 @@ func (s *Session) RegisterOwnedPacketBatchSink(maxBatch int, sink func([]OwnedRe
 				}
 				*datagram = quic.OwnedReceivedDatagram{}
 				accepted++
+			case receiveDatagramFECPackets:
+				releaseOwnedReceivedDatagram(datagram)
+				for _, pkt := range fecPackets {
+					if accepted == len(packets) {
+						flush()
+					}
+					packets[accepted] = OwnedReceivedPacket{Buffer: pkt, Offset: 0, Length: len(pkt)}
+					accepted++
+				}
 			}
 		}
-		if accepted != 0 {
-			sink(packets[:accepted])
-		}
-		clear(packets[:accepted])
+		flush()
 	})
 	if err != nil {
 		s.release(s.recvDatagram)

@@ -42,7 +42,8 @@ type Metrics struct {
 }
 
 type packetQueueGaugeBinding struct {
-	queue *transport.PacketQueue
+	queue     *transport.PacketQueue
+	secondary *transport.PacketQueue
 }
 
 // packetQueueGauge binds metrics to one queue generation. Sampling validates
@@ -184,13 +185,17 @@ func newDatagramQueueGaugeSnapshot(packets, bytes, highWaterPackets, highWaterBy
 	}
 }
 
-func (g *packetQueueGauge) bind(queue *transport.PacketQueue) *packetQueueGaugeBinding {
+func (g *packetQueueGauge) bindWithSecondary(queue, secondary *transport.PacketQueue) *packetQueueGaugeBinding {
 	if g == nil || queue == nil {
 		return nil
 	}
-	binding := &packetQueueGaugeBinding{queue: queue}
+	binding := &packetQueueGaugeBinding{queue: queue, secondary: secondary}
 	g.current.Store(binding)
 	return binding
+}
+
+func (g *packetQueueGauge) bind(queue *transport.PacketQueue) *packetQueueGaugeBinding {
+	return g.bindWithSecondary(queue, nil)
 }
 
 func (g *packetQueueGauge) clear(binding *packetQueueGaugeBinding) {
@@ -216,8 +221,15 @@ func (g *packetQueueGauge) snapshot() (packets, bytes int64) {
 			return 0, 0
 		}
 		snapshot := binding.queue.Snapshot()
+		packets := int64(snapshot.Packets)
+		bytes := int64(snapshot.Bytes)
+		if binding.secondary != nil {
+			sec := binding.secondary.Snapshot()
+			packets += int64(sec.Packets)
+			bytes += int64(sec.Bytes)
+		}
 		if g.current.Load() == binding {
-			return int64(snapshot.Packets), int64(snapshot.Bytes)
+			return packets, bytes
 		}
 	}
 	// Continuous generation replacement is a lifecycle boundary. Prefer a
@@ -261,6 +273,12 @@ type PeerMetrics struct {
 	receiveFallbackCopyBytes atomic.Uint64
 	receiveLeaseOutstanding  atomic.Uint64
 	receiveLeaseHighWater    atomic.Uint64
+	fecShardsSent            atomic.Uint64
+	fecPacketsRecovered      atomic.Uint64
+	priorityPacketsSent      atomic.Uint64
+	priorityDuplicatesSent   atomic.Uint64
+	staleDrops               atomic.Uint64
+	ecnMarked                atomic.Uint64
 	quicDatagram             quicDatagramCounters
 	http3Datagram            http3DatagramCounters
 	connectIPDatagram        connectIPDatagramCounters
@@ -383,6 +401,12 @@ type PeerMetricsSnapshot struct {
 	ReceiveOwnedRejects      uint64
 	ReceiveFallbackCopies    uint64
 	ReceiveFallbackCopyBytes uint64
+	FECShardsSent            uint64
+	FECPacketsRecovered      uint64
+	PriorityPacketsSent      uint64
+	PriorityDuplicatesSent   uint64
+	StaleDrops               uint64
+	ECNMarked                uint64
 	QUICDatagram             QUICDatagramMetricsSnapshot
 	HTTP3Datagram            HTTP3DatagramMetricsSnapshot
 	CONNECTIPDatagram        CONNECTIPDatagramMetricsSnapshot
@@ -527,7 +551,7 @@ func (m *Metrics) peer(id transport.PeerID) *PeerMetrics {
 
 // bindDedicatedQueueGauge keeps the process-lifetime overflow bucket from
 // retaining any one peer's queue when overflow gauges aren't exported.
-func (m *Metrics) bindDedicatedQueueGauge(id transport.PeerID, peer *PeerMetrics, queue *transport.PacketQueue, gauge *packetQueueGauge) *packetQueueGaugeBinding {
+func (m *Metrics) bindDedicatedQueueGauge(id transport.PeerID, peer *PeerMetrics, queue, secondary *transport.PacketQueue, gauge *packetQueueGauge) *packetQueueGaugeBinding {
 	if m == nil || peer == nil || queue == nil || gauge == nil {
 		return nil
 	}
@@ -537,14 +561,21 @@ func (m *Metrics) bindDedicatedQueueGauge(id transport.PeerID, peer *PeerMetrics
 	if !dedicated {
 		return nil
 	}
-	return gauge.bind(queue)
+	return gauge.bindWithSecondary(queue, secondary)
 }
 
 func (m *Metrics) bindPeerTXQueue(id transport.PeerID, peer *PeerMetrics, queue *transport.PacketQueue) *packetQueueGaugeBinding {
 	if peer == nil {
 		return nil
 	}
-	return m.bindDedicatedQueueGauge(id, peer, queue, &peer.txQueue)
+	return m.bindDedicatedQueueGauge(id, peer, queue, nil, &peer.txQueue)
+}
+
+func (m *Metrics) bindPeerTXQueueWithPriority(id transport.PeerID, peer *PeerMetrics, queue, priority *transport.PacketQueue) *packetQueueGaugeBinding {
+	if peer == nil {
+		return nil
+	}
+	return m.bindDedicatedQueueGauge(id, peer, queue, priority, &peer.txQueue)
 }
 
 func (m *Metrics) bindReceivePool(pool *transport.PacketPool) {
@@ -557,7 +588,7 @@ func (m *Metrics) bindPeerRXQueue(id transport.PeerID, peer *PeerMetrics, queue 
 	if peer == nil {
 		return nil
 	}
-	return m.bindDedicatedQueueGauge(id, peer, queue, &peer.rxQueue)
+	return m.bindDedicatedQueueGauge(id, peer, queue, nil, &peer.rxQueue)
 }
 
 // bindPeerDatagramGauges excludes overflow peers so a process-lifetime
@@ -674,6 +705,12 @@ func (p *PeerMetrics) snapshot(id transport.PeerID) PeerMetricsSnapshot {
 		ReceiveOwnedRejects:      p.receiveOwnedRejects.Load(),
 		ReceiveFallbackCopies:    p.receiveFallbackCopies.Load(),
 		ReceiveFallbackCopyBytes: p.receiveFallbackCopyBytes.Load(),
+		FECShardsSent:            p.fecShardsSent.Load(),
+		FECPacketsRecovered:      p.fecPacketsRecovered.Load(),
+		PriorityPacketsSent:      p.priorityPacketsSent.Load(),
+		PriorityDuplicatesSent:   p.priorityDuplicatesSent.Load(),
+		StaleDrops:               p.staleDrops.Load(),
+		ECNMarked:                p.ecnMarked.Load(),
 		QUICDatagram:             quicDatagram,
 		HTTP3Datagram:            http3Datagram,
 		CONNECTIPDatagram:        p.connectIPDatagramCounterSnapshot(),
@@ -715,6 +752,12 @@ func (p *PeerMetrics) counterSnapshot() PeerMetricsSnapshot {
 		ReceiveOwnedRejects:      p.receiveOwnedRejects.Load(),
 		ReceiveFallbackCopies:    p.receiveFallbackCopies.Load(),
 		ReceiveFallbackCopyBytes: p.receiveFallbackCopyBytes.Load(),
+		FECShardsSent:            p.fecShardsSent.Load(),
+		FECPacketsRecovered:      p.fecPacketsRecovered.Load(),
+		PriorityPacketsSent:      p.priorityPacketsSent.Load(),
+		PriorityDuplicatesSent:   p.priorityDuplicatesSent.Load(),
+		StaleDrops:               p.staleDrops.Load(),
+		ECNMarked:                p.ecnMarked.Load(),
 		QUICDatagram:             quicDatagram,
 		HTTP3Datagram:            http3Datagram,
 		CONNECTIPDatagram:        p.connectIPDatagramCounterSnapshot(),
@@ -888,6 +931,12 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"receive_owned_rejects_total", peer.ReceiveOwnedRejects},
 		{"receive_fallback_copies_total", peer.ReceiveFallbackCopies},
 		{"receive_fallback_copy_bytes_total", peer.ReceiveFallbackCopyBytes},
+		{"fec_shards_sent_total", peer.FECShardsSent},
+		{"fec_packets_recovered_total", peer.FECPacketsRecovered},
+		{"priority_packets_sent_total", peer.PriorityPacketsSent},
+		{"priority_duplicates_sent_total", peer.PriorityDuplicatesSent},
+		{"stale_drops_total", peer.StaleDrops},
+		{"ecn_marked_total", peer.ECNMarked},
 		// DATAGRAM counter inventory. Keep this list explicit so additions can't
 		// accidentally acquire gauge naming or unbounded labels.
 		{"quic_datagram_send_submitted_total", peer.QUICDatagram.SendSubmitted},

@@ -143,10 +143,12 @@ func (r *managerRun) beginStop() {
 }
 
 type managedPeer struct {
-	id      transport.PeerID
-	queue   *transport.PacketQueue
-	metrics *PeerMetrics
-	markers *connectip.SessionMarkerSet
+	id            transport.PeerID
+	queue         *transport.PacketQueue
+	priorityQueue *transport.PacketQueue
+	sendWake      chan struct{}
+	metrics       *PeerMetrics
+	markers       *connectip.SessionMarkerSet
 
 	installMu        sync.Mutex
 	mu               sync.Mutex
@@ -166,6 +168,16 @@ type managedPeer struct {
 type peerSetupLease struct {
 	peer *managedPeer
 	once sync.Once
+}
+
+func (p *managedPeer) signalSend() {
+	if p == nil || p.sendWake == nil {
+		return
+	}
+	select {
+	case p.sendWake <- struct{}{}:
+	default:
+	}
 }
 
 func (p *managedPeer) tryAcquireSetup() *peerSetupLease {
@@ -676,7 +688,7 @@ func (m *Manager) sessionLimits(spec *runtimeConfig, device transport.DeviceConf
 		maxPacket = session.AbsoluteMaxPacketBytes
 	}
 	limits.MaxPacketBytes = maxPacket
-	limits.MaxDatagramBytes = maxPacket + 8 // Context ID plus pinned-fork probe margin.
+	limits.MaxDatagramBytes = maxPacket + 16 // Context ID, FEC header, and pinned-fork probe margin.
 	if limits.MaxDatagramBytes > session.AbsoluteMaxDatagramBytes {
 		limits.MaxDatagramBytes = session.AbsoluteMaxDatagramBytes
 	}
@@ -746,6 +758,11 @@ func (m *Manager) stopLocked() transport.PacketReleaseCallbacks {
 		result, releases := peer.queue.DrainDeferred()
 		callbacks.Append(releases.ReleaseDeferred())
 		m.recordTXQueueDrops(peer.metrics, result)
+		if peer.priorityQueue != nil {
+			prioResult, prioReleases := peer.priorityQueue.DrainDeferred()
+			callbacks.Append(prioReleases.ReleaseDeferred())
+			m.recordTXQueueDrops(peer.metrics, prioResult)
+		}
 	}
 	return callbacks
 }
@@ -762,52 +779,64 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 	if err != nil {
 		return err
 	}
+	priorityLimit := min(queueLimit, 1<<20)
+	priorityQueue, err := transport.NewPacketQueue(priorityLimit)
+	if err != nil {
+		queue.Close()
+		return err
+	}
+	closeQueues := func() {
+		queue.Close()
+		priorityQueue.Close()
+	}
 
 	m.opMu.Lock()
 	m.mu.Lock()
 	if m.closing || m.terminal {
 		m.mu.Unlock()
 		m.opMu.Unlock()
-		queue.Close()
+		closeQueues()
 		return transport.ErrClosed
 	}
 	if _, exists := m.peers[id]; exists {
 		m.mu.Unlock()
 		m.opMu.Unlock()
-		queue.Close()
+		closeQueues()
 		return transport.ErrPeerExists
 	}
 	spec, exists := m.spec.peers[id]
 	if !exists {
 		m.mu.Unlock()
 		m.opMu.Unlock()
-		queue.Close()
+		closeQueues()
 		return ErrPeerNotInCatalog
 	}
 	if peerConfig.TxQueueBytes != spec.QueueBytes() {
 		m.mu.Unlock()
 		m.opMu.Unlock()
-		queue.Close()
+		closeQueues()
 		return ErrPeerQueueMismatch
 	}
 	markers, markerErr := connectip.NewSessionMarkerSet(m.sessionMarkerLimit())
 	if markerErr != nil {
 		m.mu.Unlock()
 		m.opMu.Unlock()
-		queue.Close()
+		closeQueues()
 		return markerErr
 	}
 	peerMetrics := m.metrics.peer(id)
 	peer := &managedPeer{
-		id:      id,
-		queue:   queue,
-		metrics: peerMetrics,
-		markers: markers,
-		config:  peerConfig,
-		spec:    spec,
-		setup:   make(chan struct{}, 1),
+		id:            id,
+		queue:         queue,
+		priorityQueue: priorityQueue,
+		sendWake:      make(chan struct{}, 1),
+		metrics:       peerMetrics,
+		markers:       markers,
+		config:        peerConfig,
+		spec:          spec,
+		setup:         make(chan struct{}, 1),
 	}
-	m.metrics.bindPeerTXQueue(id, peerMetrics, queue)
+	m.metrics.bindPeerTXQueueWithPriority(id, peerMetrics, queue, priorityQueue)
 	peer.lifetime, peer.lifetimeCancel = context.WithCancel(context.Background())
 	m.peers[id] = peer
 	run := m.run
@@ -876,6 +905,13 @@ func (m *Manager) UpdatePeer(id transport.PeerID, peerConfig transport.PeerConfi
 		return err
 	}
 	callbacks := releases.ReleaseDeferred()
+	if peer.priorityQueue != nil {
+		prioResult, prioReleases, prioErr := peer.priorityQueue.SetMaxBytesDeferred(min(queueLimit, 1<<20))
+		if prioErr == nil {
+			callbacks.Append(prioReleases.ReleaseDeferred())
+			m.recordTXQueueDrops(peer.metrics, prioResult)
+		}
+	}
 	peer.mu.Lock()
 	peer.config = peerConfig
 	peer.spec = spec
@@ -927,6 +963,12 @@ func (m *Manager) RemovePeer(id transport.PeerID) error {
 	result, releases := peer.queue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXQueueDrops(peer.metrics, result)
+	if peer.priorityQueue != nil {
+		prioResult, prioReleases := peer.priorityQueue.CloseDeferred()
+		callbacks.Append(prioReleases.ReleaseDeferred())
+		m.recordTXQueueDrops(peer.metrics, prioResult)
+	}
+	peer.signalSend()
 	m.metrics.RetirePeer(id)
 	m.opMu.Unlock()
 	m.submitCallbacks(callbacks)
@@ -983,9 +1025,17 @@ func (m *Manager) Send(id transport.PeerID, identity transport.SendIdentity, pac
 	}
 	epoch := m.run.epoch
 	epoch.inFlight.Add(1)
-	result, releases := peer.queue.EnqueueDeferred(packet)
+	packet.SetEnqueuedAt(m.options.Clock())
+	targetQueue := peer.queue
+	if peer.priorityQueue != nil && classifyL3Packet(packet.Bytes()) != l3ClassBulk {
+		targetQueue = peer.priorityQueue
+	}
+	result, releases := targetQueue.EnqueueDeferred(packet)
 	callbacks := releases.ReleaseDeferred()
 	m.recordTXQueueDrops(peer.metrics, result)
+	if result.Accepted {
+		peer.signalSend()
+	}
 	epoch.inFlight.Done()
 	m.mu.Unlock()
 	m.submitCallbacks(callbacks)
@@ -1056,9 +1106,63 @@ func (m *Manager) SendBatch(id transport.PeerID, identity transport.SendIdentity
 
 	epoch := m.run.epoch
 	epoch.inFlight.Add(1)
-	queueResult, releases := peer.queue.EnqueueBatchDeferred(packets)
-	callbacks := releases.ReleaseDeferred()
+	now := m.options.Clock()
+	hasPriority := false
+	if peer.priorityQueue != nil {
+		for _, packet := range packets {
+			if packet != nil && !packet.Released() {
+				packet.SetEnqueuedAt(now)
+				if !hasPriority && classifyL3Packet(packet.Bytes()) != l3ClassBulk {
+					hasPriority = true
+				}
+			}
+		}
+	} else {
+		for _, packet := range packets {
+			if packet != nil && !packet.Released() {
+				packet.SetEnqueuedAt(now)
+			}
+		}
+	}
+	var queueResult transport.BatchEnqueueResult
+	var callbacks transport.PacketReleaseCallbacks
+	if !hasPriority {
+		var releases transport.PacketReleases
+		queueResult, releases = peer.queue.EnqueueBatchDeferred(packets)
+		callbacks = releases.ReleaseDeferred()
+	} else {
+		var prioArr [transport.MaxTUNBatchSize]*transport.Packet
+		var bulkArr [transport.MaxTUNBatchSize]*transport.Packet
+		var prioSlice, bulkSlice []*transport.Packet
+		if len(packets) <= len(prioArr) {
+			prioSlice = prioArr[:0]
+			bulkSlice = bulkArr[:0]
+		} else {
+			prioSlice = make([]*transport.Packet, 0, len(packets))
+			bulkSlice = make([]*transport.Packet, 0, len(packets))
+		}
+		for _, packet := range packets {
+			if packet != nil && !packet.Released() && classifyL3Packet(packet.Bytes()) != l3ClassBulk {
+				prioSlice = append(prioSlice, packet)
+			} else {
+				bulkSlice = append(bulkSlice, packet)
+			}
+		}
+		if len(prioSlice) > 0 {
+			pr, pRel := peer.priorityQueue.EnqueueBatchDeferred(prioSlice)
+			mergeBatchEnqueueResult(&queueResult, pr)
+			callbacks.Append(pRel.ReleaseDeferred())
+		}
+		if len(bulkSlice) > 0 {
+			br, bRel := peer.queue.EnqueueBatchDeferred(bulkSlice)
+			mergeBatchEnqueueResult(&queueResult, br)
+			callbacks.Append(bRel.ReleaseDeferred())
+		}
+	}
 	m.recordTXBatchQueueDrops(peer.metrics, queueResult)
+	if queueResult.AcceptedPackets != 0 {
+		peer.signalSend()
+	}
 	epoch.inFlight.Done()
 	m.mu.Unlock()
 	m.submitCallbacks(callbacks)
@@ -1081,6 +1185,23 @@ func (m *Manager) SendBatch(id transport.PeerID, identity transport.SendIdentity
 		result.Status = transport.SendDroppedQueueFull
 	}
 	return result
+}
+
+func mergeBatchEnqueueResult(dst *transport.BatchEnqueueResult, src transport.BatchEnqueueResult) {
+	dst.AcceptedPackets += src.AcceptedPackets
+	dst.NilPackets += src.NilPackets
+	dst.Dropped.Packets += src.Dropped.Packets
+	dst.Dropped.Bytes += src.Dropped.Bytes
+	dst.Oldest.Packets += src.Oldest.Packets
+	dst.Oldest.Bytes += src.Oldest.Bytes
+	dst.Tail.Packets += src.Tail.Packets
+	dst.Tail.Bytes += src.Tail.Bytes
+	dst.PacketTooLarge.Packets += src.PacketTooLarge.Packets
+	dst.PacketTooLarge.Bytes += src.PacketTooLarge.Bytes
+	dst.Closed.Packets += src.Closed.Packets
+	dst.Closed.Bytes += src.Closed.Bytes
+	dst.AlreadyReleased.Packets += src.AlreadyReleased.Packets
+	dst.AlreadyReleased.Bytes += src.AlreadyReleased.Bytes
 }
 
 func releaseBatchDeferred(packets []*transport.Packet) (callbacks transport.PacketReleaseCallbacks, droppedPackets, droppedBytes int) {
@@ -1333,6 +1454,11 @@ func (m *Manager) closeStructural() error {
 		}
 		_, releases := peer.queue.CloseDeferred()
 		callbacks.Append(releases.ReleaseDeferred())
+		if peer.priorityQueue != nil {
+			_, prioReleases := peer.priorityQueue.CloseDeferred()
+			callbacks.Append(prioReleases.ReleaseDeferred())
+		}
+		peer.signalSend()
 		m.metrics.RetirePeer(peer.id)
 	}
 	m.opMu.Unlock()

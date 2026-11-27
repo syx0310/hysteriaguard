@@ -28,6 +28,7 @@ type Authentication struct {
 	PeerID           connectip.PeerID
 	ReceiveBandwidth connectip.BandwidthResponse
 	Padding          string
+	FEC              string
 }
 
 // ServerConfig controls one HTTP/3 CONNECT-IP listener. Transport and its
@@ -398,6 +399,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		ReceiveBandwidth: authentication.ReceiveBandwidth,
 		SessionMarker:    marker,
 		Padding:          authentication.Padding,
+		FEC:              authentication.FEC,
 	}
 	headers, err := connectip.BuildSuccessResponseHeaders(authResponse, s.config.Version, s.limits.Metadata)
 	if err != nil {

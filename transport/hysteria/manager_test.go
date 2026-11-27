@@ -522,7 +522,7 @@ func TestManagerSessionLimitsTrackDeviceCeiling(t *testing.T) {
 		wantPacket   int
 		wantDatagram int
 	}{
-		{device: 1280, wantPacket: 1280, wantDatagram: 1288},
+		{device: 1280, wantPacket: 1280, wantDatagram: 1296},
 		{device: transport.MaxInnerPacketSize, wantPacket: session.AbsoluteMaxPacketBytes, wantDatagram: session.AbsoluteMaxDatagramBytes},
 	} {
 		limits, err := manager.sessionLimits(manager.spec, transport.DeviceConfig{MaxInnerPacketSize: test.device})

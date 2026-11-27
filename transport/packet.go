@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var (
@@ -26,6 +27,7 @@ type Packet struct {
 	offset        int
 	size          int
 	accountedSize int
+	enqueuedAt    time.Time
 	pool          *PacketPool
 	pooledBuffer  *[]byte
 	reclaim       func()
@@ -137,6 +139,22 @@ func (p *Packet) Headroom() int {
 		return 0
 	}
 	return p.offset
+}
+
+// SetEnqueuedAt records when the packet entered the transport TX queue for AQM
+// sojourn-time tracking.
+func (p *Packet) SetEnqueuedAt(at time.Time) {
+	if p != nil {
+		p.enqueuedAt = at
+	}
+}
+
+// EnqueuedAt returns the recorded TX enqueue time, or zero if unset.
+func (p *Packet) EnqueuedAt() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	return p.enqueuedAt
 }
 
 // Truncate reduces the visible packet size. It must only be called by the

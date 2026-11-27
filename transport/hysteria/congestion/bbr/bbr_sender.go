@@ -30,11 +30,13 @@ import (
 //
 
 const (
-	minBps = 65536 // 64 KB/s
+	minBps        = 65536   // 64 KB/s hard floor when congested
+	minHealthyBps = 1048576 // 1 MB/s floor when no standing queue (prevents reverse-ACK starvation)
 
 	invalidPacketNumber            = -1
 	initialCongestionWindowPackets = 32
 	minCongestionWindowPackets     = 4
+	minHealthyWindowPackets        = 32
 
 	// Constants based on TCP defaults.
 	// The minimum CWND to ensure delayed acks don't reduce bandwidth measurements.
@@ -43,6 +45,12 @@ const (
 	defaultHighGain = 2.885
 	// The newly derived CWND gain for STARTUP, 2.
 	derivedHighCWNDGain = 2.0
+
+	bbrAckRateSlots       = 5
+	bbrAckRateMinSamples  = 40
+	bbrMinCompensatedAck  = 0.75
+	bbrStartupSevereLoss  = 0.35
+	bbrObsoleteMarginPkts = 64
 
 	debugEnv = "HYSTERIA_BBR_DEBUG"
 )
@@ -59,7 +67,7 @@ const (
 	// The time after which the current min_rtt value expires.
 	minRttExpiry = 10 * time.Second
 	// The minimum time the connection can spend in PROBE_RTT mode.
-	probeRttTime = 200 * time.Millisecond
+	probeRttTime = 100 * time.Millisecond
 	// If the bandwidth does not increase by the factor of |kStartupGrowthTarget|
 	// within |kRoundTripsWithoutGrowthBeforeExitingStartup| rounds, the connection
 	// will exit the STARTUP mode.
@@ -318,7 +326,17 @@ type bbrSender struct {
 	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
 	bytesInFlight congestion.ByteCount
 
+	// Rolling 5-second ACK-rate window for queue-gated random-loss tolerance.
+	ackRateSlots [bbrAckRateSlots]bbrAckSlot
+	ackRate      float64
+
 	debug bool
+}
+
+type bbrAckSlot struct {
+	timestamp int64
+	acked     uint64
+	lost      uint64
 }
 
 // Sender is the complete Hysteria BBRv1 sender adapted to apernet/quic-go's
@@ -376,6 +394,7 @@ func newBbrSender(
 		cwndToCalculateMinPacingRate:                     initialCongestionWindow,
 		maxCongestionWindowWithNetworkParametersAdjusted: initialMaxCongestionWindow,
 		maxDatagramSize: initialMaxDatagramSize,
+		ackRate:         1.0,
 		debug:           debug,
 	}
 	b.pacer = common.NewPacer(b.bandwidthForPacer)
@@ -505,11 +524,11 @@ func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
 
 // SetMaxDatagramSize implements the SendAlgorithm interface.
 func (b *bbrSender) SetMaxDatagramSize(s congestion.ByteCount) {
+	if s <= 0 {
+		return
+	}
 	if b.debug {
 		b.debugPrint("Max Datagram Size: %d", s)
-	}
-	if s < b.maxDatagramSize {
-		panic(fmt.Sprintf("congestion BUG: decreased max datagram size from %d to %d", b.maxDatagramSize, s))
 	}
 	oldMinCongestionWindow := b.minCongestionWindow
 	oldInitialCongestionWindow := b.initialCongestionWindow
@@ -614,9 +633,12 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 		b.bytesLostInRound += bytesLost
 	}
 
+	// Update rolling ACK-rate estimate for queue-gated random-loss tolerance.
+	b.recordAckLossSample(eventTime, uint64(len(ackedPackets)), uint64(len(lostPackets)))
+
 	// Handle logic specific to PROBE_BW mode.
 	if b.mode == bbrModeProbeBw {
-		b.updateGainCyclePhase(eventTime, priorInFlight, len(lostPackets) != 0)
+		b.updateGainCyclePhase(eventTime, priorInFlight, len(lostPackets) != 0 && b.hasStandingQueue())
 	}
 
 	// Handle logic specific to STARTUP and DRAIN modes.
@@ -638,19 +660,23 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	b.calculateCongestionWindow(bytesAcked, excessAcked)
 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
 
-	// Cleanup internal state.
-	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-	// The "least unacked" should actually be FirstOutstanding, but since we are not passing
-	// that through OnCongestionEventEx, we will only do an estimate using acked/lost packets
-	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
-	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
+	// Cleanup internal state with a safe reordering/loss retention margin so
+	// out-of-order or lossy paths do not prematurely evict active bandwidth samples.
 	var leastUnacked congestion.PacketNumber
 	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
+		first := ackedPackets[0].PacketNumber
+		if first > bbrObsoleteMarginPkts {
+			leastUnacked = first - bbrObsoleteMarginPkts
+		}
 	} else {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
+		first := lostPackets[0].PacketNumber
+		if first > bbrObsoleteMarginPkts {
+			leastUnacked = first - bbrObsoleteMarginPkts
+		}
 	}
-	b.sampler.RemoveObsoletePackets(leastUnacked)
+	if leastUnacked > 0 {
+		b.sampler.RemoveObsoletePackets(leastUnacked)
+	}
 
 	if isRoundStart {
 		b.numLossEventsInRound = 0
@@ -689,11 +715,14 @@ func (b *bbrSender) bandwidthForPacer() congestion.ByteCount {
 		bpsValue = math.MaxInt64
 	}
 	bps := congestion.ByteCount(bpsValue)
-	if bps < minBps {
-		// We need to make sure that the bandwidth value for pacer is never zero,
-		// otherwise it will go into an edge case where HasPacingBudget = false
-		// but TimeUntilSend is before, causing the quic-go send loop to go crazy and get stuck.
-		return minBps
+	floor := congestion.ByteCount(minBps)
+	if !b.hasStandingQueue() {
+		floor = minHealthyBps
+	}
+	if bps < floor {
+		// Keep pacer bandwidth non-zero and generous enough for asymmetric
+		// reverse TCP ACK traffic when the path has no standing queue.
+		return floor
 	}
 	return bps
 }
@@ -728,9 +757,9 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
 	return max(congestionWindow, b.minCongestionWindow)
 }
 
-// The target congestion window during PROBE_RTT.
+// The target congestion window during PROBE_RTT (BBRv2/v3 0.5x BDP floor).
 func (b *bbrSender) probeRttCongestionWindow() congestion.ByteCount {
-	return b.minCongestionWindow
+	return max(b.minCongestionWindow, b.getTargetCongestionWindow(0.5))
 }
 
 func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
@@ -969,6 +998,12 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 
 	targetRate := Bandwidth(saturatingScale(uint64(b.bandwidthEstimate()), b.pacingGain, math.MaxUint64))
 	if b.isAtFullBandwidth {
+		// Prevent the BBRv1 random-loss spiral (delivered = (1-p)*sendRate)
+		// by gently compensating pacing when loss occurs without a standing queue.
+		if !b.hasStandingQueue() && b.ackRate > 0 && b.ackRate < 0.995 {
+			comp := 1.0 / max(bbrMinCompensatedAck, b.ackRate)
+			targetRate = Bandwidth(saturatingScale(uint64(targetRate), comp, math.MaxUint64))
+		}
 		b.pacingRate = targetRate
 		return
 	}
@@ -1030,7 +1065,11 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
 	}
 
 	// Enforce the limits on the congestion window.
-	b.congestionWindow = max(b.congestionWindow, b.minCongestionWindow)
+	minWindow := b.minCongestionWindow
+	if !b.hasStandingQueue() {
+		minWindow = max(minWindow, minHealthyWindowPackets*b.maxDatagramSize)
+	}
+	b.congestionWindow = max(b.congestionWindow, minWindow)
 	b.congestionWindow = min(b.congestionWindow, b.maxCongestionWindow)
 }
 
@@ -1044,6 +1083,9 @@ func (b *bbrSender) calculateRecoveryWindow(bytesAcked, bytesLost congestion.Byt
 	if b.recoveryWindow == 0 {
 		b.recoveryWindow = b.bytesInFlight + bytesAcked
 		b.recoveryWindow = max(b.minCongestionWindow, b.recoveryWindow)
+		if !b.hasStandingQueue() {
+			b.recoveryWindow = max(b.recoveryWindow, b.getTargetCongestionWindow(1.5))
+		}
 		return
 	}
 
@@ -1063,6 +1105,11 @@ func (b *bbrSender) calculateRecoveryWindow(bytesAcked, bytesLost congestion.Byt
 
 	// Always allow sending at least |bytes_acked| in response.
 	b.recoveryWindow = max(b.recoveryWindow, b.bytesInFlight+bytesAcked)
+	// When loss occurs without a standing queue (random link loss), do not let
+	// recovery clamp CWND below BDP.
+	if !b.hasStandingQueue() {
+		b.recoveryWindow = max(b.recoveryWindow, b.getTargetCongestionWindow(1.5))
+	}
 	b.recoveryWindow = max(b.minCongestionWindow, b.recoveryWindow)
 }
 
@@ -1075,13 +1122,62 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 	inflightAtSend := lastPacketSendState.bytesInFlight
 
 	if inflightAtSend > 0 && b.bytesLostInRound > 0 {
-		lossThreshold := congestion.ByteCount(saturatingScale(uint64(inflightAtSend), quicBbr2DefaultLossThreshold, math.MaxInt64))
+		// Random link loss without queue growth must not prematurely terminate
+		// STARTUP; only exit on queueing loss (>2%) or severe collapse (>35%).
+		threshold := bbrStartupSevereLoss
+		if b.hasStandingQueue() {
+			threshold = quicBbr2DefaultLossThreshold
+		}
+		lossThreshold := congestion.ByteCount(saturatingScale(uint64(inflightAtSend), threshold, math.MaxInt64))
 		if b.bytesLostInRound > lossThreshold {
 			return true
 		}
 		return false
 	}
 	return false
+}
+
+func (b *bbrSender) hasStandingQueue() bool {
+	if b.rttStats == nil || b.minRtt <= 0 {
+		return false
+	}
+	smoothed := b.rttStats.SmoothedRTT()
+	if smoothed <= b.minRtt {
+		return false
+	}
+	return smoothed-b.minRtt >= max(5*time.Millisecond, b.minRtt/4)
+}
+
+func (b *bbrSender) recordAckLossSample(eventTime monotime.Time, acked, lost uint64) {
+	ts := int64(time.Duration(eventTime) / time.Second)
+	slot := ts % bbrAckRateSlots
+	if slot < 0 {
+		slot += bbrAckRateSlots
+	}
+	if b.ackRateSlots[slot].timestamp == ts {
+		b.ackRateSlots[slot].acked += acked
+		b.ackRateSlots[slot].lost += lost
+	} else {
+		b.ackRateSlots[slot] = bbrAckSlot{timestamp: ts, acked: acked, lost: lost}
+	}
+	minTS := ts - bbrAckRateSlots
+	var totalAck, totalLost uint64
+	for _, s := range b.ackRateSlots {
+		if s.timestamp < minTS {
+			continue
+		}
+		totalAck += s.acked
+		totalLost += s.lost
+	}
+	if totalAck+totalLost < bbrAckRateMinSamples {
+		b.ackRate = 1.0
+		return
+	}
+	rate := float64(totalAck) / float64(totalAck+totalLost)
+	if rate < bbrMinCompensatedAck {
+		rate = bbrMinCompensatedAck
+	}
+	b.ackRate = rate
 }
 
 func (b *bbrSender) debugPrint(format string, a ...any) {

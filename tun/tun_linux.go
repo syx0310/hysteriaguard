@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -628,8 +629,19 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		unix.Close(tun.netlinkSock)
 		return nil, err
 	}
+	enableAcceptLocal(name)
 
 	return tun, nil
+}
+
+// enableAcceptLocal allows the Linux kernel to accept locally-synthesized
+// ICMPv4 Packet Too Big messages injected back into this TUN device when the
+// configured interface MTU exceeds the dynamically discovered QUIC inner MTU.
+func enableAcceptLocal(ifName string) {
+	if ifName == "" || strings.Contains(ifName, "/") || strings.Contains(ifName, "..") || strings.ContainsRune(ifName, 0) {
+		return
+	}
+	_ = os.WriteFile("/proc/sys/net/ipv4/conf/"+ifName+"/accept_local", []byte("1\n"), 0o644)
 }
 
 // CreateUnmonitoredTUNFromFD creates a Device from the provided file

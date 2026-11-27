@@ -25,12 +25,15 @@ const (
 	HeaderCCRX            = "HysteriaGuard-CC-RX"
 	HeaderSession         = "HysteriaGuard-Session"
 	HeaderPadding         = "HysteriaGuard-Padding"
+	HeaderFEC             = "HysteriaGuard-FEC"
+	FECProtocolRSv1       = "rs-v1"
 )
 
 const (
 	peerIDLength          = 32
 	minSessionMarkerBytes = 16
 	maxSessionMarkerBytes = 64
+	maxFECValueBytes      = 64
 
 	// DefaultSessionReplayTTL bounds how long a successful session marker is
 	// remembered when callers don't configure an application-specific window.
@@ -91,6 +94,7 @@ type AuthRequest struct {
 	Auth             string
 	ReceiveBandwidth uint64
 	Padding          string
+	FEC              string
 }
 
 func ParseRequestMetadata(m RequestMetadata, expected RequestExpectation) (AuthRequest, error) {
@@ -151,7 +155,14 @@ func ParseRequestMetadata(m RequestMetadata, expected RequestExpectation) (AuthR
 	if len(padding) > expected.Limits.MaxPaddingBytes {
 		return AuthRequest{}, fmt.Errorf("%w: padding header is too large", ErrLimitExceeded)
 	}
-	return AuthRequest{PeerID: peerID, Auth: auth, ReceiveBandwidth: rx, Padding: padding}, nil
+	fecProto, err := singletonHeader(m.Header, HeaderFEC, false)
+	if err != nil {
+		return AuthRequest{}, err
+	}
+	if len(fecProto) > maxFECValueBytes {
+		return AuthRequest{}, fmt.Errorf("%w: FEC header is too large", ErrLimitExceeded)
+	}
+	return AuthRequest{PeerID: peerID, Auth: auth, ReceiveBandwidth: rx, Padding: padding, FEC: fecProto}, nil
 }
 
 func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits) (http.Header, error) {
@@ -161,7 +172,7 @@ func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits)
 	if err := limits.Validate(); err != nil {
 		return nil, err
 	}
-	if len(req.Auth) > limits.MaxAuthBytes || len(req.Padding) > limits.MaxPaddingBytes {
+	if len(req.Auth) > limits.MaxAuthBytes || len(req.Padding) > limits.MaxPaddingBytes || len(req.FEC) > maxFECValueBytes {
 		return nil, fmt.Errorf("%w: request header exceeds configured limit", ErrLimitExceeded)
 	}
 	h := make(http.Header)
@@ -175,6 +186,9 @@ func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits)
 	if req.Padding != "" {
 		h.Set(HeaderPadding, req.Padding)
 	}
+	if req.FEC != "" {
+		h.Set(HeaderFEC, req.FEC)
+	}
 	return h, nil
 }
 
@@ -187,6 +201,7 @@ type AuthResponse struct {
 	ReceiveBandwidth BandwidthResponse
 	SessionMarker    string
 	Padding          string
+	FEC              string
 }
 
 type SessionMarkerClaimer interface {
@@ -237,11 +252,18 @@ func ValidateSuccessResponse(m ResponseMetadata, expectedVersion string, limits 
 	if len(padding) > limits.MaxPaddingBytes {
 		return AuthResponse{}, fmt.Errorf("%w: padding header is too large", ErrLimitExceeded)
 	}
+	fecProto, err := singletonHeader(m.Header, HeaderFEC, false)
+	if err != nil {
+		return AuthResponse{}, err
+	}
+	if len(fecProto) > maxFECValueBytes {
+		return AuthResponse{}, fmt.Errorf("%w: FEC header is too large", ErrLimitExceeded)
+	}
 	// Claim only after every other success predicate has passed.
 	if err := sessions.ClaimSessionMarker(marker); err != nil {
 		return AuthResponse{}, err
 	}
-	return AuthResponse{ReceiveBandwidth: rx, SessionMarker: marker, Padding: padding}, nil
+	return AuthResponse{ReceiveBandwidth: rx, SessionMarker: marker, Padding: padding, FEC: fecProto}, nil
 }
 
 // Capsule streams have no separately delimited HTTP message content. Reject
@@ -270,6 +292,9 @@ func BuildSuccessResponseHeaders(resp AuthResponse, version string, limits Metad
 	if len(resp.Padding) > limits.MaxPaddingBytes {
 		return nil, fmt.Errorf("%w: padding header is too large", ErrLimitExceeded)
 	}
+	if len(resp.FEC) > maxFECValueBytes {
+		return nil, fmt.Errorf("%w: FEC header is too large", ErrLimitExceeded)
+	}
 	rx, err := FormatResponseBandwidth(resp.ReceiveBandwidth)
 	if err != nil {
 		return nil, err
@@ -281,6 +306,9 @@ func BuildSuccessResponseHeaders(resp AuthResponse, version string, limits Metad
 	h.Set(HeaderSession, resp.SessionMarker)
 	if resp.Padding != "" {
 		h.Set(HeaderPadding, resp.Padding)
+	}
+	if resp.FEC != "" {
+		h.Set(HeaderFEC, resp.FEC)
 	}
 	return h, nil
 }

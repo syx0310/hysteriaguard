@@ -5,11 +5,21 @@ package session
 import (
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"golang.zx2c4.com/wireguard/transport/hysteria/fec"
 )
 
 const maxConsecutiveMalformedIPPackets = 32
+
+type fecReceiveConfig struct {
+	decoder        *fec.Decoder
+	clock          func() time.Time
+	onFeedback     func(fec.Feedback)
+	onSendFeedback func([]byte)
+	onRecovered    func(int)
+}
 
 type receiveDatagramDisposition uint8
 
@@ -18,6 +28,8 @@ const (
 	receiveDatagramUnknown
 	receiveDatagramMalformed
 	receiveDatagramFatal
+	receiveDatagramConsumed
+	receiveDatagramFECPackets
 )
 
 // CONNECTIPDatagramStats reports authenticated CONNECT-IP payload validation.
@@ -63,6 +75,91 @@ func (s *Session) classifyReceivedDatagram(wire []byte) ([]byte, receiveDatagram
 	}
 
 	packet := datagram.Payload
+	disp, err := s.validateIPPacket(packet)
+	if disp != receiveDatagramValid {
+		return nil, disp, err
+	}
+	return packet, receiveDatagramValid, nil
+}
+
+func (s *Session) classifyReceivedDatagramFEC(wire []byte, cfg *fecReceiveConfig) ([]byte, [][]byte, receiveDatagramDisposition, error) {
+	if len(wire) > s.limits.MaxDatagramBytes {
+		err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
+		s.recordProtocolViolationClose()
+		return nil, nil, receiveDatagramFatal, err
+	}
+	datagram, err := connectip.ParseDatagram(wire, s.limits.MaxDatagramBytes)
+	if err != nil {
+		s.recordProtocolViolationClose()
+		return nil, nil, receiveDatagramFatal, err
+	}
+	if datagram.ContextID == connectip.IPContextID {
+		packet := datagram.Payload
+		disp, valErr := s.validateIPPacket(packet)
+		if disp != receiveDatagramValid {
+			return nil, nil, disp, valErr
+		}
+		return packet, nil, receiveDatagramValid, nil
+	}
+	if cfg == nil || cfg.decoder == nil || !fec.IsFECContextID(datagram.ContextID) {
+		s.receiveCounters.unknownContextDrops.Add(1)
+		s.receiveCounters.unknownContextDropBytes.Add(uint64(len(datagram.Payload)))
+		return nil, nil, receiveDatagramUnknown, nil
+	}
+	if datagram.ContextID == fec.ContextIDFeedback {
+		fb, fbErr := fec.ParseFeedbackPayload(datagram.Payload)
+		if fbErr != nil {
+			disp, malErr := s.recordMalformedPacket(len(datagram.Payload), fbErr)
+			return nil, nil, disp, malErr
+		}
+		if cfg.onFeedback != nil {
+			cfg.onFeedback(fb)
+		}
+		return nil, nil, receiveDatagramConsumed, nil
+	}
+	now := time.Now()
+	if cfg.clock != nil {
+		now = cfg.clock()
+	}
+	var res fec.DecodeResult
+	if datagram.ContextID == fec.ContextIDData {
+		res, err = cfg.decoder.HandleData(now, datagram.Payload)
+	} else {
+		res, err = cfg.decoder.HandleParity(now, datagram.Payload)
+	}
+	if err != nil {
+		disp, malErr := s.recordMalformedPacket(len(datagram.Payload), err)
+		return nil, nil, disp, malErr
+	}
+	if res.Recovered > 0 && cfg.onRecovered != nil {
+		cfg.onRecovered(res.Recovered)
+	}
+	if len(res.Feedback) > 0 && cfg.onSendFeedback != nil {
+		for _, fb := range res.Feedback {
+			cfg.onSendFeedback(fec.MarshalFeedbackDatagram(fb))
+		}
+	}
+	if len(res.Packets) == 0 {
+		return nil, nil, receiveDatagramConsumed, nil
+	}
+	valid := make([][]byte, 0, len(res.Packets))
+	for _, ipPkt := range res.Packets {
+		disp, valErr := s.validateIPPacket(ipPkt)
+		switch disp {
+		case receiveDatagramFatal:
+			return nil, valid, receiveDatagramFatal, valErr
+		case receiveDatagramValid:
+			valid = append(valid, ipPkt)
+		}
+	}
+	if len(valid) == 0 {
+		return nil, nil, receiveDatagramMalformed, nil
+	}
+	return nil, valid, receiveDatagramFECPackets, nil
+}
+
+func (s *Session) validateIPPacket(packet []byte) (receiveDatagramDisposition, error) {
+	var err error
 	if len(packet) > s.limits.MaxPacketBytes {
 		err = fmt.Errorf("%w: IP packet is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(packet), s.limits.MaxPacketBytes)
 	} else {
@@ -72,21 +169,25 @@ func (s *Session) classifyReceivedDatagram(wire []byte) ([]byte, receiveDatagram
 		})
 	}
 	if err != nil {
-		s.receiveCounters.malformedPacketDrops.Add(1)
-		s.receiveCounters.malformedPacketDropBytes.Add(uint64(len(packet)))
-		s.receiveCounters.consecutiveMalformed++
-		streak := s.receiveCounters.consecutiveMalformed
-		if streak >= maxConsecutiveMalformedIPPackets {
-			if !s.receiveCounters.abuseClosed {
-				s.receiveCounters.abuseClosed = true
-				s.receiveCounters.malformedPacketAbuseCloses.Add(1)
-			}
-			return nil, receiveDatagramFatal, fmt.Errorf("malformed IP packet abuse threshold reached after %d consecutive drops: %w", streak, err)
-		}
-		return nil, receiveDatagramMalformed, err
+		return s.recordMalformedPacket(len(packet), err)
 	}
 	s.receiveCounters.consecutiveMalformed = 0
-	return packet, receiveDatagramValid, nil
+	return receiveDatagramValid, nil
+}
+
+func (s *Session) recordMalformedPacket(payloadBytes int, err error) (receiveDatagramDisposition, error) {
+	s.receiveCounters.malformedPacketDrops.Add(1)
+	s.receiveCounters.malformedPacketDropBytes.Add(uint64(payloadBytes))
+	s.receiveCounters.consecutiveMalformed++
+	streak := s.receiveCounters.consecutiveMalformed
+	if streak >= maxConsecutiveMalformedIPPackets {
+		if !s.receiveCounters.abuseClosed {
+			s.receiveCounters.abuseClosed = true
+			s.receiveCounters.malformedPacketAbuseCloses.Add(1)
+		}
+		return receiveDatagramFatal, fmt.Errorf("malformed IP packet abuse threshold reached after %d consecutive drops: %w", streak, err)
+	}
+	return receiveDatagramMalformed, err
 }
 
 func (s *Session) recordProtocolViolationClose() {

@@ -235,6 +235,7 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 			PeerID:           connectip.PeerID(run.spec.interface_.PeerID()),
 			Auth:             auth,
 			ReceiveBandwidth: spec.MaxRx(),
+			FEC:              connectip.FECProtocolRSv1,
 		},
 		SessionMarkers: peer.markers,
 	}
