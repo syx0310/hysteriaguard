@@ -538,17 +538,20 @@ func (m *Manager) ReloadConfig(resolved *config.ResolvedConfig) error {
 		return nil
 	}
 	if m.running {
-		// A dial-only run can apply keepalive to its next connection. Other
-		// changes, including a listening socket's QUIC config, go through
-		// the daemon's transactional Down/ReloadConfig/Up lifecycle.
-		if runtimeHasAcceptPeers(m.spec) || !m.spec.resolved.EqualExceptKeepAlive(prepared.resolved) {
+		// Keepalives belong to dial peers. Listener QUIC configurations stay
+		// independent of these changes, including in mixed-role runs.
+		if !m.spec.resolved.EqualExceptKeepAlive(prepared.resolved) {
 			return ErrManagerRunning
 		}
 		m.spec = prepared
-		for _, peer := range m.peers {
+		for id, peer := range m.peers {
+			next := prepared.peers[id]
 			peer.mu.Lock()
+			if peer.spec.PersistentKeepalive() != next.PersistentKeepalive() {
+				peer.spec = next
+				peer.dialSettingsChanged()
+			}
 			peer.catalogFingerprint = prepared.resolved.Fingerprint()
-			peer.dialSettingsChanged()
 			peer.mu.Unlock()
 		}
 		return nil

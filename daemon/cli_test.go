@@ -5,6 +5,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -37,7 +38,7 @@ func TestCLICheckHasNoTUNSideEffects(t *testing.T) {
 		},
 	}
 	var stdout, stderr bytes.Buffer
-	code := Main([]string{"-config", "ignored.toml", "-check"}, &stdout, &stderr, "test", dependencies)
+	code := Main([]string{"-config", "ignored.conf", "-check"}, &stdout, &stderr, "test", dependencies)
 	if code != 0 || stdout.String() != "configuration OK\n" || stderr.Len() != 0 {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
@@ -97,7 +98,7 @@ func TestCLISignalExitPreservesAtomicStartupOrdering(t *testing.T) {
 		},
 	}
 	var stdout, stderr bytes.Buffer
-	if code := Main([]string{"-config", "ignored.toml"}, &stdout, &stderr, "test", dependencies); code != 0 {
+	if code := Main([]string{"-config", "ignored.conf"}, &stdout, &stderr, "test", dependencies); code != 0 {
 		t.Fatalf("exit code=%d stderr=%q", code, stderr.String())
 	}
 	if !configured || raw == nil || raw.upCalls != 0 || !raw.closed || !signalsStopped {
@@ -133,7 +134,7 @@ func TestCLIStartupCancellationDoesNotHideCleanupFailure(t *testing.T) {
 		SubscribeSignals: func() (<-chan os.Signal, func()) { return signalChannel, func() {} },
 	}
 	var stdout, stderr bytes.Buffer
-	if code := Main([]string{"-config", "ignored.toml"}, &stdout, &stderr, "test", dependencies); code != 1 {
+	if code := Main([]string{"-config", "ignored.conf"}, &stdout, &stderr, "test", dependencies); code != 1 {
 		t.Fatalf("exit code=%d stderr=%q", code, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "startup failed") || !strings.Contains(stderr.String(), injected.Error()) {
@@ -184,3 +185,20 @@ func (t *fakeTUN) Close() error {
 	return nil
 }
 func (*fakeTUN) BatchSize() int { return 1 }
+
+func TestCLIGenkey(t *testing.T) {
+	var previous string
+	for _, args := range [][]string{{"genkey"}, {"-verbose", "genkey"}} {
+		var stdout, stderr bytes.Buffer
+		if code := Main(args, &stdout, &stderr, "test", Dependencies{}); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("genkey exit=%d stderr=%s", code, &stderr)
+		}
+		output := stdout.String()
+		key, newline := strings.CutSuffix(output, "\n")
+		decoded, err := base64.RawURLEncoding.Strict().DecodeString(key)
+		if err != nil || !newline || len(key) != 43 || len(decoded) != 32 || key == previous {
+			t.Fatal("genkey produced invalid or repeated output")
+		}
+		previous = key
+	}
+}

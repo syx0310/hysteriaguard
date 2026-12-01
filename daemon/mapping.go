@@ -19,8 +19,7 @@ var ErrNilResolvedConfig = errors.New("nil resolved configuration")
 // configuration. Values are cloned whenever they cross the daemon boundary.
 type PeerCatalog map[transport.PeerID]device.RawPeerConfig
 
-// MapPeers keeps routing and authorization directions deliberately separate.
-// In particular, AllowedIPs never grant inbound source authority.
+// MapPeers uses each peer’s AllowedIPs for outbound routing and authenticated source lookup.
 func MapPeers(resolved *config.ResolvedConfig) (PeerCatalog, error) {
 	if resolved == nil {
 		return nil, ErrNilResolvedConfig
@@ -29,63 +28,30 @@ func MapPeers(resolved *config.ResolvedConfig) (PeerCatalog, error) {
 	catalog := make(PeerCatalog, len(peers))
 	for _, peer := range peers {
 		id := transport.PeerID(peer.PeerID())
-		assigned := peer.AssignedToPeer()
-		sources := peer.SourceIPs()
-		if len(assigned) != 0 {
-			sources = intersectPrefixSets(sources, assigned)
+		allowed := peer.AllowedIPs()
+		var ipv4, ipv6 bool
+		for _, prefix := range allowed {
+			if prefix.Addr().Is4() {
+				ipv4 = true
+			} else {
+				ipv6 = true
+			}
 		}
-		routesToPeer := peer.RoutesToPeer()
-		inboundRoutes := make([]device.RawInboundRoute, len(routesToPeer))
-		for index, prefix := range routesToPeer {
-			inboundRoutes[index] = device.RawInboundRoute{Prefix: prefix, Protocol: 0}
+		var destinations []device.RawInboundRoute
+		if ipv4 {
+			destinations = append(destinations, device.RawInboundRoute{Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 0)})
+		}
+		if ipv6 {
+			destinations = append(destinations, device.RawInboundRoute{Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 0)})
 		}
 		catalog[id] = device.RawPeerConfig{
-			Transport: transport.PeerConfig{
-				TxQueueBytes: peer.QueueBytes(),
-			},
-			OutboundRoutes:              peer.AllowedIPs(),
-			InboundSources:              sources,
-			InboundRoutes:               inboundRoutes,
-			AllowLinkLocal:              peer.AllowLinkLocal(),
-			AllowUninspectableFragments: peer.AllowUninspectableFragments(),
+			Transport:          transport.PeerConfig{TxQueueBytes: peer.QueueBytes()},
+			OutboundRoutes:     allowed,
+			RequireSourceRoute: true,
+			InboundRoutes:      destinations,
 		}
 	}
 	return catalog, nil
-}
-
-func intersectPrefixSets(first, second []netip.Prefix) []netip.Prefix {
-	result := make([]netip.Prefix, 0, len(first))
-	seen := make(map[netip.Prefix]struct{})
-	for _, left := range first {
-		left = left.Masked()
-		for _, right := range second {
-			right = right.Masked()
-			if left.Addr().BitLen() != right.Addr().BitLen() {
-				continue
-			}
-			var intersection netip.Prefix
-			switch {
-			case left.Contains(right.Addr()):
-				intersection = right
-			case right.Contains(left.Addr()):
-				intersection = left
-			default:
-				continue
-			}
-			if _, exists := seen[intersection]; exists {
-				continue
-			}
-			seen[intersection] = struct{}{}
-			result = append(result, intersection)
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if comparison := result[i].Addr().Compare(result[j].Addr()); comparison != 0 {
-			return comparison < 0
-		}
-		return result[i].Bits() < result[j].Bits()
-	})
-	return result
 }
 
 func cloneCatalog(source PeerCatalog) PeerCatalog {

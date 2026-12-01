@@ -24,14 +24,13 @@ func TestManagerSalamanderRoundTripAndRotation(t *testing.T) {
 	port := socket.LocalAddr().(*net.UDPAddr).Port
 	cert, key, pin := managerServerIdentity(t)
 	stack := &managerLoopbackStack{
-		serverRun: 1, clientRun: 1, serverPeerID: transport.PeerID(bytesToID(31)), clientPeerID: transport.PeerID(bytesToID(32)),
+		serverRun: 1, clientRun: 1,
 	}
-	peerConfig := transport.PeerConfig{TxQueueBytes: 1 << 16, Incarnation: 1}
-	create := func(server bool, peerID transport.PeerID) (*Manager, *config.Config) {
+	peerConfig := transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}
+	create := func(server bool, peerID *transport.PeerID) (*Manager, *config.Config) {
 		t.Helper()
-		raw := managerRawLoopbackConfig(t, server, port, cert, key, pin, "", false)
+		raw := managerRawLoopbackConfig(t, server, port, cert, key, pin)
 		raw.Interface.Salamander = "first test key"
-		raw.Transport.HandshakeTimeout = config.Duration(400 * time.Millisecond)
 		options := Options{}
 		if server {
 			options.ListenPacket = func(context.Context, string, string) (net.PacketConn, error) { return socket, nil }
@@ -39,19 +38,21 @@ func TestManagerSalamanderRoundTripAndRotation(t *testing.T) {
 			raw.Interface.Salamander = "different client default"
 			raw.Peers[0].Salamander = "first test key"
 		}
-		m, err := NewManager(resolveLoopbackRaw(t, raw), options)
+		resolved := resolveLoopbackRaw(t, raw)
+		*peerID = transport.PeerID(resolved.Peers()[0].PeerID())
+		m, err := NewManager(resolved, options)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = m.Close() })
-		if err := m.AddPeer(peerID, peerConfig); err != nil {
+		if err := m.AddPeer(*peerID, peerConfig); err != nil {
 			t.Fatal(err)
 		}
 		return m, raw
 	}
 	var serverRaw, clientRaw *config.Config
-	stack.server, serverRaw = create(true, stack.clientPeerID)
-	stack.client, clientRaw = create(false, stack.serverPeerID)
+	stack.server, serverRaw = create(true, &stack.clientPeerID)
+	stack.client, clientRaw = create(false, &stack.serverPeerID)
 	stack.start(t)
 	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
 	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
@@ -99,7 +100,14 @@ func TestManagerSalamanderRoundTripAndRotation(t *testing.T) {
 	stack.clientRun++
 	before := managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID)
 	stack.start(t)
-	managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(s PeerMetricsSnapshot) bool { return s.SessionFailures > before.SessionFailures })
+	deadline := time.After(15 * time.Second)
+	for managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID).SessionFailures == before.SessionFailures {
+		select {
+		case <-deadline:
+			t.Fatal("mismatched keys did not produce a handshake failure")
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
 	if s := managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID); s.Active || s.SessionStarts != before.SessionStarts {
 		t.Fatal("mismatched PSKs established a session")
 	}

@@ -102,7 +102,8 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 		listener.close()
 		return fmt.Errorf("start QUIC listener: %w: missing TLS configuration", ErrInvalidManagerConfig)
 	}
-	if run.spec.interface_.AuthProfile() == config.ProfileSecureMTLS {
+	if tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven || tlsConfig.ClientAuth == tls.RequireAndVerifyClientCert {
+		optionalClientCert := tlsConfig.ClientAuth == tls.VerifyClientCertIfGiven
 		previousVerification := tlsConfig.VerifyConnection
 		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
 			if previousVerification != nil {
@@ -110,7 +111,10 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 					return err
 				}
 			}
-			if len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
+			if len(state.PeerCertificates) == 0 && optionalClientCert {
+				return nil // A token peer authenticates at CONNECT-IP.
+			}
+			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
 				return session.ErrAuthentication
 			}
 			digest := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
@@ -129,7 +133,7 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 	}
 	server, err := session.ListenServer(quicTransport, session.ServerConfig{
 		TLSConfig:    tlsConfig,
-		QUICConfig:   m.quicConfig(run),
+		QUICConfig:   m.quicConfig(run, 0),
 		Path:         run.spec.transport.ConnectIPPath(),
 		Version:      connectip.CurrentVersion,
 		Limits:       run.limits,
@@ -231,7 +235,7 @@ func (l *listenerRuntime) authenticate(ctx context.Context, connection session.A
 	spec := peer.spec
 	removed := peer.removed
 	peer.mu.Unlock()
-	if removed || spec.Role() != config.RoleAccept || spec.AuthProfile() != l.run.spec.interface_.AuthProfile() {
+	if removed || spec.Role() != config.RoleAccept {
 		l.manager.metrics.authFailures.Add(1)
 		return session.Authentication{}, session.ErrAuthentication
 	}
@@ -239,11 +243,12 @@ func (l *listenerRuntime) authenticate(ctx context.Context, connection session.A
 	authenticated := false
 	switch spec.AuthProfile() {
 	case config.ProfileMasqueradeToken:
-		matched, ok := l.run.spec.resolved.MatchAcceptToken([]byte(request.Auth))
-		authenticated = ok && transport.PeerID(matched.PeerID()) == id
+		token := decodeAuthToken(request.Auth)
+		authenticated = spec.MatchesToken(token)
+		clear(token)
 	case config.ProfileSecureMTLS:
 		state := connection.TLSConnectionState()
-		if request.Auth == "" && len(state.PeerCertificates) > 0 && state.PeerCertificates[0] != nil {
+		if request.Auth == "" && len(state.VerifiedChains) > 0 && len(state.PeerCertificates) > 0 && state.PeerCertificates[0] != nil {
 			digest := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
 			authenticated = subtle.ConstantTimeCompare(digest[:], id[:]) == 1
 		}

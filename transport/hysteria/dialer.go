@@ -94,15 +94,21 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 		attemptCtx, cancel := context.WithCancel(ctx)
 		peer.mu.Lock()
 		peer.dialCancel = cancel
+		spec := peer.spec
+		removed := peer.removed
 		peer.mu.Unlock()
-		wasActive, err := m.dialPeerOnce(attemptCtx, run, peer)
+		if removed {
+			cancel()
+			return
+		}
+		wasActive, err := m.dialPeerOnce(attemptCtx, run, peer, spec)
 		if wasActive {
 			backoff = minimumBackoff
 		}
 		var idleErr *quic.IdleTimeoutError
 		switch {
 		case attemptCtx.Err() != nil:
-		case wasActive && errors.As(err, &idleErr) && m.keepAlivePeriod() == 0:
+		case wasActive && errors.As(err, &idleErr) && spec.PersistentKeepalive() == 0:
 			select {
 			case <-peer.wakeDial:
 			default:
@@ -145,14 +151,7 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 	}
 }
 
-func (m *Manager) dialPeerOnce(ctx context.Context, run *managerRun, peer *managedPeer) (bool, error) {
-	peer.mu.Lock()
-	if peer.removed {
-		peer.mu.Unlock()
-		return false, transport.ErrUnknownPeer
-	}
-	spec := peer.spec
-	peer.mu.Unlock()
+func (m *Manager) dialPeerOnce(ctx context.Context, run *managerRun, peer *managedPeer, spec config.ResolvedPeer) (bool, error) {
 	addresses, err := m.resolveEndpoint(ctx, spec.Endpoint())
 	if err != nil {
 		return false, err
@@ -233,7 +232,7 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 		handshakeContext,
 		quicTransport,
 		net.UDPAddrFromAddrPort(remote),
-		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run), Limits: run.limits},
+		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run, spec.PersistentKeepalive()), Limits: run.limits},
 	)
 	if err != nil {
 		cancelHandshake()
@@ -241,14 +240,14 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 	}
 	defer client.Close()
 	token := spec.Token()
-	auth := string(token)
+	auth := encodeAuthToken(token)
 	clear(token)
 	request := session.RequestConfig{
 		Authority: spec.ServerName(),
 		Path:      run.spec.transport.ConnectIPPath(),
 		Version:   connectip.CurrentVersion,
 		Auth: connectip.AuthRequest{
-			PeerID:           connectip.PeerID(run.spec.interface_.PeerID()),
+			PeerID:           connectip.PeerID(spec.PeerID()),
 			Auth:             auth,
 			ReceiveBandwidth: spec.MaxRx(),
 			FEC:              connectip.FECProtocolRSv1,

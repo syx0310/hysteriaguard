@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -24,8 +25,8 @@ import (
 const (
 	TokenRawBytes              = 32
 	TokenEncodedBytes          = 43
-	MinTokenBytes              = TokenEncodedBytes
-	MaxTokenBytes              = TokenEncodedBytes
+	MinTokenBytes              = 1
+	MaxTokenBytes              = 256
 	MaxBandwidthBytesPerSecond = brutal.MaxTargetBytesPerSecond
 )
 
@@ -214,20 +215,34 @@ var (
 )
 
 func (r *SecretRef) UnmarshalText(text []byte) error {
-	parts := strings.SplitN(string(text), ":", 2)
-	if len(parts) != 2 || (parts[0] != "env" && parts[0] != "file") || parts[1] == "" {
-		return errors.New("secret reference must use env: or file:")
+	value := string(text)
+	switch {
+	case strings.HasPrefix(value, "env:"):
+		if len(value) == len("env:") {
+			return errors.New("secret environment variable name is empty")
+		}
+		*r = SecretRef{kind: "env", value: value[len("env:"):]}
+	case strings.HasPrefix(value, "file:"):
+		path := value[len("file:"):]
+		if !filepath.IsAbs(path) {
+			return errors.New("secret file path must be absolute")
+		}
+		*r = SecretRef{kind: "file", value: path}
+	default:
+		if err := validateToken(text); err != nil {
+			return err
+		}
+		*r = SecretRef{kind: "literal", value: value}
 	}
-	if parts[0] == "file" && !strings.HasPrefix(parts[1], "/") {
-		return errors.New("secret file path must be absolute")
-	}
-	r.kind, r.value = parts[0], parts[1]
 	return nil
 }
 
 func (r SecretRef) MarshalText() ([]byte, error) {
 	if r.IsZero() {
 		return nil, nil
+	}
+	if r.kind == "literal" {
+		return []byte(r.value), nil
 	}
 	return []byte(r.kind + ":" + r.value), nil
 }
@@ -238,7 +253,7 @@ func (r SecretRef) String() string {
 	if r.IsZero() {
 		return "<unset>"
 	}
-	return r.kind + ":<redacted>"
+	return "<redacted>"
 }
 
 func (r SecretRef) Format(state fmt.State, _ rune) {
@@ -272,6 +287,14 @@ func (r SecretRef) resolve(lookupEnv func(string) (string, bool), limit int, fil
 		files = newCredentialResolver()
 	}
 	switch r.kind {
+	case "literal":
+		if len(r.value) > limit {
+			return nil, fmt.Errorf("secret exceeds %d bytes", limit)
+		}
+		if err := files.consume(len(r.value)); err != nil {
+			return nil, err
+		}
+		return []byte(r.value), nil
 	case "env":
 		value, ok := lookupEnv(r.value)
 		if !ok || value == "" {

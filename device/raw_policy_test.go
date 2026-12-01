@@ -141,3 +141,54 @@ func TestRawPolicyHasHardEntryLimit(t *testing.T) {
 		t.Fatalf("oversized policy error = %v", err)
 	}
 }
+
+func TestBidirectionalAllowedIPsUsesLongestSourceRoute(t *testing.T) {
+	var policies rawPolicies
+	fallback, specific := rawPeerID(1), rawPeerID(2)
+	config := RawPeerConfig{
+		RequireSourceRoute: true,
+		OutboundRoutes:     []netip.Prefix{mustPrefix("0.0.0.0/0")},
+		InboundRoutes:      []RawInboundRoute{{Prefix: mustPrefix("0.0.0.0/0")}},
+	}
+	if err := policies.setPeer(fallback, config); err != nil {
+		t.Fatal(err)
+	}
+	config.OutboundRoutes = []netip.Prefix{mustPrefix("192.0.2.0/24")}
+	if err := policies.setPeer(specific, config); err != nil {
+		t.Fatal(err)
+	}
+	packet := connectip.PacketInfo{Version: 4, Protocol: 17, ProtocolHeaderInspectable: true, Source: netip.MustParseAddr("192.0.2.1"), Destination: netip.MustParseAddr("198.51.100.5")}
+	if policies.permitsPacket(fallback, packet) || !policies.permitsPacket(specific, packet) {
+		t.Fatal("the more specific peer must exclusively own the source")
+	}
+	policies.removePeer(specific)
+	if !policies.permitsPacket(fallback, packet) || policies.permitsPacket(specific, packet) {
+		t.Fatal("removing the more specific peer failed to restore the fallback route")
+	}
+	packet.ProtocolHeaderInspectable = false
+	if policies.permitsPacket(fallback, packet) {
+		t.Fatal("uninspectable fragment passed")
+	}
+	packet.ProtocolHeaderInspectable = true
+	for _, invalid := range []string{"0.0.0.0", "224.0.0.1", "169.254.1.1", "2001:db8::1"} {
+		packet.Source = netip.MustParseAddr(invalid)
+		if policies.permitsPacket(fallback, packet) {
+			t.Errorf("source %s passed", invalid)
+		}
+	}
+}
+
+func TestBidirectionalAllowedIPsBudget(t *testing.T) {
+	prefixes := make([]netip.Prefix, maxRawPolicyEntries+1)
+	for i := range prefixes {
+		prefixes[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}), 32)
+	}
+	config := RawPeerConfig{RequireSourceRoute: true, OutboundRoutes: prefixes[:maxRawPolicyEntries], InboundRoutes: []RawInboundRoute{{Prefix: mustPrefix("0.0.0.0/0")}, {Prefix: mustPrefix("::/0")}}}
+	if _, err := prepareRawPolicy(config); err != nil {
+		t.Fatal(err)
+	}
+	config.OutboundRoutes = prefixes
+	if _, err := prepareRawPolicy(config); !errors.Is(err, ErrPolicyLimit) {
+		t.Fatalf("over-budget policy: %v", err)
+	}
+}

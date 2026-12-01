@@ -27,7 +27,7 @@ func (r *backoffReadCounter) Read(data []byte) (int, error) {
 
 func TestDormantDialerWakesOnPacketAndKeepAliveReload(t *testing.T) {
 	const idle = 350 * time.Millisecond
-	const backoff = 80 * time.Millisecond
+	const backoff = time.Second
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -36,37 +36,35 @@ func TestDormantDialerWakesOnPacketAndKeepAliveReload(t *testing.T) {
 	cert, key, pin := managerServerIdentity(t)
 	port := socket.LocalAddr().(*net.UDPAddr).Port
 	jitter := new(backoffReadCounter)
-	makeManager := func(server bool, remoteID transport.PeerID) (*Manager, *config.Config) {
+	makeManager := func(server bool, remoteID *transport.PeerID) (*Manager, *config.Config) {
 		t.Helper()
-		raw := managerRawLoopbackConfig(t, server, port, cert, key, pin, "", false)
-		raw.Transport.KeepAlive = 0
-		raw.Transport.DisableKeepAlive = true
-		raw.Transport.IdleTimeout = config.Duration(idle)
-		raw.Peers[0].ReconnectMin = config.Duration(backoff)
-		raw.Peers[0].ReconnectMax = config.Duration(backoff)
+		raw := managerRawLoopbackConfig(t, server, port, cert, key, pin)
+		raw.Interface.IdleTimeout = config.Duration(idle)
 		options := Options{}
 		if server {
 			options.ListenPacket = func(context.Context, string, string) (net.PacketConn, error) { return socket, nil }
 		} else {
 			options.Rand = jitter
 		}
-		manager, err := NewManager(resolveLoopbackRaw(t, raw), options)
+		resolved := resolveLoopbackRaw(t, raw)
+		*remoteID = transport.PeerID(resolved.Peers()[0].PeerID())
+		manager, err := NewManager(resolved, options)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = manager.Close() })
-		if err := manager.AddPeer(remoteID, transport.PeerConfig{TxQueueBytes: 1 << 16, Incarnation: 1}); err != nil {
+		if err := manager.AddPeer(*remoteID, transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}); err != nil {
 			t.Fatal(err)
 		}
 		return manager, raw
 	}
 
 	stack := &managerLoopbackStack{
-		clientPeerID: transport.PeerID(bytesToID(32)), serverPeerID: transport.PeerID(bytesToID(31)),
+
 		clientRun: 1, serverRun: 1,
 	}
-	stack.server, _ = makeManager(true, stack.clientPeerID)
-	client, raw := makeManager(false, stack.serverPeerID)
+	stack.server, _ = makeManager(true, &stack.clientPeerID)
+	client, raw := makeManager(false, &stack.serverPeerID)
 	stack.client = client
 	stack.start(t)
 	managerWaitUpBeforePacket(t, client, stack.serverPeerID)
@@ -81,7 +79,7 @@ func TestDormantDialerWakesOnPacketAndKeepAliveReload(t *testing.T) {
 			t.Fatalf("session down error = %v", event.Err)
 		}
 		// A redial using the ordinary backoff would occur within 1.5 intervals.
-		time.Sleep(4 * backoff)
+		time.Sleep(2 * backoff)
 		metrics := managerPeerSnapshot(t, client.Metrics(), stack.serverPeerID)
 		if metrics.Active || metrics.SessionStarts != wantStarts || metrics.Reconnects != wantStarts-1 ||
 			metrics.SessionFailures != 0 || jitter.calls.Load() != 0 {
@@ -106,8 +104,7 @@ func TestDormantDialerWakesOnPacketAndKeepAliveReload(t *testing.T) {
 	event.Release()
 
 	waitParked(2)
-	raw.Transport.DisableKeepAlive = false
-	raw.Transport.KeepAlive = config.Duration(idle / 5)
+	raw.Peers[0].PersistentKeepalive = config.Duration(idle / 5)
 	if err := client.ReloadConfig(resolveLoopbackRaw(t, raw)); err != nil {
 		t.Fatal(err)
 	}

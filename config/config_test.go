@@ -6,120 +6,221 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestLoadWireGuardShapedTOML(t *testing.T) {
-	data := `
-Version = 1
+func minimalConfig() string {
+	return "[Interface]\nName = hg0\n[Peer]\nEndpoint = vpn.example:443\nToken = env:TOKEN\nAllowedIPs = 10.1.0.0/16\n"
+}
 
+func testSPKIPin(value byte) string {
+	var pin [32]byte
+	for i := range pin {
+		pin[i] = value
+	}
+	return "sha256:" + base64.RawStdEncoding.EncodeToString(pin[:])
+}
+
+func TestWGConfigKeysAndRoundTrip(t *testing.T) {
+	input := `
+    ; full-line comment
 [Interface]
-Name = "hg0"
-Address = ["10.0.0.1/24"]
-PeerID = "` + peerID(0) + `"
-ListenAddress = ":8443"
-AuthProfile = "masquerade-token"
-TLSCertificate = "/cert.pem"
-TLSPrivateKey = "/key.pem"
-MasqueradeURL = "https://example.test/"
-
-[Transport]
-HandshakeTimeout = "5s"
-QueueBytes = 65536
-
-[[Peer]]
-PeerID = "` + peerID(1) + `"
-Role = "accept"
-AuthProfile = "masquerade-token"
-Token = "env:HG_TOKEN"
-AllowedIPs = ["10.1.0.0/16"]
-SourceIPs = ["10.2.0.0/16"]
-RoutesToPeer = ["10.0.0.0/8"]
-MaxTx = "80 Mbps"
-
-[[Peer]]
-PeerID = "` + peerID(2) + `"
-Role = "dial"
-AuthProfile = "masquerade-token"
-Endpoint = "server.example:443"
-ServerName = "server.example"
-SPKIPin = "` + testSPKIPin(2) + `"
-Token = "file:/run/secrets/hg"
-AllowedIPs = ["fd00::/64"]
-SourceIPs = []
+Name = hg0
+Address = 10.0.0.1/24, 2001:db8::1/64
+Address = 10.10.10.1/32
+MTU = 1380
+ListenPort = 8443
+TLSCert = /cert
+TLSKey = /key
+ClientCA = /clients
+Salamander = PSK#before;after
+MasqueradeURL = https://example.test/path
+FwMark = 0x1a
+PreUp = printf '%s' '#text;value = 1' >> /tmp/out
+PreUp = echo second
+PostUp = one
+PostUp = two
+PreDown = three
+PreDown = four
+PostDown = five
+PostDown = six
+BindInterface = eth0
+MetricsListenAddress = 127.0.0.1:9090
+IgnoreClientBandwidth = true
+IdleTimeout = 40s
+DisablePMTUD = true
+QLogDirectory = /logs
+    # also a full-line comment
+[Peer]
+AllowedIPs = 10.1.0.0/24,2001:db8:1::/64
+AllowedIPs = 10.2.0.0/24
+Token = my;token#part=x
+MaxTx = 80 Mbps
+MaxRx = 24 Mbps
+[Peer]
+AllowedIPs = 10.3.0.0/24
+SPKIPin = ` + testSPKIPin(1) + `
+[Peer]
+Endpoint = vpn.example:443
+ServerName = public.example
+CAFile = /ca
+SPKIPin = ` + testSPKIPin(2) + `
+Insecure = true
+TLSCert = /client-cert
+TLSKey = /client-key
+AllowedIPs = ::/0
+PersistentKeepalive = 25
+Salamander = none
+BBRProfile = aggressive
 `
-	cfg, err := Load([]byte(data))
+	cfg, err := Load([]byte(strings.ReplaceAll(input, "\n", "\r\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Interface.MTU != 1280 || cfg.Transport.IdleTimeout.Duration() != 30*time.Second {
-		t.Fatalf("defaults not applied: %+v", cfg)
+	i := cfg.Interface
+	if i.Name != "hg0" || i.ListenAddress != ":8443" || i.FwMark != 26 || i.MTU != 1380 || i.IdleTimeout.Duration() != 40*time.Second || !i.DisablePMTUD || !i.IgnoreClientBandwidth || i.Salamander != "PSK#before;after" || len(i.Address) != 3 {
+		t.Fatal("interface fields changed during parsing")
 	}
-	if cfg.Peers[0].BBRProfile != "standard" || cfg.Peers[1].BBRProfile != "standard" {
-		t.Fatalf("default BBR profiles were not normalized: %q, %q", cfg.Peers[0].BBRProfile, cfg.Peers[1].BBRProfile)
+	if !reflect.DeepEqual(i.PreUp, []string{"printf '%s' '#text;value = 1' >> /tmp/out", "echo second"}) || !reflect.DeepEqual(i.PostUp, []string{"one", "two"}) || !reflect.DeepEqual(i.PreDown, []string{"three", "four"}) || !reflect.DeepEqual(i.PostDown, []string{"five", "six"}) {
+		t.Fatal("hooks changed during parsing")
 	}
-	if got := uint64(cfg.Peers[0].MaxTx); got != 10_000_000 {
-		t.Fatalf("MaxTx = %d", got)
+	literal, _ := cfg.Peers[0].Token.MarshalText()
+	if string(literal) != "my;token#part=x" || cfg.Peers[0].MaxTx != 10_000_000 || cfg.Peers[0].MaxRx != 3_000_000 || len(cfg.Peers[0].AllowedIPs) != 3 {
+		t.Fatal("incorrect peer metadata")
 	}
-	if strings.Contains(RedactedSummary(cfg), "HG_TOKEN") {
-		t.Fatal("redacted summary contains secret reference")
+	dial := cfg.Peers[2]
+	if dial.TLSCert != "/client-cert" || dial.TLSKey != "/client-key" || !dial.Insecure || dial.PersistentKeepalive.Duration() != 25*time.Second || dial.BBRProfile != "aggressive" {
+		t.Fatal("incorrect dialing peer metadata")
 	}
 	encoded, err := Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(encoded); err != nil {
-		t.Fatalf("round trip failed: %v\n%s", err, encoded)
+	parsed, err := Load(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg, parsed) {
+		t.Fatal("configuration changed across round trip")
 	}
 }
 
-func TestLoadValidatesBBRProfile(t *testing.T) {
-	valid := strings.Replace(minimalConfig(), "SourceIPs = []", "SourceIPs = []\nBBRProfile = \"aggressive\"", 1)
-	if _, err := Load([]byte(valid)); err != nil {
-		t.Fatalf("valid BBR profile rejected: %v", err)
+func TestWGFileNameAndDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tunnel12.conf")
+	data := strings.Replace(minimalConfig(), "Name = hg0\n", "", 1)
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
 	}
-	invalid := strings.Replace(minimalConfig(), "SourceIPs = []", "SourceIPs = []\nBBRProfile = \"default\"", 1)
-	if _, err := Load([]byte(invalid)); err == nil || !strings.Contains(err.Error(), "BBRProfile") {
-		t.Fatalf("invalid BBR profile error = %v", err)
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "tunnel12"
+	switch runtime.GOOS {
+	case "darwin":
+		want = "utun"
+	case "openbsd":
+		want = "tun"
+	}
+	if cfg.Interface.Name != want || cfg.Interface.MTU != 1280 || cfg.Interface.IdleTimeout.Duration() != 90*time.Second {
+		t.Fatalf("unexpected defaults: %s", cfg)
+	}
+	if p := cfg.Peers[0]; p.ServerName != "vpn.example" || p.PersistentKeepalive != 0 || p.BBRProfile != "standard" {
+		t.Fatal("unexpected peer defaults")
 	}
 }
 
-func TestLoadRejectsUnknownField(t *testing.T) {
-	if _, err := Load([]byte(minimalConfig() + "\nUnknown = true\n")); err == nil {
-		t.Fatal("unknown field accepted")
-	}
-}
-
-func TestLoadRejectsProxyPayloadModes(t *testing.T) {
-	for _, field := range []string{
-		`PayloadMode = "hybrid-tcp-split"`,
-		`TCPProxy = true`,
-		`UDPProxy = true`,
+func TestWGConfigRejectsInvalidEntries(t *testing.T) {
+	base := minimalConfig()
+	for _, test := range []struct{ name, input string }{
+		{"duplicate interface", base + "[Interface]\n"},
+		{"missing interface", strings.TrimPrefix(base, "[Interface]\nName = hg0\n")},
+		{"missing peer", "[Interface]\nName = hg0"},
+		{"duplicate scalar", base + "Token = do-not-leak\n"},
+		{"unknown", base + "Unknown = do-not-leak\n"},
+		{"empty hook", strings.Replace(base, "[Peer]", "PostUp = \t\n[Peer]", 1)},
+		{"listen conflict", strings.Replace(base, "[Peer]", "ListenAddress = :99\nListenPort = 99\n[Peer]", 1)},
+		{"bad endpoint", strings.Replace(base, "vpn.example:443", "invalid", 1)},
+		{"duplicate allowed IP", base + "AllowedIPs = 10.1.0.0/16\n"},
+		{"missing allowed IP", strings.Replace(base, "AllowedIPs = 10.1.0.0/16", "", 1)},
+		{"invalid MTU", strings.Replace(base, "Name = hg0", "MTU = 65535", 1)},
+		{"invalid hook interface", strings.Replace(base, "hg0", "hg;touch", 1)},
+		{"absent TLS pin", base + "Insecure = true\n"},
+		{"negative keepalive", base + "PersistentKeepalive = -2s\n"},
+		{"keepalive overflow", base + "PersistentKeepalive = 9223372037\n"},
+		{"short PSK", base + "Salamander = x\n"},
+		{"bad BBR profile", base + "BBRProfile = default\n"},
+		{"unterminated field", base + "do-not-leak\n"},
+		{"legacy transport", base + "[Transport]\n"},
+		{"legacy peers", strings.Replace(base, "[Peer]", "[[Peer]]", 1)},
+		{"legacy version", "Version = 1\n" + base},
+		{"empty CIDR", base + "AllowedIPs = ,\n"},
 	} {
-		t.Run(strings.Fields(field)[0], func(t *testing.T) {
-			data := strings.Replace(minimalConfig(), "[[Peer]]", "[Transport]\n"+field+"\n\n[[Peer]]", 1)
-			if _, err := Load([]byte(data)); err == nil {
-				t.Fatalf("non-L3 transport field accepted: %s", field)
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Load([]byte(test.input))
+			if err == nil || strings.Contains(err.Error(), "do-not-leak") {
+				t.Fatalf("unsafe or missing error: %v", err)
 			}
 		})
 	}
 }
 
-func TestLoadRejectsMixedAcceptProfiles(t *testing.T) {
-	data := minimalConfig() + `
-
-[[Peer]]
-PeerID = "` + peerID(2) + `"
-Role = "accept"
-AuthProfile = "secure-mtls"
-AllowedIPs = ["10.1.0.0/24"]
-SourceIPs = []
-`
-	if _, err := Load([]byte(data)); err == nil {
-		t.Fatal("mixed listener profiles accepted")
+func TestWGPreviouslySupportedKeysRejected(t *testing.T) {
+	keys := strings.Fields("Version PeerID AuthProfile Role SourceIPs RoutesToPeer RoutesByPeer AssignedToPeer AssignedByPeer AcceptDynamicAddressCapsules AcceptDynamicRouteCapsules DisableKeepAlive QueueBytes InboundQueueBytes SocketReceiveBytes SocketSendBytes MaxCapsuleBytes MaxCapsuleStateBytes ConnectIPPath HandshakeTimeout MaxUnauthenticatedConnections AuthAttemptsPerSecond AuthBurst FallbackCongestion DisableLossCompensation ReconnectMin ReconnectMax DuplicateSessionPolicy AllowLinkLocal AllowUninspectableFragments KeepAlive TLSCertificate TLSPrivateKey")
+	for _, key := range keys {
+		for _, section := range []string{"Interface", "Peer"} {
+			cfg := strings.Replace(minimalConfig(), "["+section+"]", "["+section+"]\n"+key+" = value", 1)
+			if _, err := Load([]byte(cfg)); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("expected %s.%s error; got %v", section, key, err)
+			}
+		}
 	}
+}
+
+func TestWGPersistentKeepaliveAndFwMark(t *testing.T) {
+	for _, value := range []string{"25", "25s", "0", "0s", "500ms"} {
+		input := strings.Replace(minimalConfig(), "[Peer]", "FwMark = 026\n[Peer]", 1) + "PersistentKeepalive = " + value
+		cfg, err := Load([]byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Interface.FwMark != 26 {
+			t.Fatal("decimal mark parsed as octal")
+		}
+		want, _ := time.ParseDuration(value)
+		if value == "25" {
+			want = 25 * time.Second
+		}
+		if got := cfg.Peers[0].PersistentKeepalive.Duration(); got != want {
+			t.Fatalf("%s gave %v, want %v", value, got, want)
+		}
+	}
+}
+
+func FuzzWGConfig(f *testing.F) {
+	f.Add([]byte(minimalConfig()))
+	f.Add([]byte("[Interface]\n\n# comment\n[Peer]\nToken = x;y\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		cfg, err := Load(data)
+		if err != nil {
+			return
+		}
+		serialized, err := Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip, err := Load(serialized)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(cfg, roundTrip) {
+			t.Fatal("parse/serialize round trip changed the configuration")
+		}
+	})
 }
 
 func TestSecretRefResolveAndRedact(t *testing.T) {
@@ -169,89 +270,4 @@ func TestParseBandwidth(t *testing.T) {
 			t.Errorf("ParseBandwidth(%q) succeeded", input)
 		}
 	}
-}
-
-func TestAllowedAndSourceIPsRemainIndependent(t *testing.T) {
-	cfg, err := Load([]byte(minimalConfig()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	peer := cfg.Peers[0]
-	if len(peer.AllowedIPs) != 1 || len(peer.SourceIPs) != 0 {
-		t.Fatalf("policies were coupled: %+v", peer)
-	}
-}
-
-func TestMTLSConfigurationRoundTripOmitsToken(t *testing.T) {
-	data := `
-Version = 1
-
-[Interface]
-Name = "hg0"
-PeerID = "` + peerID(0) + `"
-
-[[Peer]]
-PeerID = "` + peerID(1) + `"
-Role = "dial"
-AuthProfile = "secure-mtls"
-Endpoint = "server.example:443"
-ServerName = "server.example"
-SPKIPin = "` + testSPKIPin(1) + `"
-TLSCertificate = "/client.crt"
-TLSPrivateKey = "/client.key"
-AllowedIPs = ["0.0.0.0/0"]
-SourceIPs = []
-`
-	cfg, err := Load([]byte(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(encoded), "Token") {
-		t.Fatalf("zero token was encoded:\n%s", encoded)
-	}
-	if _, err := Load(encoded); err != nil {
-		t.Fatalf("round trip failed: %v\n%s", err, encoded)
-	}
-}
-
-func minimalConfig() string {
-	return `
-Version = 1
-
-[Interface]
-Name = "hg0"
-PeerID = "` + peerID(0) + `"
-ListenAddress = ":443"
-AuthProfile = "masquerade-token"
-TLSCertificate = "/cert"
-TLSPrivateKey = "/key"
-
-[[Peer]]
-PeerID = "` + peerID(1) + `"
-Role = "accept"
-AuthProfile = "masquerade-token"
-Token = "env:TOKEN"
-AllowedIPs = ["10.0.0.0/24"]
-SourceIPs = []
-`
-}
-
-func peerID(value byte) string {
-	b := make([]byte, 32)
-	for index := range b {
-		b[index] = value
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func testSPKIPin(value byte) string {
-	b := make([]byte, 32)
-	for index := range b {
-		b[index] = value
-	}
-	return "sha256:" + base64.RawStdEncoding.EncodeToString(b)
 }

@@ -11,7 +11,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -288,7 +292,7 @@ func TestBuilderStartReturnsAllOwnedCleanupFailures(t *testing.T) {
 			ConfigureInterface: func(context.Context, string, []netip.Prefix, int) error { return primary },
 		},
 	}
-	_, err := builder.Start(context.Background(), "ignored.toml")
+	_, err := builder.Start(context.Background(), "ignored.conf")
 	for _, expected := range []error{primary, rawClose, metricsClose, ErrResourceCleanupFailed} {
 		if !errors.Is(err, expected) {
 			t.Fatalf("startup error %v does not contain %v", err, expected)
@@ -311,10 +315,150 @@ func TestBuilderCheckReturnsManagerCleanupFailure(t *testing.T) {
 		LoadResolved: func(string, config.ResolveOptions) (*config.ResolvedConfig, error) { return resolved, nil },
 		NewManager:   func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return manager, nil },
 	}}
-	err := builder.Check("ignored.toml")
+	err := builder.Check("ignored.conf")
 	if !errors.Is(err, injected) || !errors.Is(err, ErrResourceCleanupFailed) {
 		t.Fatalf("check cleanup error = %v", err)
 	}
+}
+
+// hookFixture runs the public Start, Check and Reload paths against a real
+// .conf, substituting only the TUN, manager and shell processes.
+type hookFixture struct {
+	path    string
+	name    string
+	builder Builder
+	raw     *fakeRuntimeDevice
+	fail    map[string]error
+}
+
+type hookRunnerFunc func(context.Context, HookStage, int, string, string) error
+
+func (f hookRunnerFunc) RunHook(ctx context.Context, stage HookStage, index int, command, name string) error {
+	return f(ctx, stage, index, command, name)
+}
+
+func newHookFixture(t *testing.T) *hookFixture {
+	t.Helper()
+	f := &hookFixture{
+		path: filepath.Join(t.TempDir(), "hg0.conf"), name: "hg0",
+		raw: newFakeRuntimeDevice(nil), fail: make(map[string]error),
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		f.name = "utun"
+	case "openbsd":
+		f.name = "tun"
+	}
+	f.builder = Builder{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Dependencies: Dependencies{
+		NewManager: func(resolved *config.ResolvedConfig, _ hysteria.Options) (RuntimeManager, error) {
+			return newFakeRuntimeManager(resolved), nil
+		},
+		CreateTUN: func(name string, _ int) (tun.Device, error) {
+			f.raw.calls = append(f.raw.calls, "create "+name)
+			return newFakeTUN("kernel0"), nil
+		},
+		NewDevice: func(tun.Device, transport.Manager, *device.Logger, device.RawDeviceConfig) (RuntimeDevice, error) {
+			return f.raw, nil
+		},
+		ConfigureInterface: func(_ context.Context, name string, _ []netip.Prefix, _ int) error {
+			f.raw.calls = append(f.raw.calls, "configure "+name)
+			return nil
+		},
+		HookRunner: hookRunnerFunc(func(_ context.Context, stage HookStage, index int, command, name string) error {
+			f.raw.calls = append(f.raw.calls, fmt.Sprintf("%s %d %s %s", stage, index, name, command))
+			return f.fail[command]
+		}),
+	}}
+	f.raw.closeHook = func() { f.raw.calls = append(f.raw.calls, "close") }
+	f.write(t, "initial")
+	return f
+}
+
+func (f *hookFixture) write(t *testing.T, tag string) {
+	t.Helper()
+	conf := fmt.Sprintf(`[Interface]
+Name = %s
+PreUp = prepare
+PreUp = prepare2
+PostUp = setup
+PostUp = setup2
+PreDown = undo-%s
+PreDown = undo2
+PostDown = done-%s
+PostDown = done2
+[Peer]
+Endpoint = 127.0.0.1:4433
+Token = dummy#test;token
+AllowedIPs = 0.0.0.0/0
+`, f.name, tag, tag)
+	if err := os.WriteFile(f.path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *hookFixture) expect(t *testing.T, calls ...string) {
+	t.Helper()
+	got := slices.DeleteFunc(slices.Clone(f.raw.calls), func(s string) bool { return strings.HasPrefix(s, "add:") || strings.HasPrefix(s, "remove:") })
+	if !slices.Equal(got, calls) {
+		t.Fatalf("lifecycle calls: %v, want %v", got, calls)
+	}
+	f.raw.calls = nil
+}
+
+func TestRuntimeHookLifecycleAndReload(t *testing.T) {
+	f := newHookFixture(t)
+	if err := f.builder.Check(f.path); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(t)
+	r, err := f.builder.Start(t.Context(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	f.expect(t, "PreUp 1 "+f.name+" prepare", "PreUp 2 "+f.name+" prepare2", "create "+f.name, "configure kernel0", "up", "PostUp 1 kernel0 setup", "PostUp 2 kernel0 setup2")
+
+	f.write(t, "new")
+	if err := r.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.expect(t, "down", "up")
+	f.fail["undo-new"] = errors.New("first teardown error")
+	f.fail["done-new"] = errors.New("second teardown error")
+	err = r.Close()
+	if !errors.Is(err, f.fail["undo-new"]) || !errors.Is(err, f.fail["done-new"]) {
+		t.Fatalf("Close = %v", err)
+	}
+	f.expect(t, "PreDown 1 kernel0 undo-new", "PreDown 2 kernel0 undo2", "close", "PostDown 1 kernel0 done-new", "PostDown 2 kernel0 done2")
+	if err2 := r.Close(); err2 != err {
+		t.Fatalf("second Close = %v, want %v", err2, err)
+	}
+	f.expect(t)
+}
+
+func TestRuntimeHookFailureRollback(t *testing.T) {
+	t.Run("PreUp", func(t *testing.T) {
+		f := newHookFixture(t)
+		f.fail["prepare"] = errors.New("prepare failed")
+		if _, err := f.builder.Start(t.Context(), f.path); !errors.Is(err, f.fail["prepare"]) {
+			t.Fatalf("Start = %v", err)
+		}
+		f.expect(t, "PreUp 1 "+f.name+" prepare")
+	})
+	t.Run("PostUp", func(t *testing.T) {
+		f := newHookFixture(t)
+		f.fail["setup"] = errors.New("setup failed")
+		f.fail["undo-initial"] = errors.New("undo failed")
+		f.raw.closeErr = errors.New("device close failed")
+		f.fail["done-initial"] = errors.New("done failed")
+		_, err := f.builder.Start(t.Context(), f.path)
+		for _, expected := range []error{f.fail["setup"], f.fail["undo-initial"], f.raw.closeErr, f.fail["done-initial"], ErrResourceCleanupFailed} {
+			if !errors.Is(err, expected) {
+				t.Fatalf("Start = %v, missing %v", err, expected)
+			}
+		}
+		f.expect(t, "PreUp 1 "+f.name+" prepare", "PreUp 2 "+f.name+" prepare2", "create "+f.name, "configure kernel0", "up", "PostUp 1 kernel0 setup", "PreDown 1 kernel0 undo-initial", "PreDown 2 kernel0 undo2", "close", "PostDown 1 kernel0 done-initial", "PostDown 2 kernel0 done2")
+	})
 }
 
 func testRuntime(manager *fakeRuntimeManager, raw *fakeRuntimeDevice, current deployment) *Runtime {

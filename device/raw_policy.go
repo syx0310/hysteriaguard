@@ -34,9 +34,7 @@ type prefixNode[T comparable] struct {
 	set   bool
 }
 
-// prefixTable is a straightforward generic radix trie. It intentionally does
-// not reuse AllowedIPs' Peer pointers: raw transport routes and source
-// authorization have separate ownership and cannot widen one another.
+// prefixTable resolves addresses to the owner of their longest matching prefix.
 type prefixTable[T comparable] struct {
 	mu      sync.RWMutex
 	root4   *prefixNode[T]
@@ -245,6 +243,7 @@ func (t *prefixTable[T]) RemoveValue(value T) {
 }
 
 type inboundPacketPolicy struct {
+	requireSourceRoute         bool
 	sources                    []netip.Prefix
 	destinations               []connectip.Route
 	allowLinkLocal             bool
@@ -265,26 +264,12 @@ func newInboundPacketPolicy(config RawPeerConfig) (*inboundPacketPolicy, error) 
 		return nil, err
 	}
 	return &inboundPacketPolicy{
+		requireSourceRoute:         config.RequireSourceRoute,
 		sources:                    sources,
 		destinations:               destinations,
 		allowLinkLocal:             config.AllowLinkLocal,
 		allowUninspectableFragment: config.AllowUninspectableFragments,
 	}, nil
-}
-
-func (p *inboundPacketPolicy) permits(info connectip.PacketInfo) bool {
-	if p == nil {
-		return false
-	}
-	return connectip.CheckPacketPolicy(info, connectip.PacketPolicy{
-		EnforceSource:              true,
-		AllowedSources:             p.sources,
-		EnforceDestination:         true,
-		AllowedDestinations:        p.destinations,
-		RejectInvalidSource:        true,
-		RejectLinkLocal:            !p.allowLinkLocal,
-		AllowUninspectableFragment: p.allowUninspectableFragment,
-	}) == nil
 }
 
 func normalizeInboundRoutes(routes []RawInboundRoute) ([]connectip.Route, error) {
@@ -326,7 +311,6 @@ func prefixRange(prefix netip.Prefix) (netip.Addr, netip.Addr) {
 type rawPolicies struct {
 	snapshotMu     sync.RWMutex
 	outboundRoutes prefixTable[transport.PeerID]
-	inboundMu      sync.RWMutex
 	inbound        map[transport.PeerID]*inboundPacketPolicy
 }
 
@@ -336,7 +320,13 @@ type preparedRawPolicy struct {
 }
 
 func prepareRawPolicy(config RawPeerConfig) (*preparedRawPolicy, error) {
-	if len(config.OutboundRoutes)+len(config.InboundSources)+len(config.InboundRoutes) > maxRawPolicyEntries {
+	// A bidirectional policy can use the full prefix budget plus one
+	// destination route for each IP family.
+	extraRoutes := 0
+	if config.RequireSourceRoute {
+		extraRoutes = min(len(config.InboundRoutes), 2)
+	}
+	if len(config.OutboundRoutes)+len(config.InboundSources)+len(config.InboundRoutes)-extraRoutes > maxRawPolicyEntries {
 		return nil, ErrPolicyLimit
 	}
 	routes, err := normalizePrefixes(config.OutboundRoutes)
@@ -354,12 +344,10 @@ func (p *rawPolicies) installPreparedPeer(id transport.PeerID, prepared *prepare
 	p.snapshotMu.Lock()
 	defer p.snapshotMu.Unlock()
 	p.outboundRoutes.replaceNormalizedValue(id, prepared.outbound)
-	p.inboundMu.Lock()
 	if p.inbound == nil {
 		p.inbound = make(map[transport.PeerID]*inboundPacketPolicy)
 	}
 	p.inbound[id] = prepared.inbound
-	p.inboundMu.Unlock()
 }
 
 func (p *rawPolicies) outboundConflict(id transport.PeerID, prepared *preparedRawPolicy) (netip.Prefix, bool) {
@@ -386,9 +374,7 @@ func (p *rawPolicies) setPeer(id transport.PeerID, config RawPeerConfig) error {
 func (p *rawPolicies) removePeer(id transport.PeerID) {
 	p.snapshotMu.Lock()
 	p.outboundRoutes.RemoveValue(id)
-	p.inboundMu.Lock()
 	delete(p.inbound, id)
-	p.inboundMu.Unlock()
 	p.snapshotMu.Unlock()
 }
 
@@ -401,20 +387,38 @@ func (p *rawPolicies) route(destination netip.Addr) (transport.PeerID, bool) {
 
 func (p *rawPolicies) permitsPacket(id transport.PeerID, info connectip.PacketInfo) bool {
 	p.snapshotMu.RLock()
-	p.inboundMu.RLock()
+	defer p.snapshotMu.RUnlock()
 	policy := p.inbound[id]
-	p.inboundMu.RUnlock()
-	permitted := policy.permits(info)
-	p.snapshotMu.RUnlock()
-	return permitted
+	if !p.permitsSourceLocked(policy, id, info.Source) {
+		return false
+	}
+	return connectip.CheckPacketPolicy(info, connectip.PacketPolicy{
+		EnforceDestination:         true,
+		AllowedDestinations:        policy.destinations,
+		RejectInvalidSource:        true,
+		RejectLinkLocal:            !policy.allowLinkLocal,
+		AllowUninspectableFragment: policy.allowUninspectableFragment,
+	}) == nil
 }
 
 func (p *rawPolicies) permitsSource(id transport.PeerID, source netip.Addr) bool {
 	p.snapshotMu.RLock()
-	p.inboundMu.RLock()
-	policy := p.inbound[id]
-	p.inboundMu.RUnlock()
-	permitted := policy != nil && connectip.AddressInPrefixes(source, policy.sources)
-	p.snapshotMu.RUnlock()
-	return permitted
+	defer p.snapshotMu.RUnlock()
+	return p.permitsSourceLocked(p.inbound[id], id, source)
+}
+
+func (p *rawPolicies) permitsSourceLocked(policy *inboundPacketPolicy, id transport.PeerID, source netip.Addr) bool {
+	if policy == nil {
+		return false
+	}
+	if policy.requireSourceRoute {
+		owner, ok := p.outboundRoutes.lookup(source)
+		if !ok || owner != id {
+			return false
+		}
+		if len(policy.sources) == 0 {
+			return true
+		}
+	}
+	return connectip.AddressInPrefixes(source, policy.sources)
 }

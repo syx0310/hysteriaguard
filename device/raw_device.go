@@ -48,6 +48,8 @@ type RawDeviceConfig struct {
 }
 
 type RawPeerConfig struct {
+	// RequireSourceRoute checks inbound source ownership in the outbound routing table.
+	RequireSourceRoute          bool
 	Transport                   transport.PeerConfig
 	OutboundRoutes              []netip.Prefix
 	InboundSources              []netip.Prefix

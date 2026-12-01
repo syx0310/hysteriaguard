@@ -11,7 +11,7 @@ import (
 	"math"
 	"net/netip"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -402,7 +402,6 @@ func TestManagerReloadRejectsRawDeviceConstructionChanges(t *testing.T) {
 		"interface address": func(c *config.Config) {
 			c.Interface.Address = []string{"192.0.2.1/24"}
 		},
-		"inbound queue": func(c *config.Config) { c.Transport.InboundQueueBytes = 1 << 20 },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -417,7 +416,7 @@ func TestManagerReloadRejectsRawDeviceConstructionChanges(t *testing.T) {
 	}
 
 	compatible, _ := managerTestConfig(t, func(c *config.Config) {
-		c.Transport.HandshakeTimeout = config.Duration(7 * time.Second)
+		c.Interface.IdleTimeout = config.Duration(7 * time.Second)
 	})
 	if err := manager.ReloadConfig(compatible); err != nil {
 		t.Fatalf("compatible reload: %v", err)
@@ -429,83 +428,13 @@ func TestManagerReloadRejectsRawDeviceConstructionChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	runningReload, _ := managerTestConfig(t, func(c *config.Config) {
-		c.Transport.HandshakeTimeout = config.Duration(8 * time.Second)
+		c.Interface.IdleTimeout = config.Duration(8 * time.Second)
 	})
 	if err := manager.ReloadConfig(runningReload); !errors.Is(err, ErrManagerRunning) {
 		t.Fatalf("running reload error = %v", err)
 	}
 	if err := manager.Stop(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestManagerPrevalidatesStaticCapsulePayloadBoundaries(t *testing.T) {
-	addressPrefix := netip.MustParsePrefix("2001:db8::1/128")
-	addressWire, err := connectip.MarshalCapsule(&connectip.AddressAssign{Addresses: []connectip.Address{{Prefix: addressPrefix}}}, connectip.DefaultCapsuleLimits())
-	if err != nil {
-		t.Fatal(err)
-	}
-	addressPayloadBytes := len(addressWire) - 2 // Both capsule header varints are one byte here.
-	routes := prefixesToRoutes([]netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")})
-	routeWire, err := connectip.MarshalCapsule(&connectip.RouteAdvertisement{Routes: routes}, connectip.DefaultCapsuleLimits())
-	if err != nil {
-		t.Fatal(err)
-	}
-	routePayloadBytes := len(routeWire) - 2
-
-	tests := []struct {
-		name      string
-		field     string
-		payload   int
-		configure func(*config.Config)
-	}{
-		{
-			name: "address assignment", field: "AssignedToPeer", payload: addressPayloadBytes,
-			configure: func(c *config.Config) {
-				c.Peers[0].AssignedToPeer = []string{addressPrefix.String()}
-				c.Peers[0].SourceIPs = []string{addressPrefix.String()}
-				c.Peers[0].RoutesToPeer = []string{"10.255.0.1/32"}
-			},
-		},
-		{
-			name: "route advertisement", field: "RoutesToPeer", payload: routePayloadBytes,
-			configure: func(c *config.Config) { c.Peers[0].RoutesToPeer = []string{"2001:db8:1::/64"} },
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			exact, _ := managerTestConfig(t, func(c *config.Config) {
-				test.configure(c)
-				c.Transport.MaxCapsuleBytes = test.payload
-			})
-			manager, err := NewManager(exact, Options{})
-			if err != nil {
-				t.Fatalf("exact payload limit rejected: %v", err)
-			}
-			_ = manager.Close()
-
-			tooSmall, _ := managerTestConfig(t, func(c *config.Config) {
-				test.configure(c)
-				c.Transport.MaxCapsuleBytes = test.payload - 1
-			})
-			if _, err := NewManager(tooSmall, Options{}); err == nil || !strings.Contains(err.Error(), test.field) {
-				t.Fatalf("undersized limit error = %v", err)
-			}
-
-			base, _ := managerTestConfig(t, nil)
-			reloadManager, err := NewManager(base, Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			fingerprint := reloadManager.ConfigFingerprint()
-			if err := reloadManager.ReloadConfig(tooSmall); err == nil || !strings.Contains(err.Error(), test.field) {
-				t.Fatalf("undersized reload error = %v", err)
-			}
-			if reloadManager.ConfigFingerprint() != fingerprint {
-				t.Fatal("failed static capsule reload changed fingerprint")
-			}
-			_ = reloadManager.Close()
-		})
 	}
 }
 
@@ -567,7 +496,9 @@ func TestSessionGenerationUsesConstantStateAcrossCatalogChurn(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 	for index := 1; index <= config.MaxPeers+1; index++ {
 		resolved, peerID := managerTestConfig(t, func(c *config.Config) {
-			c.Peers[0].PeerID = managerIndexedID(uint64(index + 1))
+			if err := c.Peers[0].Token.UnmarshalText([]byte("peer-token-" + strconv.Itoa(index))); err != nil {
+				t.Fatal(err)
+			}
 		})
 		if err := manager.ReloadConfig(resolved); err != nil {
 			t.Fatalf("reload %d: %v", index, err)
@@ -636,24 +567,6 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if one != manager.spec.transport.InboundQueueBytes() {
 		t.Fatalf("single-peer queue = %d", one)
 	}
-	exactResolved, _ := managerTestConfig(t, func(raw *config.Config) {
-		raw.Transport.InboundQueueBytes = 1280
-	})
-	exactManager, err := NewManager(exactResolved, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = exactManager.Close() })
-	exact, err := sessionInboundQueueLimit(&managerRun{
-		spec: exactManager.spec, device: transport.DeviceConfig{MaxInnerPacketSize: 1280},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := 1280; exact != want {
-		t.Fatalf("minimum configured queue = %d, want %d", exact, want)
-	}
-
 	manySpec := *manager.spec
 	manySpec.peers = make(map[transport.PeerID]config.ResolvedPeer, config.MaxPeers)
 	for index := range config.MaxPeers {
@@ -830,30 +743,19 @@ func TestSessionCapsuleStateHasCatalogAggregateBound(t *testing.T) {
 	if wantShare*config.MaxPeers > maximumAggregateSessionCapsuleStateBytes {
 		t.Fatal("derived capsule states exceed aggregate budget")
 	}
-	configured, _ := managerTestConfig(t, func(c *config.Config) {
-		c.Transport.MaxCapsuleStateBytes = 32 << 10
-	})
-	configuredManager, err := NewManager(configured, Options{SessionLimits: session.DefaultLimits()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = configuredManager.Close() })
-	configuredLimits, err := configuredManager.sessionLimits(configuredManager.spec, transport.DeviceConfig{
-		MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if configuredLimits.Capsule.MaxStateBytes != 32<<10 {
-		t.Fatalf("configured session state = %d, want 32 KiB", configuredLimits.Capsule.MaxStateBytes)
-	}
-
 	resolved, _ := managerTestConfig(t, nil)
 	manager, err := NewManager(resolved, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = manager.Close() })
+	single, err := manager.sessionLimits(manager.spec, transport.DeviceConfig{MaxInnerPacketSize: 1280})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.Capsule.MaxStateBytes != manager.spec.transport.MaxCapsuleStateBytes() {
+		t.Fatalf("single peer capsule state limit = %d, want %d", single.Capsule.MaxStateBytes, manager.spec.transport.MaxCapsuleStateBytes())
+	}
 	manySpec := *manager.spec
 	manySpec.peers = make(map[transport.PeerID]config.ResolvedPeer, config.MaxPeers)
 	for index := range config.MaxPeers {
@@ -1226,7 +1128,7 @@ func TestSessionUpPublicationCanBeCanceled(t *testing.T) {
 func TestQLogDirectoryIsCapturedAsAbsolutePath(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	resolved, _ := managerTestConfig(t, func(c *config.Config) { c.Transport.QLogDirectory = "qlog" })
+	resolved, _ := managerTestConfig(t, func(c *config.Config) { c.Interface.QLogDirectory = "qlog" })
 	manager, err := NewManager(resolved, Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -1276,52 +1178,28 @@ func TestCallbacksAfterCloseRunSynchronouslyAndMayReenter(t *testing.T) {
 	}
 }
 
-func TestDynamicCapsuleFlagsAreEnforced(t *testing.T) {
-	denied, deniedID := managerTestConfig(t, func(c *config.Config) {
-		c.Peers[0].AssignedByPeer = []string{"10.0.0.0/24"}
-		c.Peers[0].RoutesByPeer = []string{"10.0.0.0/24"}
-	})
-	deniedManager, err := NewManager(denied, Options{})
+func TestAllowedIPsDoNotAuthorizeRemoteCapsuleChanges(t *testing.T) {
+	resolved, _ := managerTestConfig(t, nil)
+	spec := resolved.Peers()[0]
+	state, err := newPeerCapsuleState(connectip.DefaultCapsuleLimits(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = deniedManager.Close() })
-	deniedSpec := deniedManager.spec.peers[deniedID]
-
-	allowed, allowedID := managerTestConfig(t, func(c *config.Config) {
-		c.Peers[0].AcceptDynamicAddressCapsules = true
-		c.Peers[0].AcceptDynamicRouteCapsules = true
-	})
-	allowedManager, err := NewManager(allowed, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = allowedManager.Close() })
-	allowedSpec := allowedManager.spec.peers[allowedID]
-
-	assign := &connectip.AddressAssign{Addresses: []connectip.Address{{Prefix: netip.MustParsePrefix("10.0.0.1/32")}}}
-	request := &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: netip.MustParsePrefix("10.0.0.1/32")}}}
-	route := &connectip.RouteAdvertisement{Routes: []connectip.Route{{Start: netip.MustParseAddr("10.0.0.1"), End: netip.MustParseAddr("10.0.0.1")}}}
-	if !dynamicCapsuleAllowed(deniedSpec, assign, false, false) || !dynamicCapsuleAllowed(deniedSpec, route, false, false) {
-		t.Fatal("first static capsule within its configured ceiling was rejected")
-	}
-	if dynamicCapsuleAllowed(deniedSpec, assign, true, false) || dynamicCapsuleAllowed(deniedSpec, route, false, true) || dynamicCapsuleAllowed(deniedSpec, request, false, false) {
-		t.Fatal("dynamic capsule was allowed while its flag was disabled")
-	}
-	for _, capsule := range []connectip.Capsule{assign, request, route} {
-		if !dynamicCapsuleAllowed(allowedSpec, capsule, true, true) {
-			t.Fatalf("enabled dynamic capsule %T was rejected", capsule)
+	// This address belongs to the peer's AllowedIPs. It can source traffic,
+	// but the peer cannot assign this address or install routes through capsules.
+	addr := netip.MustParseAddr("10.0.0.1")
+	prefix := netip.PrefixFrom(addr, 32)
+	for _, capsule := range []connectip.Capsule{
+		&connectip.AddressAssign{Addresses: []connectip.Address{{Prefix: prefix}}},
+		&connectip.RouteAdvertisement{Routes: []connectip.Route{{Start: addr, End: addr}}},
+	} {
+		if err := state.Apply(capsule); !errors.Is(err, connectip.ErrPolicyDenied) {
+			t.Fatalf("Apply(%T) = %v, want policy denial", capsule, err)
 		}
 	}
-	state, err := newPeerCapsuleState(connectip.DefaultCapsuleLimits(), deniedSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Apply(assign); err != nil {
-		t.Fatalf("first static address assignment did not fit configured ceiling: %v", err)
-	}
-	if err := state.Apply(route); err != nil {
-		t.Fatalf("first static route advertisement did not fit configured ceiling: %v", err)
+	request := &connectip.AddressRequest{Addresses: []connectip.Address{{RequestID: 1, Prefix: prefix}}}
+	if dynamicCapsuleAllowed(spec, request, false, false) {
+		t.Fatal("peer was allowed to request a dynamic address")
 	}
 }
 
@@ -1347,28 +1225,17 @@ func TestResolveEndpointAndJitterAreBounded(t *testing.T) {
 
 func managerTestConfig(t testing.TB, mutate func(*config.Config)) (*config.ResolvedConfig, transport.PeerID) {
 	t.Helper()
-	var token config.SecretRef
-	if err := token.UnmarshalText([]byte("env:MANAGER_TEST_TOKEN")); err != nil {
+	raw, err := config.Load([]byte(`[Interface]
+Name = hg0
+Address = 10.255.0.1/24
+
+[Peer]
+Endpoint = server.example:443
+Token = env:MANAGER_TEST_TOKEN
+AllowedIPs = 10.0.0.0/24
+`))
+	if err != nil {
 		t.Fatal(err)
-	}
-	raw := &config.Config{
-		Version: config.CurrentVersion,
-		Interface: config.InterfaceConfig{
-			Name:    "hg0",
-			Address: []string{"10.255.0.1/24"},
-			MTU:     1280,
-			PeerID:  managerEncodedID(1),
-		},
-		Peers: []config.PeerConfig{{
-			PeerID:      managerEncodedID(2),
-			Role:        config.RoleDial,
-			AuthProfile: config.ProfileMasqueradeToken,
-			Endpoint:    "server.example:443",
-			ServerName:  "server.example",
-			SPKIPin:     managerSPKIPin(2),
-			Token:       token,
-			AllowedIPs:  []string{"10.0.0.0/24"},
-		}},
 	}
 	if mutate != nil {
 		mutate(raw)
@@ -1383,20 +1250,6 @@ func managerTestConfig(t testing.TB, mutate func(*config.Config)) (*config.Resol
 		t.Fatal(err)
 	}
 	return resolved, transport.PeerID(resolved.Peers()[0].PeerID())
-}
-
-func managerEncodedID(value byte) string {
-	return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32))
-}
-
-func managerIndexedID(value uint64) string {
-	var id [32]byte
-	binary.BigEndian.PutUint64(id[len(id)-8:], value)
-	return base64.RawURLEncoding.EncodeToString(id[:])
-}
-
-func managerSPKIPin(value byte) string {
-	return "sha256:" + base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{value}, 32))
 }
 
 func managerStrongToken(value byte) string {

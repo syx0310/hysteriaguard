@@ -5,8 +5,10 @@ package hysteria
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	quic "github.com/apernet/quic-go"
@@ -15,16 +17,16 @@ import (
 	"github.com/apernet/quic-go/qlogwriter"
 
 	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 func TestCustomQUICTracerPreservesQLogDirectoryOverride(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	resolved, _ := managerTestConfig(t, func(raw *config.Config) {
-		raw.Transport.QLogDirectory = "qlog"
-		raw.Peers[0].FallbackCongestion = "reno"
+		raw.Interface.QLogDirectory = "qlog"
 	})
-	external := new(qlogwriter.FileSeq)
+	external := new(captureQLog)
 	tracerCalls := 0
 	manager, err := NewManager(resolved, Options{QUICTracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
 		tracerCalls++
@@ -45,19 +47,37 @@ func TestCustomQUICTracerPreservesQLogDirectoryOverride(t *testing.T) {
 		t.Fatalf("custom tracer created overridden qlog directory: %v", err)
 	}
 
-	trace := manager.quicConfig(run).Tracer(context.Background(), true, quic.ConnectionID{})
-	if trace != external || tracerCalls != 1 {
-		t.Fatalf("got trace %T from %d calls", trace, tracerCalls)
+	trace := manager.quicConfig(run, 0).Tracer(context.Background(), true, quic.ConnectionID{})
+	recorder := trace.AddProducer()
+	recorder.RecordEvent(h3qlog.FrameCreated{Frame: testAuthFrame(connectip.HeaderAuth)})
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
 	}
+	frame, ok := external.event.(h3qlog.FrameCreated)
+	if tracerCalls != 1 || !ok || frame.Frame.Frame.(h3qlog.HeadersFrame).HeaderFields[0].Value != "<redacted>" {
+		t.Fatal("custom trace did not receive the redacted HTTP/3 event")
+	}
+}
+
+type captureQLog struct{ event qlogwriter.Event }
+
+func (c *captureQLog) AddProducer() qlogwriter.Recorder   { return c }
+func (c *captureQLog) RecordEvent(event qlogwriter.Event) { c.event = event }
+func (c *captureQLog) Close() error                       { return nil }
+func testAuthFrame(name string) h3qlog.Frame {
+	return h3qlog.Frame{Frame: h3qlog.HeadersFrame{HeaderFields: []h3qlog.HeaderField{{Name: name, Value: "secret-not-for-qlog"}}}}
 }
 
 func TestQLogFileRecordsQUICAndHTTP3Events(t *testing.T) {
 	directory := t.TempDir()
 	manager := new(Manager)
-	trace := manager.qlogTracer(directory)(context.Background(), true, quic.ConnectionIDFromBytes([]byte{1, 2, 3}))
+	run := &managerRun{spec: new(runtimeConfig), qlogDirectory: directory}
+	trace := manager.quicConfig(run, 0).Tracer(context.Background(), true, quic.ConnectionIDFromBytes([]byte{1, 2, 3}))
 	recorder := trace.AddProducer()
 	recorder.RecordEvent(qlog.MetricsUpdated{CongestionWindow: 32_000})
 	recorder.RecordEvent(h3qlog.DatagramCreated{QuarterStreamID: 1})
+	recorder.RecordEvent(h3qlog.FrameCreated{Frame: testAuthFrame(connectip.HeaderAuth)})
+	recorder.RecordEvent(h3qlog.FrameParsed{Frame: testAuthFrame(strings.ToLower(connectip.HeaderAuth))})
 	if err := recorder.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -73,5 +93,32 @@ func TestQLogFileRecordsQUICAndHTTP3Events(t *testing.T) {
 		if !bytes.Contains(data, []byte(want)) {
 			t.Errorf("qlog file missing %q", want)
 		}
+	}
+	if bytes.Contains(data, []byte("secret-not-for-qlog")) {
+		t.Fatal("file trace contains an authentication credential")
+	}
+	var redacted int
+	for _, record := range bytes.Split(data, []byte{qlogwriter.RecordSeparator}) {
+		if len(bytes.TrimSpace(record)) == 0 {
+			continue
+		}
+		var event struct {
+			Data struct {
+				Frame struct {
+					Headers []struct{ Name, Value string }
+				}
+			}
+		}
+		if err := json.Unmarshal(record, &event); err != nil {
+			t.Fatal(err)
+		}
+		for _, header := range event.Data.Frame.Headers {
+			if strings.EqualFold(header.Name, connectip.HeaderAuth) && header.Value == "<redacted>" {
+				redacted++
+			}
+		}
+	}
+	if redacted != 2 {
+		t.Fatalf("redacted send/receive headers = %d, want 2", redacted)
 	}
 }

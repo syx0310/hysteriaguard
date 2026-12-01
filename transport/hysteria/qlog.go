@@ -14,7 +14,10 @@ import (
 	"time"
 
 	quic "github.com/apernet/quic-go"
+	h3qlog "github.com/apernet/quic-go/http3/qlog"
 	"github.com/apernet/quic-go/qlogwriter"
+
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 const (
@@ -62,17 +65,11 @@ func (m *Manager) prepareRunObservability(run *managerRun) error {
 	return nil
 }
 
-func (m *Manager) keepAlivePeriod() time.Duration {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.spec.transport.KeepAlive()
-}
-
-func (m *Manager) quicConfig(run *managerRun) *quic.Config {
+func (m *Manager) quicConfig(run *managerRun, keepAlive time.Duration) *quic.Config {
 	quicConfig := (QUICConfig{
 		HandshakeIdleTimeout: run.spec.transport.HandshakeTimeout(),
 		MaxIdleTimeout:       run.spec.transport.IdleTimeout(),
-		KeepAlivePeriod:      m.keepAlivePeriod(),
+		KeepAlivePeriod:      keepAlive,
 		DisablePMTUD:         run.spec.transport.DisablePMTUD(),
 	}).Build()
 	quicConfig.InitialStreamReceiveWindow = controlStreamInitialWindow
@@ -81,11 +78,16 @@ func (m *Manager) quicConfig(run *managerRun) *quic.Config {
 	quicConfig.MaxConnectionReceiveWindow = controlConnectionMaximumWindow
 	quicConfig.MaxIncomingStreams = 8
 	quicConfig.MaxIncomingUniStreams = 16
-	if m.options.QUICTracer != nil {
-		quicConfig.Tracer = m.options.QUICTracer
-	} else if run.qlogDirectory != "" {
-		quicConfig.Tracer = m.qlogTracer(run.qlogDirectory)
+	tracer := m.options.QUICTracer
+	if tracer == nil && run.qlogDirectory != "" {
+		tracer = m.qlogTracer(run.qlogDirectory)
 	}
+	quicConfig.Tracer = h3qlog.RedactHeaders(tracer, func(name, value string) string {
+		if strings.EqualFold(name, connectip.HeaderAuth) {
+			return "<redacted>"
+		}
+		return value
+	})
 	return quicConfig
 }
 

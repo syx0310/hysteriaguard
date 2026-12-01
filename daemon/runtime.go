@@ -49,6 +49,7 @@ func prepareRuntimeMetricsServer(address string, metrics *hysteria.Metrics, rawD
 }
 
 type Dependencies struct {
+	HookRunner         HookRunner
 	LoadResolved       func(string, config.ResolveOptions) (*config.ResolvedConfig, error)
 	NewManager         func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error)
 	CreateTUN          func(string, int) (tun.Device, error)
@@ -75,15 +76,16 @@ type deployment struct {
 type Runtime struct {
 	opMu sync.Mutex
 
-	builder     Builder
-	configPath  string
-	manager     RuntimeManager
-	device      RuntimeDevice
-	metrics     *hysteria.Metrics
-	metricsHTTP *MetricsServer
-	current     deployment
-	actual      PeerCatalog
-	errors      chan error
+	builder       Builder
+	configPath    string
+	interfaceName string
+	manager       RuntimeManager
+	device        RuntimeDevice
+	metrics       *hysteria.Metrics
+	metricsHTTP   *MetricsServer
+	current       deployment
+	actual        PeerCatalog
+	errors        chan error
 
 	closeOnce sync.Once
 	closeErr  error
@@ -94,6 +96,9 @@ type Runtime struct {
 func (b Builder) withDefaults() Builder {
 	if b.Logger == nil {
 		b.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	if b.Dependencies.HookRunner == nil {
+		b.Dependencies.HookRunner = ShellHookRunner{}
 	}
 	if b.Dependencies.LoadResolved == nil {
 		b.Dependencies.LoadResolved = config.LoadFileAndResolve
@@ -209,6 +214,12 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, failWithCleanup(err, closeManager(manager))
 	}
+	if err := runHooks(ctx, b.Dependencies.HookRunner, PreUp, interfaceConfig.PreUp(), interfaceConfig.Name()); err != nil {
+		return nil, failWithCleanup(err, closeManager(manager))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeManager(manager))
+	}
 	tunDevice, err := b.Dependencies.CreateTUN(interfaceConfig.Name(), interfaceConfig.MTU())
 	if err != nil {
 		return nil, failWithCleanup(fmt.Errorf("create TUN: %w", err), closeTUNAndManager(tunDevice, manager))
@@ -274,20 +285,25 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	if err := rawDevice.Up(); err != nil {
 		return nil, failWithCleanup(fmt.Errorf("start raw device: %w", err), closeRawAndMetrics(rawDevice, metricsServer))
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
+	err = runHooks(ctx, b.Dependencies.HookRunner, PostUp, interfaceConfig.PostUp(), actualName)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return nil, failWithCleanup(err, stopWithHooks(b.Dependencies.HookRunner, interfaceConfig, actualName, rawDevice, metricsServer))
 	}
 	runtime := &Runtime{
-		builder:     b,
-		configPath:  path,
-		manager:     manager,
-		device:      rawDevice,
-		metrics:     metrics,
-		metricsHTTP: metricsServer,
-		current:     next,
-		actual:      actual,
-		errors:      make(chan error, 1),
-		closed:      make(chan struct{}),
+		builder:       b,
+		configPath:    path,
+		interfaceName: actualName,
+		manager:       manager,
+		device:        rawDevice,
+		metrics:       metrics,
+		metricsHTTP:   metricsServer,
+		current:       next,
+		actual:        actual,
+		errors:        make(chan error, 1),
+		closed:        make(chan struct{}),
 	}
 	if metricsServer != nil {
 		metricsServer.Start()
@@ -562,6 +578,16 @@ func closeRawAndMetrics(rawDevice RuntimeDevice, metrics *MetricsServer) error {
 	return errors.Join(metricsErr, rawErr)
 }
 
+// Rollback and shutdown get a fresh context so canceled startup or reload
+// work cannot suppress teardown. Each shell command has its own deadline.
+func stopWithHooks(runner HookRunner, iface config.ResolvedInterface, name string, raw RuntimeDevice, metrics *MetricsServer) error {
+	ctx := context.Background()
+	before := runHooks(ctx, runner, PreDown, iface.PreDown(), name)
+	closed := closeRawAndMetrics(raw, metrics)
+	after := runHooks(ctx, runner, PostDown, iface.PostDown(), name)
+	return errors.Join(before, closed, after)
+}
+
 func closeMetricsServer(server *MetricsServer) error {
 	if server == nil {
 		return nil
@@ -578,7 +604,7 @@ func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		r.opMu.Lock()
 		defer r.opMu.Unlock()
-		r.closeErr = errors.Join(closeMetricsServer(r.metricsHTTP), r.device.Close())
+		r.closeErr = stopWithHooks(r.builder.Dependencies.HookRunner, r.current.resolved.Interface(), r.interfaceName, r.device, r.metricsHTTP)
 		r.serviceWG.Wait()
 		close(r.closed)
 		close(r.errors)

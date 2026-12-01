@@ -1,0 +1,63 @@
+# Copy the six active lines to hg0.conf for a public-certificate client.
+# Set HG_PEER_TOKEN to the server's token (generate one with hysteriaguard genkey).
+# The endpoint hostname supplies the TLS server name. PersistentKeepalive defaults to 0.
+[Interface]
+Address = 10.70.0.2/32
+[Peer]
+Endpoint = vpn.example.org:4433
+Token = env:HG_PEER_TOKEN
+AllowedIPs = 10.80.0.0/16
+
+# Each block below is a separate configuration. To use one, copy it into
+# its own .conf file and remove the leading "# " from its settings.
+
+# Token server, with Salamander and Linux forwarding rules. On its client,
+# add Salamander = env:HG_SALAMANDER under [Interface] with the same secret.
+# [Interface]
+# Address = 10.70.0.1/24
+# ListenPort = 4433
+# TLSCert = /etc/hysteriaguard/server-chain.pem
+# TLSKey = /etc/hysteriaguard/server-key.pem
+# Salamander = env:HG_SALAMANDER
+# PostUp = iptables -A FORWARD -i %i -s 10.70.0.2/32 -d 10.80.0.0/16 -j ACCEPT
+# PostDown = iptables -D FORWARD -i %i -s 10.70.0.2/32 -d 10.80.0.0/16 -j ACCEPT
+# [Peer]
+# Token = env:HG_PEER_TOKEN
+# AllowedIPs = 10.70.0.2/32
+
+# Client for a self-signed server on a bare IP. Replace the example pin
+# with the server leaf certificate's SHA-256 public-key (SPKI) digest.
+# To obtain the base64 portion from a leaf certificate:
+# openssl x509 -in leaf.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A
+# [Interface]
+# Address = 10.70.0.2/32
+# [Peer]
+# Endpoint = 192.0.2.10:4433
+# Insecure = true
+# SPKIPin = sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+# PersistentKeepalive = 25s
+# Token = env:HG_PEER_TOKEN
+# AllowedIPs = 10.80.0.0/16
+
+# mTLS server. Each accept peer pins a distinct client leaf public key.
+# A separate [Peer] with Token and its own AllowedIPs can share this listener.
+# [Interface]
+# Address = 10.70.0.1/24
+# ListenPort = 4433
+# TLSCert = /etc/hysteriaguard/server-chain.pem
+# TLSKey = /etc/hysteriaguard/server-key.pem
+# ClientCA = /etc/hysteriaguard/client-ca.pem
+# [Peer]
+# SPKIPin = sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+# AllowedIPs = 10.70.0.2/32
+
+# mTLS client. The server's peer pin must match client-cert.pem.
+# CAFile selects a private server CA. Omit it for a publicly trusted server.
+# [Interface]
+# Address = 10.70.0.2/32
+# [Peer]
+# Endpoint = vpn.example.org:4433
+# CAFile = /etc/hysteriaguard/server-ca.pem
+# TLSCert = /etc/hysteriaguard/client-cert.pem
+# TLSKey = /etc/hysteriaguard/client-key.pem
+# AllowedIPs = 10.80.0.0/16

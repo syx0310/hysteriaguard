@@ -21,10 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
-
-	toml "github.com/pelletier/go-toml/v2"
 )
 
 const (
@@ -32,10 +29,7 @@ const (
 	MaxCredentialMaterialBytes = 16 << 20
 )
 
-var (
-	ErrSPKIPinMismatch   = errors.New("TLS peer certificate SPKI does not match the configured pin")
-	ErrPinnedCertificate = errors.New("TLS peer certificate cannot be verified against the configured pin")
-)
+var ErrSPKIPinMismatch = errors.New("TLS peer certificate SPKI does not match the configured pin")
 
 // ResolveOptions contains injectable process inputs. Nil functions select the
 // process environment. Credential files always use bounded reads.
@@ -165,9 +159,12 @@ type ResolvedInterface struct {
 	name          string
 	addresses     []netip.Prefix
 	mtu           int
-	peerID        [32]byte
+	preUp         []string
+	postUp        []string
+	preDown       []string
+	postDown      []string
 	listenAddress HostPort
-	authProfile   AuthProfile
+	clientAuth    tls.ClientAuthType
 	serverKeyPair resolvedKeyPair
 	clientCAs     *x509.CertPool
 	masqueradeURL string
@@ -178,15 +175,17 @@ type ResolvedInterface struct {
 func (i ResolvedInterface) Salamander() []byte        { return bytes.Clone(i.salamander) }
 func (i ResolvedInterface) Name() string              { return i.name }
 func (i ResolvedInterface) MTU() int                  { return i.mtu }
-func (i ResolvedInterface) PeerID() [32]byte          { return i.peerID }
+func (i ResolvedInterface) PreUp() []string           { return slicesClone(i.preUp) }
+func (i ResolvedInterface) PostUp() []string          { return slicesClone(i.postUp) }
+func (i ResolvedInterface) PreDown() []string         { return slicesClone(i.preDown) }
+func (i ResolvedInterface) PostDown() []string        { return slicesClone(i.postDown) }
 func (i ResolvedInterface) ListenAddress() HostPort   { return i.listenAddress }
-func (i ResolvedInterface) AuthProfile() AuthProfile  { return i.authProfile }
 func (i ResolvedInterface) MasqueradeURL() string     { return i.masqueradeURL }
 func (i ResolvedInterface) FwMark() uint32            { return i.fwMark }
 func (i ResolvedInterface) BindInterface() string     { return i.bindInterface }
 func (i ResolvedInterface) Addresses() []netip.Prefix { return slicesClone(i.addresses) }
 func (i ResolvedInterface) String() string {
-	return fmt.Sprintf("interface=%s peer_id=%s credentials=<redacted>", i.name, encodePeerID(i.peerID))
+	return fmt.Sprintf("interface=%s credentials=<redacted>", i.name)
 }
 func (i ResolvedInterface) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, i.String())
@@ -216,8 +215,8 @@ func (i ResolvedInterface) ServerTLSConfig() (*tls.Config, bool) {
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{*certificate},
 	}
-	if i.authProfile == ProfileSecureMTLS {
-		config.ClientAuth = tls.RequireAndVerifyClientCert
+	if i.clientAuth != tls.NoClientCert {
+		config.ClientAuth = i.clientAuth
 		config.ClientCAs, _ = i.ClientCAs()
 	}
 	return config, true
@@ -231,48 +230,33 @@ func (i ResolvedInterface) clone() ResolvedInterface {
 
 // ResolvedTransport contains process-wide runtime limits.
 type ResolvedTransport struct {
-	handshakeTimeout              time.Duration
-	idleTimeout                   time.Duration
-	keepAlive                     time.Duration
-	disableKeepAlive              bool
-	disablePMTUD                  bool
-	ignoreClientBandwidth         bool
-	queueBytes                    int
-	inboundQueueBytes             int
-	maxCapsuleBytes               int
-	maxCapsuleStateBytes          int
-	maxUnauthenticatedConnections int
-	authAttemptsPerSecond         int
-	authBurst                     int
-	connectIPPath                 string
-	socketReceiveBytes            int
-	socketSendBytes               int
-	metricsListenAddress          string
-	qlogDirectory                 string
+	idleTimeout           time.Duration
+	disablePMTUD          bool
+	ignoreClientBandwidth bool
+	metricsListenAddress  string
+	qlogDirectory         string
 }
 
-func (t ResolvedTransport) HandshakeTimeout() time.Duration { return t.handshakeTimeout }
+func (t ResolvedTransport) HandshakeTimeout() time.Duration { return 10 * time.Second }
 func (t ResolvedTransport) IdleTimeout() time.Duration      { return t.idleTimeout }
-func (t ResolvedTransport) KeepAlive() time.Duration        { return t.keepAlive }
-func (t ResolvedTransport) DisableKeepAlive() bool          { return t.disableKeepAlive }
 func (t ResolvedTransport) DisablePMTUD() bool              { return t.disablePMTUD }
 func (t ResolvedTransport) IgnoreClientBandwidth() bool     { return t.ignoreClientBandwidth }
-func (t ResolvedTransport) QueueBytes() int                 { return t.queueBytes }
-func (t ResolvedTransport) InboundQueueBytes() int          { return t.inboundQueueBytes }
-func (t ResolvedTransport) MaxCapsuleBytes() int            { return t.maxCapsuleBytes }
-func (t ResolvedTransport) MaxCapsuleStateBytes() int       { return t.maxCapsuleStateBytes }
+func (t ResolvedTransport) QueueBytes() int                 { return DefaultQueueBytes }
+func (t ResolvedTransport) InboundQueueBytes() int          { return DefaultQueueBytes }
+func (t ResolvedTransport) MaxCapsuleBytes() int            { return DefaultMaxCapsuleBytes }
+func (t ResolvedTransport) MaxCapsuleStateBytes() int       { return DefaultMaxCapsuleStateBytes }
 func (t ResolvedTransport) MaxUnauthenticatedConnections() int {
-	return t.maxUnauthenticatedConnections
+	return DefaultMaxUnauthenticatedConns
 }
-func (t ResolvedTransport) AuthAttemptsPerSecond() int   { return t.authAttemptsPerSecond }
-func (t ResolvedTransport) AuthBurst() int               { return t.authBurst }
-func (t ResolvedTransport) ConnectIPPath() string        { return t.connectIPPath }
-func (t ResolvedTransport) SocketReceiveBytes() int      { return t.socketReceiveBytes }
-func (t ResolvedTransport) SocketSendBytes() int         { return t.socketSendBytes }
+func (t ResolvedTransport) AuthAttemptsPerSecond() int   { return DefaultAuthAttemptsPerSecond }
+func (t ResolvedTransport) AuthBurst() int               { return DefaultAuthBurst }
+func (t ResolvedTransport) ConnectIPPath() string        { return DefaultConnectIPPath }
+func (t ResolvedTransport) SocketReceiveBytes() int      { return 0 }
+func (t ResolvedTransport) SocketSendBytes() int         { return 0 }
 func (t ResolvedTransport) MetricsListenAddress() string { return t.metricsListenAddress }
 func (t ResolvedTransport) QLogDirectory() string        { return t.qlogDirectory }
 func (t ResolvedTransport) String() string {
-	return fmt.Sprintf("transport queue_bytes=%d inbound_queue_bytes=%d qlog=<redacted>", t.queueBytes, t.inboundQueueBytes)
+	return fmt.Sprintf("transport queue_bytes=%d inbound_queue_bytes=%d qlog=<redacted>", t.QueueBytes(), t.InboundQueueBytes())
 }
 func (t ResolvedTransport) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, t.String())
@@ -286,40 +270,28 @@ func (t ResolvedTransport) MarshalJSON() ([]byte, error) {
 // tokens only for dial peers, which must send them. Accept peers keep only the
 // SHA-256 digest used by constant-time matching.
 type ResolvedPeer struct {
-	salamander                   []byte
-	peerID                       [32]byte
-	role                         Role
-	authProfile                  AuthProfile
-	endpoint                     HostPort
-	serverName                   string
-	rootCAs                      *x509.CertPool
-	spkiPin                      [32]byte
-	hasSPKIPin                   bool
-	clientKeyPair                resolvedKeyPair
-	token                        []byte
-	tokenDigest                  [32]byte
-	hasToken                     bool
-	allowedIPs                   []netip.Prefix
-	sourceIPs                    []netip.Prefix
-	assignedToPeer               []netip.Prefix
-	assignedByPeer               []netip.Prefix
-	routesToPeer                 []netip.Prefix
-	routesByPeer                 []netip.Prefix
-	acceptDynamicAddressCapsules bool
-	acceptDynamicRouteCapsules   bool
-	allowLinkLocal               bool
-	allowUninspectableFragments  bool
-	maxTx                        uint64
-	maxRx                        uint64
-	fallbackCongestion           string
-	bbrProfile                   string
-	disableLossCompensation      bool
-	queueBytes                   int
-	reconnectMin                 time.Duration
-	reconnectMax                 time.Duration
-	duplicateSessionPolicy       string
+	persistentKeepalive time.Duration
+	insecure            bool
+	salamander          []byte
+	peerID              [32]byte
+	role                Role
+	authProfile         AuthProfile
+	endpoint            HostPort
+	serverName          string
+	rootCAs             *x509.CertPool
+	spkiPin             [32]byte
+	hasSPKIPin          bool
+	clientKeyPair       resolvedKeyPair
+	token               []byte
+	tokenDigest         [32]byte
+	hasToken            bool
+	allowedIPs          []netip.Prefix
+	maxTx               uint64
+	maxRx               uint64
+	bbrProfile          string
 }
 
+func (p ResolvedPeer) PersistentKeepalive() time.Duration { return p.persistentKeepalive }
 func (p ResolvedPeer) Salamander() []byte                 { return bytes.Clone(p.salamander) }
 func (p ResolvedPeer) PeerID() [32]byte                   { return p.peerID }
 func (p ResolvedPeer) Role() Role                         { return p.role }
@@ -329,23 +301,23 @@ func (p ResolvedPeer) ServerName() string                 { return p.serverName 
 func (p ResolvedPeer) HasToken() bool                     { return p.hasToken }
 func (p ResolvedPeer) MaxTx() uint64                      { return p.maxTx }
 func (p ResolvedPeer) MaxRx() uint64                      { return p.maxRx }
-func (p ResolvedPeer) FallbackCongestion() string         { return p.fallbackCongestion }
+func (p ResolvedPeer) FallbackCongestion() string         { return "bbr" }
 func (p ResolvedPeer) BBRProfile() string                 { return p.bbrProfile }
-func (p ResolvedPeer) DisableLossCompensation() bool      { return p.disableLossCompensation }
-func (p ResolvedPeer) QueueBytes() int                    { return p.queueBytes }
-func (p ResolvedPeer) ReconnectMin() time.Duration        { return p.reconnectMin }
-func (p ResolvedPeer) ReconnectMax() time.Duration        { return p.reconnectMax }
-func (p ResolvedPeer) DuplicateSessionPolicy() string     { return p.duplicateSessionPolicy }
-func (p ResolvedPeer) AcceptDynamicAddressCapsules() bool { return p.acceptDynamicAddressCapsules }
-func (p ResolvedPeer) AcceptDynamicRouteCapsules() bool   { return p.acceptDynamicRouteCapsules }
-func (p ResolvedPeer) AllowLinkLocal() bool               { return p.allowLinkLocal }
-func (p ResolvedPeer) AllowUninspectableFragments() bool  { return p.allowUninspectableFragments }
+func (p ResolvedPeer) DisableLossCompensation() bool      { return false }
+func (p ResolvedPeer) QueueBytes() int                    { return DefaultQueueBytes }
+func (p ResolvedPeer) ReconnectMin() time.Duration        { return time.Second }
+func (p ResolvedPeer) ReconnectMax() time.Duration        { return 30 * time.Second }
+func (p ResolvedPeer) DuplicateSessionPolicy() string     { return "replace-old" }
+func (p ResolvedPeer) AcceptDynamicAddressCapsules() bool { return false }
+func (p ResolvedPeer) AcceptDynamicRouteCapsules() bool   { return false }
+func (p ResolvedPeer) AllowLinkLocal() bool               { return false }
+func (p ResolvedPeer) AllowUninspectableFragments() bool  { return false }
 func (p ResolvedPeer) AllowedIPs() []netip.Prefix         { return slicesClone(p.allowedIPs) }
-func (p ResolvedPeer) SourceIPs() []netip.Prefix          { return slicesClone(p.sourceIPs) }
-func (p ResolvedPeer) AssignedToPeer() []netip.Prefix     { return slicesClone(p.assignedToPeer) }
-func (p ResolvedPeer) AssignedByPeer() []netip.Prefix     { return slicesClone(p.assignedByPeer) }
-func (p ResolvedPeer) RoutesToPeer() []netip.Prefix       { return slicesClone(p.routesToPeer) }
-func (p ResolvedPeer) RoutesByPeer() []netip.Prefix       { return slicesClone(p.routesByPeer) }
+func (p ResolvedPeer) SourceIPs() []netip.Prefix          { return p.AllowedIPs() }
+func (p ResolvedPeer) AssignedToPeer() []netip.Prefix     { return nil }
+func (p ResolvedPeer) AssignedByPeer() []netip.Prefix     { return nil }
+func (p ResolvedPeer) RoutesToPeer() []netip.Prefix       { return nil }
+func (p ResolvedPeer) RoutesByPeer() []netip.Prefix       { return nil }
 func (p ResolvedPeer) String() string {
 	return fmt.Sprintf("peer_id=%s role=%s credentials=<redacted>", encodePeerID(p.peerID), p.role)
 }
@@ -386,18 +358,11 @@ func (p ResolvedPeer) ClientTLSConfig() (*tls.Config, bool) {
 	}
 	if p.hasSPKIPin {
 		pin := p.spkiPin
-		if config.RootCAs == nil {
-			// Pin-only mode replaces the system trust decision with an explicit
-			// x509 verification rooted at the pinned leaf.
-			config.InsecureSkipVerify = true // verified by VerifyConnection below
-			serverName := p.serverName
-			config.VerifyConnection = func(state tls.ConnectionState) error {
-				return verifyPinnedServerConnection(state, pin, serverName)
-			}
-		} else {
-			config.VerifyConnection = func(state tls.ConnectionState) error {
-				return verifyConnectionSPKI(state, pin)
-			}
+		// Pin-only verification is an explicit opt-in. Otherwise the TLS
+		// handshake verifies the chain and hostname before checking the pin.
+		config.InsecureSkipVerify = p.insecure
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			return verifyConnectionSPKI(state, pin)
 		}
 	}
 	return config, true
@@ -410,33 +375,6 @@ func verifyConnectionSPKI(state tls.ConnectionState, pin [32]byte) error {
 	digest := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	if subtle.ConstantTimeCompare(digest[:], pin[:]) != 1 {
 		return ErrSPKIPinMismatch
-	}
-	return nil
-}
-
-func verifyPinnedServerConnection(state tls.ConnectionState, pin [32]byte, serverName string) error {
-	if err := verifyConnectionSPKI(state, pin); err != nil {
-		return err
-	}
-	leaf := state.PeerCertificates[0]
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
-	intermediates := x509.NewCertPool()
-	for _, certificate := range state.PeerCertificates[1:] {
-		if certificate == nil {
-			return ErrPinnedCertificate
-		}
-		intermediates.AddCert(certificate)
-	}
-	_, err := leaf.Verify(x509.VerifyOptions{
-		DNSName:       serverName,
-		Intermediates: intermediates,
-		Roots:         roots,
-		CurrentTime:   time.Now(),
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	})
-	if err != nil {
-		return ErrPinnedCertificate
 	}
 	return nil
 }
@@ -456,11 +394,6 @@ func (p ResolvedPeer) MatchesToken(candidate []byte) bool {
 
 func (p ResolvedPeer) clone() ResolvedPeer {
 	p.allowedIPs = slicesClone(p.allowedIPs)
-	p.sourceIPs = slicesClone(p.sourceIPs)
-	p.assignedToPeer = slicesClone(p.assignedToPeer)
-	p.assignedByPeer = slicesClone(p.assignedByPeer)
-	p.routesToPeer = slicesClone(p.routesToPeer)
-	p.routesByPeer = slicesClone(p.routesByPeer)
 	p.token = bytes.Clone(p.token)
 	p.clientKeyPair = p.clientKeyPair.clone()
 	return p
@@ -513,7 +446,7 @@ func (c *ResolvedConfig) Peer(id [32]byte) (ResolvedPeer, bool) {
 	return ResolvedPeer{}, false
 }
 
-// MatchAcceptToken validates the public token encoding, then performs the same
+// MatchAcceptToken validates the token length, then performs the same
 // amount of digest comparison work for every token-authenticated accept peer.
 func (c *ResolvedConfig) MatchAcceptToken(candidate []byte) (ResolvedPeer, bool) {
 	if c == nil || validateToken(candidate) != nil {
@@ -544,7 +477,7 @@ func (c *ResolvedConfig) Fingerprint() [32]byte {
 }
 
 // EqualExceptKeepAlive compares every normalized setting and credential except
-// the transport keepalive policy, which a dialer can change between sessions.
+// each peer's keepalive interval, which can change between sessions.
 func (c *ResolvedConfig) EqualExceptKeepAlive(other *ResolvedConfig) bool {
 	return c != nil && other != nil && c.withoutKeepAlive == other.withoutKeepAlive
 }
@@ -599,7 +532,7 @@ func LoadAndResolve(data []byte, options ResolveOptions) (*ResolvedConfig, error
 func LoadFileAndResolve(path string, options ResolveOptions) (*ResolvedConfig, error) {
 	config, err := LoadFile(path)
 	if err != nil {
-		return nil, errors.New("configuration file cannot be loaded")
+		return nil, fmt.Errorf("load configuration: %w", err)
 	}
 	return Resolve(config, options)
 }
@@ -620,80 +553,71 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 	}
 	credentials := newCredentialResolver()
 
-	localPeerID, _ := ParsePeerID(normalized.Interface.PeerID)
+	iface := normalized.Interface
 	resolved := &ResolvedConfig{
 		interfaceConfig: ResolvedInterface{
-			name:          normalized.Interface.Name,
-			addresses:     mustParseAddresses(normalized.Interface.Address),
-			mtu:           normalized.Interface.MTU,
-			peerID:        localPeerID,
-			authProfile:   normalized.Interface.AuthProfile,
-			masqueradeURL: normalized.Interface.MasqueradeURL,
-			fwMark:        normalized.Interface.FwMark,
-			bindInterface: normalized.Interface.BindInterface,
+			name:          iface.Name,
+			addresses:     mustParseAddresses(iface.Address),
+			mtu:           iface.MTU,
+			preUp:         iface.PreUp,
+			postUp:        iface.PostUp,
+			preDown:       iface.PreDown,
+			postDown:      iface.PostDown,
+			masqueradeURL: iface.MasqueradeURL,
+			fwMark:        iface.FwMark,
+			bindInterface: iface.BindInterface,
 		},
-		transport: resolvedTransport(normalized.Transport),
-		peers:     make([]ResolvedPeer, 0, len(normalized.Peers)),
+		transport: ResolvedTransport{
+			idleTimeout:           iface.IdleTimeout.Duration(),
+			disablePMTUD:          iface.DisablePMTUD,
+			ignoreClientBandwidth: iface.IgnoreClientBandwidth,
+			metricsListenAddress:  iface.MetricsListenAddress,
+			qlogDirectory:         iface.QLogDirectory,
+		},
+		peers: make([]ResolvedPeer, 0, len(normalized.Peers)),
 	}
 	credentialDigests := make([][32]byte, 0, 3*len(normalized.Peers)+3)
-	if normalized.Interface.Salamander != "" {
-		key, err := normalized.Interface.Salamander.resolve(lookupEnv, credentials)
+	if iface.Salamander != "" {
+		key, err := iface.Salamander.resolve(lookupEnv, credentials)
 		if err != nil {
 			return nil, fmt.Errorf("Interface.Salamander: %w", err)
 		}
 		resolved.interfaceConfig.salamander = key
 		credentialDigests = append(credentialDigests, sha256.Sum256(key))
 	}
-	if normalized.Interface.ListenAddress != "" {
-		resolved.interfaceConfig.listenAddress = mustParseHostPort(normalized.Interface.ListenAddress)
-		pair, serverSPKI, err := resolveKeyPair(credentials, "Interface TLS key pair", normalized.Interface.TLSCertificate, normalized.Interface.TLSPrivateKey)
+	if iface.ListenAddress != "" {
+		resolved.interfaceConfig.listenAddress = mustParseHostPort(iface.ListenAddress)
+		pair, _, err := resolveKeyPair(credentials, "Interface TLS key pair", iface.TLSCert, iface.TLSKey)
 		if err != nil {
 			return nil, err
-		}
-		if normalized.Interface.AuthProfile == ProfileSecureMTLS && subtle.ConstantTimeCompare(serverSPKI[:], localPeerID[:]) != 1 {
-			return nil, errors.New("Interface TLS certificate identity does not match Interface.PeerID")
 		}
 		resolved.interfaceConfig.serverKeyPair = pair
 		credentialDigests = append(credentialDigests, digestKeyPair(pair))
 	}
-	if normalized.Interface.ClientCA != "" {
-		pool, digest, err := resolveCertPool(credentials, "Interface.ClientCA", normalized.Interface.ClientCA)
+	if iface.ClientCA != "" {
+		pool, digest, err := resolveCertPool(credentials, "Interface.ClientCA", iface.ClientCA)
 		if err != nil {
 			return nil, err
 		}
 		resolved.interfaceConfig.clientCAs = pool
+		resolved.interfaceConfig.clientAuth = tls.RequireAndVerifyClientCert
 		credentialDigests = append(credentialDigests, digest)
 	}
 
-	tokenOwners := make(map[[32]byte]int)
+	peerOwners := make(map[[32]byte]int, len(normalized.Peers))
 	for index, peer := range normalized.Peers {
-		peerID, _ := ParsePeerID(peer.PeerID)
 		entry := ResolvedPeer{
-			peerID:                       peerID,
-			role:                         peer.Role,
-			authProfile:                  peer.AuthProfile,
-			serverName:                   peer.ServerName,
-			allowedIPs:                   mustParsePrefixes(peer.AllowedIPs),
-			sourceIPs:                    mustParsePrefixes(peer.SourceIPs),
-			assignedToPeer:               mustParsePrefixes(peer.AssignedToPeer),
-			assignedByPeer:               mustParsePrefixes(peer.AssignedByPeer),
-			routesToPeer:                 mustParsePrefixes(peer.RoutesToPeer),
-			routesByPeer:                 mustParsePrefixes(peer.RoutesByPeer),
-			acceptDynamicAddressCapsules: peer.AcceptDynamicAddressCapsules,
-			acceptDynamicRouteCapsules:   peer.AcceptDynamicRouteCapsules,
-			allowLinkLocal:               peer.AllowLinkLocal,
-			allowUninspectableFragments:  peer.AllowUninspectableFragments,
-			maxTx:                        uint64(peer.MaxTx),
-			maxRx:                        uint64(peer.MaxRx),
-			fallbackCongestion:           peer.FallbackCongestion,
-			bbrProfile:                   peer.BBRProfile,
-			disableLossCompensation:      peer.DisableLossCompensation,
-			queueBytes:                   peer.QueueBytes,
-			reconnectMin:                 peer.ReconnectMin.Duration(),
-			reconnectMax:                 peer.ReconnectMax.Duration(),
-			duplicateSessionPolicy:       peer.DuplicateSessionPolicy,
+			role:                peer.role(),
+			authProfile:         peer.authProfile(),
+			serverName:          peer.ServerName,
+			insecure:            peer.Insecure,
+			allowedIPs:          mustParsePrefixes(peer.AllowedIPs),
+			maxTx:               uint64(peer.MaxTx),
+			maxRx:               uint64(peer.MaxRx),
+			bbrProfile:          peer.BBRProfile,
+			persistentKeepalive: peer.PersistentKeepalive.Duration(),
 		}
-		if peer.Role == RoleDial {
+		if entry.role == RoleDial {
 			switch peer.Salamander {
 			case "":
 				entry.salamander = resolved.interfaceConfig.salamander
@@ -726,7 +650,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 			}
 			entry.spkiPin, entry.hasSPKIPin = pin, true
 		}
-		if peer.AuthProfile == ProfileMasqueradeToken {
+		if entry.authProfile == ProfileMasqueradeToken {
 			token, err := peer.Token.resolve(lookupEnv, MaxTokenBytes, credentials)
 			if err != nil {
 				return nil, fmt.Errorf("Peer[%d].Token cannot be resolved", index)
@@ -736,32 +660,36 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 				return nil, fmt.Errorf("Peer[%d].Token: %w", index, err)
 			}
 			digest := sha256.Sum256(token)
-			if owner, exists := tokenOwners[digest]; exists {
-				clear(token)
-				return nil, fmt.Errorf("Peer[%d].Token duplicates Peer[%d].Token", index, owner)
-			}
-			tokenOwners[digest] = index
+			entry.peerID = tokenPeerID(token)
 			entry.tokenDigest, entry.hasToken = digest, true
-			if peer.Role == RoleDial {
-				entry.token = bytes.Clone(token)
+			if entry.role == RoleDial {
+				entry.token = token
+			} else {
+				clear(token)
+				if resolved.interfaceConfig.clientCAs != nil {
+					// Token peers can connect without presenting a certificate.
+					resolved.interfaceConfig.clientAuth = tls.VerifyClientCertIfGiven
+				}
 			}
-			clear(token)
 			credentialDigests = append(credentialDigests, digest)
 		}
-		if peer.AuthProfile == ProfileSecureMTLS && peer.Role == RoleDial {
-			pair, spkiDigest, err := resolveKeyPair(credentials, fmt.Sprintf("Peer[%d] TLS key pair", index), peer.TLSCertificate, peer.TLSPrivateKey)
-			if err != nil {
-				return nil, err
+		if entry.authProfile == ProfileSecureMTLS {
+			if entry.role == RoleDial {
+				pair, spki, err := resolveKeyPair(credentials, fmt.Sprintf("Peer[%d] TLS key pair", index), peer.TLSCert, peer.TLSKey)
+				if err != nil {
+					return nil, err
+				}
+				entry.peerID = spki
+				entry.clientKeyPair = pair
+				credentialDigests = append(credentialDigests, digestKeyPair(pair))
+			} else {
+				entry.peerID = entry.spkiPin
 			}
-			if subtle.ConstantTimeCompare(spkiDigest[:], localPeerID[:]) != 1 {
-				return nil, fmt.Errorf("Peer[%d] TLS certificate identity does not match Interface.PeerID", index)
-			}
-			entry.clientKeyPair = pair
-			credentialDigests = append(credentialDigests, digestKeyPair(pair))
 		}
-		if entry.hasSPKIPin {
-			credentialDigests = append(credentialDigests, entry.spkiPin)
+		if owner, exists := peerOwners[entry.peerID]; exists {
+			return nil, fmt.Errorf("Peer[%d] has the same derived identity as Peer[%d]; use a distinct token or client certificate", index, owner)
 		}
+		peerOwners[entry.peerID] = index
 		resolved.peers = append(resolved.peers, entry)
 	}
 
@@ -770,8 +698,9 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	normalized.Transport.KeepAlive = 0
-	normalized.Transport.DisableKeepAlive = false
+	for index := range normalized.Peers {
+		normalized.Peers[index].PersistentKeepalive = 0
+	}
 	resolved.withoutKeepAlive, err = configFingerprint(&normalized, credentialDigests)
 	if err != nil {
 		return nil, err
@@ -780,7 +709,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 }
 
 func configFingerprint(normalized *Config, credentialDigests [][32]byte) ([32]byte, error) {
-	canonical, err := toml.Marshal(normalized)
+	canonical, err := marshalNormalized(normalized)
 	if err != nil {
 		return [32]byte{}, errors.New("normalized configuration cannot be fingerprinted")
 	}
@@ -795,42 +724,30 @@ func configFingerprint(normalized *Config, credentialDigests [][32]byte) ([32]by
 	return fingerprint, nil
 }
 
-func resolvedTransport(config TransportConfig) ResolvedTransport {
-	return ResolvedTransport{
-		handshakeTimeout:              config.HandshakeTimeout.Duration(),
-		idleTimeout:                   config.IdleTimeout.Duration(),
-		keepAlive:                     config.KeepAlive.Duration(),
-		disableKeepAlive:              config.DisableKeepAlive,
-		disablePMTUD:                  config.DisablePMTUD,
-		ignoreClientBandwidth:         config.IgnoreClientBandwidth,
-		queueBytes:                    config.QueueBytes,
-		inboundQueueBytes:             config.InboundQueueBytes,
-		maxCapsuleBytes:               config.MaxCapsuleBytes,
-		maxCapsuleStateBytes:          config.MaxCapsuleStateBytes,
-		maxUnauthenticatedConnections: config.MaxUnauthenticatedConnections,
-		authAttemptsPerSecond:         config.AuthAttemptsPerSecond,
-		authBurst:                     config.AuthBurst,
-		connectIPPath:                 config.ConnectIPPath,
-		socketReceiveBytes:            config.SocketReceiveBytes,
-		socketSendBytes:               config.SocketSendBytes,
-		metricsListenAddress:          config.MetricsListenAddress,
-		qlogDirectory:                 config.QLogDirectory,
-	}
+// tokenPeerID separates the public routing identity from the authentication
+// digest. The same peer credential produces the same ID at both ends.
+func tokenPeerID(token []byte) [32]byte {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte("hysteriaguard-v1-token-peer-id\x00"))
+	_, _ = hash.Write(token)
+	var id [32]byte
+	hash.Sum(id[:0])
+	return id
 }
 
 func cloneConfig(config *Config) Config {
 	clone := *config
-	clone.Interface.Address = append([]string(nil), config.Interface.Address...)
+	clone.Interface.Address = slicesClone(config.Interface.Address)
+	clone.Interface.PreUp = slicesClone(config.Interface.PreUp)
+	clone.Interface.PostUp = slicesClone(config.Interface.PostUp)
+	clone.Interface.PreDown = slicesClone(config.Interface.PreDown)
+	clone.Interface.PostDown = slicesClone(config.Interface.PostDown)
+
 	clone.Peers = append([]PeerConfig(nil), config.Peers...)
 	for index := range clone.Peers {
 		source := &config.Peers[index]
 		destination := &clone.Peers[index]
 		destination.AllowedIPs = append([]string(nil), source.AllowedIPs...)
-		destination.SourceIPs = append([]string(nil), source.SourceIPs...)
-		destination.AssignedToPeer = append([]string(nil), source.AssignedToPeer...)
-		destination.AssignedByPeer = append([]string(nil), source.AssignedByPeer...)
-		destination.RoutesToPeer = append([]string(nil), source.RoutesToPeer...)
-		destination.RoutesByPeer = append([]string(nil), source.RoutesByPeer...)
 	}
 	return clone
 }
@@ -867,19 +784,8 @@ func mustParseHostPort(value string) HostPort {
 }
 
 func validateToken(token []byte) error {
-	if len(token) != TokenEncodedBytes {
-		return fmt.Errorf("must contain exactly %d base64url characters", TokenEncodedBytes)
-	}
-	var decoded [TokenRawBytes]byte
-	count, err := base64.RawURLEncoding.Decode(decoded[:], token)
-	if err != nil || count != len(decoded) {
-		return errors.New("must be canonical unpadded base64url encoding of 32 bytes")
-	}
-	var canonical [TokenEncodedBytes]byte
-	base64.RawURLEncoding.Encode(canonical[:], decoded[:])
-	clear(decoded[:])
-	if !bytes.Equal(canonical[:], token) {
-		return errors.New("must be canonical unpadded base64url encoding of 32 bytes")
+	if len(token) < MinTokenBytes || len(token) > MaxTokenBytes {
+		return fmt.Errorf("must contain %d to %d bytes", MinTokenBytes, MaxTokenBytes)
 	}
 	return nil
 }
@@ -951,20 +857,6 @@ func resolveCertPool(resolver *credentialResolver, field, path string) (*x509.Ce
 	digest := sha256.Sum256(data.data)
 	resolver.certPools[data] = cachedCertPool{pool: pool, digest: digest}
 	return pool, digest, nil
-}
-
-func parseSPKIPin(value string) ([32]byte, error) {
-	var pin [32]byte
-	encoded, ok := strings.CutPrefix(value, "sha256:")
-	if !ok {
-		return pin, errors.New("missing SHA-256 prefix")
-	}
-	decoded, err := base64.RawStdEncoding.DecodeString(encoded)
-	if err != nil || len(decoded) != len(pin) || base64.RawStdEncoding.EncodeToString(decoded) != encoded {
-		return pin, errors.New("invalid SHA-256 digest")
-	}
-	copy(pin[:], decoded)
-	return pin, nil
 }
 
 func digestKeyPair(pair resolvedKeyPair) [32]byte {

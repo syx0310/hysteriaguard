@@ -4,6 +4,7 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -18,10 +19,11 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -65,7 +67,7 @@ func TestResolvedTokenReloadIsImmutable(t *testing.T) {
 		t.Fatal("new snapshot did not contain the rotated secret")
 	}
 
-	writeFile(t, path, []byte("weak"))
+	writeFile(t, path, nil)
 	if failed, err := LoadAndResolve([]byte(data), ResolveOptions{}); err == nil || failed != nil {
 		t.Fatalf("invalid reload = %v, %v", failed, err)
 	}
@@ -155,11 +157,11 @@ func TestSalamanderValidationAndRedaction(t *testing.T) {
 	}
 	t.Setenv("SHORT_PSK", "bad")
 	cfg.Peers[0].Salamander = "env:SHORT_PSK"
-	if _, err := Resolve(cfg, ResolveOptions{}); err == nil || !strings.Contains(err.Error(), "Peer[0].Salamander") || strings.Contains(err.Error(), "bad") {
+	if _, err := Resolve(cfg, ResolveOptions{}); err == nil || strings.Contains(err.Error(), "bad") {
 		t.Fatal("invalid referenced PSK was accepted or disclosed")
 	}
-	cfg.Peers[0].Role = RoleAccept
-	if err := cfg.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "Salamander") {
+	cfg.Peers[0].Endpoint = ""
+	if err := cfg.NormalizeAndValidate(); err == nil {
 		t.Fatal("per-peer setting applied to a shared listener")
 	}
 	cfg.Interface.Salamander = "sensitive plain text"
@@ -302,48 +304,42 @@ func TestResolveAcceptTokensUsesDigestAndRejectsDuplicates(t *testing.T) {
 	}
 
 	t.Setenv("TOKEN_B", strongToken(1))
-	if _, err := Resolve(config, ResolveOptions{}); err == nil || !strings.Contains(err.Error(), "duplicates") {
+	if _, err := Resolve(config, ResolveOptions{}); err == nil {
 		t.Fatalf("duplicate token error = %v", err)
 	}
 }
 
-func TestResolveRejectsMalformedAndOversizedTokensWithoutLeaks(t *testing.T) {
+func TestResolveTokenBoundsWithoutLeaks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "do-not-leak-this-token-path")
 	data := tokenDialConfig("file:" + path)
-	tests := []struct {
-		name  string
-		value string
-	}{
-		{name: "short", value: "too-short"},
-		{name: "wrong length", value: strings.Repeat("a", TokenEncodedBytes+1)},
-		{name: "invalid alphabet", value: strings.Repeat("A", TokenEncodedBytes-1) + "*"},
-		{name: "padding", value: strongToken(0) + "="},
-		{name: "noncanonical", value: strings.Repeat("A", TokenEncodedBytes-1) + "B"},
-		{name: "newline", value: strongToken(0) + "\ninside"},
-		{name: "nul", value: strongToken(0) + "\x00"},
-		{name: "delete", value: strongToken(0) + "\x7f"},
-		{name: "oversized", value: strongToken(0) + "A"},
+	for _, value := range []string{"x", "has # and ; and = characters", "非ASCII", strings.Repeat("x", 256)} {
+		writeFile(t, path, []byte(value+"\n"))
+		snap, err := LoadAndResolve([]byte(data), ResolveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !snap.Peers()[0].MatchesToken([]byte(value)) {
+			t.Fatal("resolved valid token changed")
+		}
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			writeFile(t, path, []byte(test.value))
-			_, err := LoadAndResolve([]byte(data), ResolveOptions{})
-			if err == nil {
-				t.Fatal("unsafe token resolved")
-			}
-			if strings.Contains(err.Error(), path) || strings.Contains(err.Error(), test.value) {
-				t.Fatalf("error leaked token material: %v", err)
-			}
-		})
+	for _, value := range []string{"", strings.Repeat("over-limit", 26)} {
+		writeFile(t, path, []byte(value))
+		_, err := LoadAndResolve([]byte(data), ResolveOptions{})
+		if err == nil {
+			t.Fatal("out-of-bounds token resolved")
+		}
+		assertNoCredentialLeak(t, err.Error(), path)
+		if len(value) > 0 {
+			assertNoCredentialLeak(t, err.Error(), value)
+		}
 	}
-
 	config, err := Load([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rendered := fmt.Sprintf("%#v %#v %#v", *config, config.Interface, config.Peers[0])
 	if strings.Contains(rendered, path) || strings.Contains(rendered, "file:") {
-		t.Fatalf("raw config formatting leaked a credential locator: %s", rendered)
+		t.Fatal("raw config formatting leaked a credential locator")
 	}
 }
 
@@ -359,19 +355,18 @@ func TestGenerateTokenAndCanonicalFormat(t *testing.T) {
 	if want := base64.RawURLEncoding.EncodeToString(raw); generated != want {
 		t.Fatalf("GenerateToken = %q, want %q", generated, want)
 	}
-	if len(generated) != TokenEncodedBytes || validateToken([]byte(generated)) != nil {
+	if len(generated) != TokenEncodedBytes {
 		t.Fatal("generated token is not canonical")
 	}
 	if _, err := GenerateToken(io.LimitReader(strings.NewReader("short"), 5)); err == nil {
 		t.Fatal("short randomness source succeeded")
 	}
 	generated, err = GenerateToken(nil)
-	if err != nil || validateToken([]byte(generated)) != nil {
+	if err != nil || len(generated) != TokenEncodedBytes {
 		t.Fatalf("crypto/rand token = %q, %v", generated, err)
 	}
 
-	// Canonical encoding is enforceable; the origin entropy of externally
-	// supplied bytes is not. Generation is the secure default API.
+	// genkey output is also a valid external token.
 	zeroToken := base64.RawURLEncoding.EncodeToString(make([]byte, TokenRawBytes))
 	t.Setenv("FORMAT_ONLY_TOKEN", zeroToken)
 	if _, err := LoadAndResolve([]byte(tokenDialConfig("env:FORMAT_ONLY_TOKEN")), ResolveOptions{}); err != nil {
@@ -386,8 +381,8 @@ func TestStructuredAndJSONFormattingRedactsCredentialLocators(t *testing.T) {
 	if err := secret.UnmarshalText([]byte("file:" + locator)); err != nil {
 		t.Fatal(err)
 	}
-	peer := PeerConfig{PeerID: peerID(70), Role: RoleDial, CAFile: "/do-not-log/ca.pem", TLSPrivateKey: privateKey, Token: secret}
-	iface := InterfaceConfig{Name: "hg0", TLSPrivateKey: privateKey, ClientCA: "/do-not-log/client-ca.pem"}
+	peer := PeerConfig{Endpoint: "server.example:443", CAFile: "/do-not-log/ca.pem", TLSKey: privateKey, Token: secret}
+	iface := InterfaceConfig{Name: "hg0", TLSKey: privateKey, ClientCA: "/do-not-log/client-ca.pem"}
 	raw := Config{Interface: iface, Peers: []PeerConfig{peer}}
 
 	for _, value := range []any{secret, peer, iface, raw} {
@@ -406,12 +401,12 @@ func TestStructuredAndJSONFormattingRedactsCredentialLocators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tomlData, err := Marshal(config)
+	encodedConfig, err := Marshal(config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(tomlData, []byte("env:LOG_TOKEN")) {
-		t.Fatal("TOML round trip removed the secret locator")
+	if !bytes.Contains(encodedConfig, []byte("env:LOG_TOKEN")) {
+		t.Fatal("Configuration round trip removed the secret locator")
 	}
 	resolved, err := Resolve(config, ResolveOptions{})
 	if err != nil {
@@ -472,17 +467,14 @@ func TestResolveMTLSParsesTLSAndBindsLocalIdentity(t *testing.T) {
 		t.Fatal("resolved SPKI pin is incorrect")
 	}
 
-	mismatch := cloneConfig(config)
-	mismatch.Interface.PeerID = peerID(99)
-	if _, err := Resolve(&mismatch, ResolveOptions{}); err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("certificate identity mismatch error = %v", err)
+	if peer.PeerID() != identity.spkiDigest {
+		t.Fatal("mTLS dial identity differs from client certificate SPKI")
 	}
-
 	badPath := filepath.Join(t.TempDir(), "sensitive-bad-pem")
 	writeFile(t, badPath, []byte("not pem"))
 	for name, mutate := range map[string]func(*Config){
-		"certificate": func(c *Config) { c.Peers[0].TLSCertificate = badPath },
-		"private key": func(c *Config) { c.Peers[0].TLSPrivateKey = badPath },
+		"certificate": func(c *Config) { c.Peers[0].TLSCert = badPath },
+		"private key": func(c *Config) { c.Peers[0].TLSKey = badPath },
 		"CA":          func(c *Config) { c.Peers[0].CAFile = badPath },
 		"SPKI":        func(c *Config) { c.Peers[0].SPKIPin = "sha256:not-base64" },
 	} {
@@ -510,205 +502,211 @@ func TestResolveMTLSParsesTLSAndBindsLocalIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tokenConfig.Peers[0].TLSCertificate = identity.certificatePath
-	tokenConfig.Peers[0].TLSPrivateKey = identity.privateKeyPath
+	tokenConfig.Peers[0].TLSCert = identity.certificatePath
+	tokenConfig.Peers[0].TLSKey = identity.privateKeyPath
 	if _, err := Resolve(tokenConfig, ResolveOptions{}); err == nil {
 		t.Fatal("masquerade-token peer accepted mTLS client material")
 	}
 }
 
-func TestResolveExplicitCAAndPinOnlyTrustModes(t *testing.T) {
-	identity := newTestCertificate(t)
-	server := newTestPinnedServerCertificate(t)
-	config, err := Load([]byte(mtlsDialConfig(identity)))
+func TestResolveServerTrustMatrix(t *testing.T) {
+	ca := newTestCertificate(t)
+	identity := newTestServerCertificate(t, &ca)
+	selfSigned := newTestServerCertificate(t, nil)
+	selfSignedPair, err := tls.LoadX509KeyPair(selfSigned.certificatePath, selfSigned.privateKeyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	caOnly := cloneConfig(config)
-	caOnly.Peers[0].SPKIPin = ""
-	resolved, err := Resolve(&caOnly, ResolveOptions{})
+	pair, err := tls.LoadX509KeyPair(identity.certificatePath, identity.privateKeyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	caTLS, ok := resolved.Peers()[0].ClientTLSConfig()
-	if !ok || caTLS.RootCAs == nil || caTLS.InsecureSkipVerify || caTLS.VerifyConnection != nil {
-		t.Fatal("CA-only trust mode was not configured for standard verification")
-	}
-
-	pinOnly := cloneConfig(config)
-	pinOnly.Peers[0].CAFile = ""
-	pinOnly.Peers[0].SPKIPin = server.spkiPin
-	resolved, err = Resolve(&pinOnly, ResolveOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pinTLS, ok := resolved.Peers()[0].ClientTLSConfig()
-	if !ok || pinTLS.RootCAs != nil || !pinTLS.InsecureSkipVerify || pinTLS.VerifyConnection == nil {
-		t.Fatal("pin-only trust mode is incomplete")
-	}
-	serverCertificate := readLeafCertificate(t, server.certificatePath)
-	state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{serverCertificate}}
-	if err := pinTLS.VerifyConnection(state); err != nil {
-		t.Fatalf("valid pinned self-signed leaf failed verification: %v", err)
-	}
-
-	wrongPin := state
-	wrongPin.PeerCertificates = []*x509.Certificate{readLeafCertificate(t, identity.certificatePath)}
-	if err := pinTLS.VerifyConnection(wrongPin); !errors.Is(err, ErrSPKIPinMismatch) {
-		t.Fatalf("wrong pin error = %v", err)
-	}
-	expired := *serverCertificate
-	expired.NotAfter = time.Now().Add(-time.Second)
-	if err := pinTLS.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{&expired}}); !errors.Is(err, ErrPinnedCertificate) {
-		t.Fatalf("expired pin-only certificate error = %v", err)
-	}
-	wrongUsage := *serverCertificate
-	wrongUsage.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
-	if err := pinTLS.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{&wrongUsage}}); !errors.Is(err, ErrPinnedCertificate) {
-		t.Fatalf("wrong EKU pin-only certificate error = %v", err)
-	}
-	wrongName := cloneConfig(&pinOnly)
-	wrongName.Peers[0].ServerName = "other.example"
-	resolved, err = Resolve(&wrongName, ResolveOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrongNameTLS, _ := resolved.Peers()[0].ClientTLSConfig()
-	if err := wrongNameTLS.VerifyConnection(state); !errors.Is(err, ErrPinnedCertificate) {
-		t.Fatalf("wrong DNS name pin-only certificate error = %v", err)
-	}
-
-	missingTrust := cloneConfig(config)
-	missingTrust.Peers[0].CAFile = ""
-	missingTrust.Peers[0].SPKIPin = ""
-	if err := missingTrust.NormalizeAndValidate(); err == nil {
-		t.Fatal("dial peer without CA or pin was accepted")
+	other := newTestCertificate(t)
+	const host = "server.example"
+	for _, tc := range []struct {
+		name, ca, pin, hostname    string
+		insecure, invalid, success bool
+	}{
+		{name: "system roots", hostname: host},
+		{name: "custom roots", ca: ca.caPath, hostname: host, success: true},
+		{name: "custom roots and matching pin", ca: ca.caPath, pin: identity.spkiPin, hostname: host, success: true},
+		{name: "custom roots and wrong pin", ca: ca.caPath, pin: other.spkiPin, hostname: host},
+		{name: "custom roots and wrong hostname", ca: ca.caPath, pin: identity.spkiPin, hostname: "wrong.example"},
+		{name: "system roots and matching pin still require trusted chain", pin: identity.spkiPin, hostname: host},
+		{name: "pin only accepts self-signed certificate without matching IP SAN", pin: selfSigned.spkiPin, hostname: "192.0.2.9", insecure: true, success: true},
+		{name: "pin only rejects wrong leaf", pin: other.spkiPin, hostname: "192.0.2.9", insecure: true},
+		{name: "insecure without pin", hostname: host, insecure: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load([]byte(tokenDialConfig("matrix token")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &cfg.Peers[0]
+			p.CAFile, p.SPKIPin, p.ServerName, p.Insecure = tc.ca, tc.pin, tc.hostname, tc.insecure
+			resolved, err := Resolve(cfg, ResolveOptions{})
+			if tc.invalid {
+				if err == nil {
+					t.Fatal("insecure configuration resolved without a pin")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientTLS, ok := resolved.Peers()[0].ClientTLSConfig()
+			if !ok || clientTLS.InsecureSkipVerify != tc.insecure || (clientTLS.RootCAs == nil) != (tc.ca == "") || clientTLS.ServerName != tc.hostname {
+				t.Fatal("incorrect TLS trust configuration")
+			}
+			cert := pair
+			if tc.insecure {
+				cert = selfSignedPair
+			}
+			server, client := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = tls.Server(server, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}).HandshakeContext(ctx)
+				_ = server.Close()
+			}()
+			err = tls.Client(client, clientTLS).HandshakeContext(ctx)
+			_ = client.Close()
+			<-done
+			if (err == nil) != tc.success {
+				t.Fatalf("handshake err = %v, want success %v", err, tc.success)
+			}
+			if tc.insecure && !tc.success && !errors.Is(err, ErrSPKIPinMismatch) {
+				t.Fatalf("wrong pin error = %v", err)
+			}
+		})
 	}
 }
 
-func TestResolveMTLSListenerBindsServerCertificateIdentity(t *testing.T) {
-	identity := newTestCertificate(t)
-	config, err := Load([]byte(mtlsAcceptConfig(identity)))
+func TestResolveMixedListenerAndDerivedIdentities(t *testing.T) {
+	clientCert := newTestCertificate(t)
+	serverCert := newTestCertificate(t)
+	input := fmt.Sprintf(`
+[Interface]
+Name = hg0
+ListenPort = 443
+TLSCert = %s
+TLSKey = %s
+ClientCA = %s
+[Peer]
+SPKIPin = %s
+AllowedIPs = 10.0.0.0/24
+`, serverCert.certificatePath, serverCert.privateKeyPath, clientCert.caPath, clientCert.spkiPin)
+	pure, err := LoadAndResolve([]byte(input), ResolveOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved, err := Resolve(config, ResolveOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	serverTLS, ok := resolved.Interface().ServerTLSConfig()
+	serverTLS, ok := pure.Interface().ServerTLSConfig()
 	if !ok || serverTLS.ClientAuth != tls.RequireAndVerifyClientCert || serverTLS.ClientCAs == nil {
-		t.Fatal("mTLS listener TLS configuration is incomplete")
+		t.Fatal("mTLS-only listener did not require a verified certificate")
 	}
-	mismatch := cloneConfig(config)
-	mismatch.Interface.PeerID = peerID(99)
-	if _, err := Resolve(&mismatch, ResolveOptions{}); err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("listener certificate identity mismatch error = %v", err)
+	token := "mixed#listener;token"
+	mixedConfig, err := Load([]byte(input + "\n[Peer]\nAllowedIPs = 10.1.0.0/24\nToken = " + token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed, err := Resolve(mixedConfig, ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedTLS, ok := mixed.Interface().ServerTLSConfig()
+	if !ok || mixedTLS.ClientAuth != tls.VerifyClientCertIfGiven || mixedTLS.ClientCAs == nil {
+		t.Fatal("mixed listener did not request and verify optional client credentials")
+	}
+	dial, err := LoadAndResolve([]byte(mtlsDialConfig(clientCert)), ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mixed.Peers()[0].PeerID(); got != clientCert.spkiDigest || got != dial.Peers()[0].PeerID() {
+		t.Fatal("mTLS dial and accept identities do not agree on the client leaf SPKI")
+	}
+	tokenDial, err := LoadAndResolve([]byte(tokenDialConfig(token)), ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256([]byte("hysteriaguard-v1-token-peer-id\x00" + token))
+	if mixed.Peers()[1].PeerID() != want || tokenDial.Peers()[0].PeerID() != want {
+		t.Fatal("token dial and accept identities differ from the versioned token digest")
+	}
+	duplicate := mixedConfig.Peers[0]
+	duplicate.AllowedIPs = []string{"10.2.0.0/24"}
+	mixedConfig.Peers = append(mixedConfig.Peers, duplicate)
+	if _, err := Resolve(mixedConfig, ResolveOptions{}); err == nil {
+		t.Fatal("duplicate accept peer SPKI was allowed")
 	}
 }
 
 func TestSchemaRoundTripAndRuntimeFields(t *testing.T) {
-	data := fmt.Sprintf(`
-Version = 1
-
+	data := `
 [Interface]
-Name = "hg0"
-Address = ["10.0.0.1/24"]
-PeerID = %q
-
-[Transport]
-DisableKeepAlive = true
+Name = hg0
+Address = 10.0.0.1/24
 DisablePMTUD = true
 IgnoreClientBandwidth = true
-QueueBytes = 65536
-InboundQueueBytes = 131072
-MaxCapsuleBytes = 32768
-MaxCapsuleStateBytes = 524288
-MaxUnauthenticatedConnections = 12
-AuthAttemptsPerSecond = 7
-AuthBurst = 9
-ConnectIPPath = "/custom/connect-ip/"
-MetricsListenAddress = "127.0.0.1:9090"
-
-[[Peer]]
-PeerID = %q
-Role = "dial"
-AuthProfile = "masquerade-token"
-Endpoint = "server.example:443"
-ServerName = "server.example"
-SPKIPin = %q
-Token = "env:ROUND_TRIP_TOKEN"
-AllowedIPs = ["10.1.0.0/16"]
-SourceIPs = ["10.2.0.0/16", "10.3.0.0/16"]
-AssignedToPeer = ["10.3.0.1/32"]
-AssignedByPeer = ["10.4.0.1/32"]
-RoutesToPeer = ["10.5.0.0/16"]
-RoutesByPeer = ["10.6.0.0/16"]
-AcceptDynamicAddressCapsules = true
-AcceptDynamicRouteCapsules = true
-AllowLinkLocal = true
-AllowUninspectableFragments = true
-MaxTx = "80 Mbps"
-MaxRx = "40 Mbps"
-`, peerID(7), peerID(8), testSPKIPin(8))
+MetricsListenAddress = 127.0.0.1:9090
+PostDown = delete interface %i
+[Peer]
+Endpoint = server.example:443
+Token = env:ROUND_TRIP_TOKEN
+AllowedIPs = 10.1.0.0/16,2001:db8::/64
+MaxTx = 80 Mbps
+MaxRx = 40 Mbps
+`
 	t.Setenv("ROUND_TRIP_TOKEN", strongToken(5))
-	config, err := Load([]byte(data))
+	cfg, err := Load([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := Marshal(config)
+	encoded, err := Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	roundTrip, err := Load(encoded)
 	if err != nil {
-		t.Fatalf("strict round trip failed: %v\n%s", err, encoded)
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(config, roundTrip) {
-		t.Fatalf("round trip changed config:\n%#v\n%#v", config, roundTrip)
+	original, err := Resolve(cfg, ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
 	resolved, err := Resolve(roundTrip, ResolveOptions{})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || resolved.Fingerprint() != original.Fingerprint() {
+		t.Fatal("round trip changed normalized configuration", err)
 	}
 	transport := resolved.Transport()
-	if !transport.DisableKeepAlive() || transport.KeepAlive() != 0 || !transport.IgnoreClientBandwidth() ||
-		transport.InboundQueueBytes() != 131072 || transport.MaxCapsuleStateBytes() != 524288 || transport.MaxUnauthenticatedConnections() != 12 ||
-		transport.AuthAttemptsPerSecond() != 7 || transport.AuthBurst() != 9 || transport.ConnectIPPath() != "/custom/connect-ip/" ||
-		transport.MetricsListenAddress() != "127.0.0.1:9090" {
-		t.Fatalf("unexpected resolved transport: %+v", transport)
-	}
-	changed := cloneConfig(roundTrip)
-	changed.Transport.MetricsListenAddress = "127.0.0.1:9091"
-	changedResolved, err := Resolve(&changed, ResolveOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if changedResolved.Fingerprint() == resolved.Fingerprint() {
-		t.Fatal("metrics listen address did not change the resolved fingerprint")
-	}
-	changedState := cloneConfig(roundTrip)
-	changedState.Transport.MaxCapsuleStateBytes++
-	changedStateResolved, err := Resolve(&changedState, ResolveOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if changedStateResolved.Fingerprint() == resolved.Fingerprint() {
-		t.Fatal("capsule state limit did not change the resolved fingerprint")
+	if !transport.IgnoreClientBandwidth() || !transport.DisablePMTUD() || transport.MetricsListenAddress() != "127.0.0.1:9090" {
+		t.Fatalf("unexpected transport: %+v", transport)
 	}
 	peer := resolved.Peers()[0]
-	if len(peer.AssignedToPeer()) != 1 || len(peer.AssignedByPeer()) != 1 || len(peer.RoutesToPeer()) != 1 ||
-		len(peer.RoutesByPeer()) != 1 || !peer.AcceptDynamicAddressCapsules() || !peer.AcceptDynamicRouteCapsules() ||
-		!peer.AllowLinkLocal() || !peer.AllowUninspectableFragments() {
-		t.Fatalf("directional capsule fields were lost: %v", peer)
+	if peer.PersistentKeepalive() != 0 || peer.ServerName() != "server.example" || peer.MaxTx() != 10_000_000 || peer.MaxRx() != 5_000_000 {
+		t.Fatalf("unexpected peer: %+v", peer)
 	}
-	if _, err := Load([]byte(data + "\nAssignedIPs = [\"192.0.2.1/32\"]\n")); err == nil {
-		t.Fatal("legacy ambiguous AssignedIPs field was accepted")
+	changes := cloneConfig(roundTrip)
+	changes.Peers[0].PersistentKeepalive = Duration(25 * time.Second)
+	updated, err := Resolve(&changes, ResolveOptions{})
+	if err != nil || updated.Fingerprint() == resolved.Fingerprint() || !resolved.EqualExceptKeepAlive(updated) {
+		t.Fatalf("keepalive fingerprint failed: %v", err)
 	}
-	addresses := resolved.Interface().Addresses()
-	if len(addresses) != 1 || addresses[0] != netip.MustParsePrefix("10.0.0.1/24") {
-		t.Fatalf("resolved interface addresses lost host bits: %v", addresses)
+	changes.Interface.PostDown[0] = "different"
+	updated, err = Resolve(&changes, ResolveOptions{})
+	if err != nil || resolved.EqualExceptKeepAlive(updated) {
+		t.Fatalf("hook fingerprint failed: %v", err)
+	}
+	hooks := resolved.Interface().PostDown()
+	hooks[0] = "mutated"
+	if resolved.Interface().PostDown()[0] != "delete interface %i" {
+		t.Fatal("mutable hook getter")
+	}
+	if !slices.Equal(resolved.Interface().Addresses(), []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}) {
+		t.Fatal("resolved interface addresses lost host bits")
 	}
 }
 
@@ -717,9 +715,6 @@ func TestSchemaRejectsMappedIPv6WithoutChangingPolicyFamily(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"interface address": func(c *Config) { c.Interface.Address = []string{"::ffff:192.0.2.1/120"} },
 		"allowed IP":        func(c *Config) { c.Peers[0].AllowedIPs = []string{"::ffff:192.0.2.0/120"} },
-		"source IP":         func(c *Config) { c.Peers[0].SourceIPs = []string{"::ffff:192.0.2.0/120"} },
-		"assigned":          func(c *Config) { c.Peers[0].AssignedToPeer = []string{"::ffff:192.0.2.1/128"} },
-		"route":             func(c *Config) { c.Peers[0].RoutesByPeer = []string{"::ffff:192.0.2.0/120"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := cloneConfig(base)
@@ -738,27 +733,6 @@ func TestSchemaRejectsMappedIPv6WithoutChangingPolicyFamily(t *testing.T) {
 
 func TestSchemaEnforcesImplementationResourceCeilings(t *testing.T) {
 	base := twoDialPeerConfig()
-	for name, mutate := range map[string]func(*Config){
-		"queue":                func(c *Config) { c.Transport.QueueBytes = MaxQueueBytes + 1 },
-		"inbound queue":        func(c *Config) { c.Transport.InboundQueueBytes = MaxQueueBytes + 1 },
-		"capsule":              func(c *Config) { c.Transport.MaxCapsuleBytes = MaxConfiguredCapsuleBytes + 1 },
-		"capsule state":        func(c *Config) { c.Transport.MaxCapsuleStateBytes = MaxConfiguredCapsuleStateBytes + 1 },
-		"unauthenticated":      func(c *Config) { c.Transport.MaxUnauthenticatedConnections = MaxUnauthenticatedConnections + 1 },
-		"authentication rate":  func(c *Config) { c.Transport.AuthAttemptsPerSecond = MaxAuthAttemptsPerSecond + 1 },
-		"authentication burst": func(c *Config) { c.Transport.AuthBurst = MaxAuthBurst + 1 },
-		"receive socket":       func(c *Config) { c.Transport.SocketReceiveBytes = MaxSocketBufferBytes + 1 },
-		"send socket":          func(c *Config) { c.Transport.SocketSendBytes = MaxSocketBufferBytes + 1 },
-		"peer queue":           func(c *Config) { c.Peers[0].QueueBytes = MaxQueueBytes + 1 },
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := cloneConfig(base)
-			mutate(&config)
-			if err := config.NormalizeAndValidate(); err == nil {
-				t.Fatal("resource ceiling was not enforced")
-			}
-		})
-	}
-
 	tooManyPeers := cloneConfig(base)
 	tooManyPeers.Peers = make([]PeerConfig, MaxPeers+1)
 	if err := tooManyPeers.NormalizeAndValidate(); err == nil {
@@ -801,7 +775,7 @@ func TestCredentialResolverCachesAbsolutePathsAndEnforcesTotalBudget(t *testing.
 	}
 }
 
-func TestSchemaRejectsDuplicateRoutesKeepAliveAndNonNumericPorts(t *testing.T) {
+func TestSchemaRejectsDuplicateRoutesAndNonNumericPorts(t *testing.T) {
 	base := twoDialPeerConfig()
 	overlapping := cloneConfig(base)
 	overlapping.Peers[0].AllowedIPs = []string{"10.0.0.0/8"}
@@ -809,44 +783,11 @@ func TestSchemaRejectsDuplicateRoutesKeepAliveAndNonNumericPorts(t *testing.T) {
 	if err := overlapping.NormalizeAndValidate(); err != nil {
 		t.Fatalf("longest-prefix route overlap was rejected: %v", err)
 	}
-	duplicateRoutesToPeer := cloneConfig(base)
-	duplicateRoutesToPeer.Peers[0].RoutesToPeer = []string{"192.0.2.0/24"}
-	duplicateRoutesToPeer.Peers[1].RoutesToPeer = []string{"192.0.2.0/24"}
-	if err := duplicateRoutesToPeer.NormalizeAndValidate(); err != nil {
-		t.Fatalf("same route advertised to multiple peers was rejected: %v", err)
+	duplicate := cloneConfig(base)
+	duplicate.Peers[1].AllowedIPs = slices.Clone(duplicate.Peers[0].AllowedIPs)
+	if err := duplicate.NormalizeAndValidate(); err == nil {
+		t.Fatal("duplicate route was accepted")
 	}
-	for name, mutate := range map[string]func(*Config){
-		"AllowedIPs": func(c *Config) { c.Peers[1].AllowedIPs = append([]string(nil), c.Peers[0].AllowedIPs...) },
-		"RoutesByPeer": func(c *Config) {
-			c.Peers[0].RoutesByPeer = []string{"198.51.100.0/24"}
-			c.Peers[1].RoutesByPeer = []string{"198.51.100.0/24"}
-		},
-		"assigned address": func(c *Config) {
-			c.Peers[0].SourceIPs = []string{"203.0.113.0/24"}
-			c.Peers[0].RoutesToPeer = []string{"0.0.0.0/0"}
-			c.Peers[0].AssignedToPeer = []string{"203.0.113.1/32"}
-			c.Peers[1].SourceIPs = []string{"203.0.113.0/24"}
-			c.Peers[1].RoutesToPeer = []string{"0.0.0.0/0"}
-			c.Peers[1].AssignedByPeer = []string{"203.0.113.1/32"}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := cloneConfig(base)
-			mutate(&config)
-			if err := config.NormalizeAndValidate(); err == nil ||
-				(!strings.Contains(err.Error(), "duplicate") && !strings.Contains(err.Error(), "overlap")) {
-				t.Fatalf("duplicate config error = %v", err)
-			}
-		})
-	}
-
-	keepAlive := cloneConfig(base)
-	keepAlive.Transport.DisableKeepAlive = true
-	keepAlive.Transport.KeepAlive = Duration(time.Second)
-	if err := keepAlive.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
-		t.Fatalf("keepalive conflict error = %v", err)
-	}
-
 	for _, endpoint := range []string{"server.example:https", "server.example:0", "server.example:65536", "server.example:-1"} {
 		config := cloneConfig(base)
 		config.Peers[0].Endpoint = endpoint
@@ -855,7 +796,7 @@ func TestSchemaRejectsDuplicateRoutesKeepAliveAndNonNumericPorts(t *testing.T) {
 		}
 	}
 
-	listener := minimalConfig()
+	listener := mtlsAcceptConfig(newTestCertificate(t))
 	for _, address := range []string{":https", ":0", ":65536"} {
 		invalid := strings.Replace(listener, ":443", address, 1)
 		if _, err := Load([]byte(invalid)); err == nil {
@@ -868,7 +809,6 @@ type testCertificate struct {
 	certificatePath string
 	privateKeyPath  string
 	caPath          string
-	peerID          string
 	spkiPin         string
 	spkiDigest      [32]byte
 }
@@ -885,10 +825,10 @@ func newTestCertificate(t *testing.T) testCertificate {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-	})
+	}, nil)
 }
 
-func newTestPinnedServerCertificate(t *testing.T) testCertificate {
+func newTestServerCertificate(t *testing.T, ca *testCertificate) testCertificate {
 	t.Helper()
 	return newTestCertificateFromTemplate(t, &x509.Certificate{
 		SerialNumber:          big.NewInt(2),
@@ -900,16 +840,29 @@ func newTestPinnedServerCertificate(t *testing.T) testCertificate {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
-	})
+	}, ca)
 }
 
-func newTestCertificateFromTemplate(t *testing.T, template *x509.Certificate) testCertificate {
+func newTestCertificateFromTemplate(t *testing.T, template *x509.Certificate, ca *testCertificate) testCertificate {
 	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, publicKey, privateKey)
+	var signingKey any = privateKey
+	issuer := template
+	if ca != nil {
+		pair, err := tls.LoadX509KeyPair(ca.certificatePath, ca.privateKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issuer, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		signingKey = pair.PrivateKey
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer, publicKey, signingKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -928,168 +881,88 @@ func newTestCertificateFromTemplate(t *testing.T, template *x509.Certificate) te
 	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	writeFile(t, certificatePath, certificatePEM)
 	writeFile(t, privateKeyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
-	writeFile(t, caPath, certificatePEM)
+	if ca != nil {
+		caPath = ca.caPath
+	} else {
+		writeFile(t, caPath, certificatePEM)
+	}
 	digest := sha256.Sum256(certificate.RawSubjectPublicKeyInfo)
 	return testCertificate{
 		certificatePath: certificatePath,
 		privateKeyPath:  privateKeyPath,
 		caPath:          caPath,
-		peerID:          base64.RawURLEncoding.EncodeToString(digest[:]),
 		spkiPin:         "sha256:" + base64.RawStdEncoding.EncodeToString(digest[:]),
 		spkiDigest:      digest,
 	}
 }
 
-func readLeafCertificate(t *testing.T, path string) *x509.Certificate {
-	t.Helper()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, _ := pem.Decode(data)
-	if block == nil {
-		t.Fatal("test certificate is not PEM")
-	}
-	certificate, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return certificate
-}
-
-func tokenDialConfig(reference string) string {
+func tokenDialConfig(token string) string {
 	return fmt.Sprintf(`
-Version = 1
-
 [Interface]
-Name = "hg0"
-PeerID = %q
+Name = hg0
 
-[[Peer]]
-PeerID = %q
-Role = "dial"
-AuthProfile = "masquerade-token"
-Endpoint = "server.example:443"
-ServerName = "server.example"
-SPKIPin = %q
-Token = %q
-AllowedIPs = ["10.0.0.0/24"]
-SourceIPs = []
-`, peerID(40), peerID(41), testSPKIPin(41), reference)
+[Peer]
+Endpoint = server.example:443
+Token = %s
+AllowedIPs = 10.0.0.0/24
+`, token)
 }
 
 func tokenAcceptConfig(certificate testCertificate, firstToken, secondToken string) string {
 	return fmt.Sprintf(`
-Version = 1
-
 [Interface]
-Name = "hg0"
-PeerID = %q
-ListenAddress = ":443"
-AuthProfile = "masquerade-token"
-TLSCertificate = %q
-TLSPrivateKey = %q
-
-[[Peer]]
-PeerID = %q
-Role = "accept"
-AuthProfile = "masquerade-token"
-Token = %q
-AllowedIPs = ["10.1.0.0/24"]
-SourceIPs = []
-
-[[Peer]]
-PeerID = %q
-Role = "accept"
-AuthProfile = "masquerade-token"
-Token = %q
-AllowedIPs = ["10.2.0.0/24"]
-SourceIPs = []
-`, peerID(42), certificate.certificatePath, certificate.privateKeyPath, peerID(43), firstToken, peerID(44), secondToken)
+Name = hg0
+ListenAddress = :443
+TLSCert = %s
+TLSKey = %s
+[Peer]
+Token = %s
+AllowedIPs = 10.1.0.0/24
+[Peer]
+Token = %s
+AllowedIPs = 10.2.0.0/24
+`, certificate.certificatePath, certificate.privateKeyPath, firstToken, secondToken)
 }
 
 func mtlsDialConfig(identity testCertificate) string {
 	return fmt.Sprintf(`
-Version = 1
-
 [Interface]
-Name = "hg0"
-PeerID = %q
-
-[[Peer]]
-PeerID = %q
-Role = "dial"
-AuthProfile = "secure-mtls"
-Endpoint = "server.example:443"
-ServerName = "server.example"
-CAFile = %q
-SPKIPin = %q
-TLSCertificate = %q
-TLSPrivateKey = %q
-AllowedIPs = ["0.0.0.0/0"]
-SourceIPs = []
-`, identity.peerID, peerID(45), identity.caPath, identity.spkiPin, identity.certificatePath, identity.privateKeyPath)
+Name = hg0
+[Peer]
+Endpoint = server.example:443
+CAFile = %s
+SPKIPin = %s
+TLSCert = %s
+TLSKey = %s
+AllowedIPs = 0.0.0.0/0
+`, identity.caPath, identity.spkiPin, identity.certificatePath, identity.privateKeyPath)
 }
 
 func mtlsAcceptConfig(identity testCertificate) string {
 	return fmt.Sprintf(`
-Version = 1
-
 [Interface]
-Name = "hg0"
-PeerID = %q
-ListenAddress = ":443"
-AuthProfile = "secure-mtls"
-TLSCertificate = %q
-TLSPrivateKey = %q
-ClientCA = %q
-
-[[Peer]]
-PeerID = %q
-Role = "accept"
-AuthProfile = "secure-mtls"
-AllowedIPs = ["10.9.0.0/24"]
-SourceIPs = []
-`, identity.peerID, identity.certificatePath, identity.privateKeyPath, identity.caPath, peerID(46))
+Name = hg0
+ListenAddress = :443
+TLSCert = %s
+TLSKey = %s
+ClientCA = %s
+[Peer]
+SPKIPin = %s
+AllowedIPs = 10.9.0.0/24
+`, identity.certificatePath, identity.privateKeyPath, identity.caPath, identity.spkiPin)
 }
 
 func twoDialPeerConfig() *Config {
 	var first, second SecretRef
 	_ = first.UnmarshalText([]byte("env:FIRST_TOKEN"))
 	_ = second.UnmarshalText([]byte("env:SECOND_TOKEN"))
-	config := &Config{
-		Version: CurrentVersion,
-		Interface: InterfaceConfig{
-			Name:   "hg0",
-			PeerID: peerID(50),
-		},
+	return &Config{
+		Interface: InterfaceConfig{Name: "hg0"},
 		Peers: []PeerConfig{
-			{
-				PeerID:      peerID(51),
-				Role:        RoleDial,
-				AuthProfile: ProfileMasqueradeToken,
-				Endpoint:    "one.example:443",
-				ServerName:  "one.example",
-				SPKIPin:     testSPKIPin(51),
-				Token:       first,
-				AllowedIPs:  []string{"10.1.0.0/24"},
-			},
-			{
-				PeerID:      peerID(52),
-				Role:        RoleDial,
-				AuthProfile: ProfileMasqueradeToken,
-				Endpoint:    "two.example:443",
-				ServerName:  "two.example",
-				SPKIPin:     testSPKIPin(52),
-				Token:       second,
-				AllowedIPs:  []string{"10.2.0.0/24"},
-			},
+			{Endpoint: "one.example:443", Token: first, AllowedIPs: []string{"10.1.0.0/24"}},
+			{Endpoint: "two.example:443", Token: second, AllowedIPs: []string{"10.2.0.0/24"}},
 		},
 	}
-	if err := config.NormalizeAndValidate(); err != nil {
-		panic(err)
-	}
-	return config
 }
 
 func strongToken(offset int) string {

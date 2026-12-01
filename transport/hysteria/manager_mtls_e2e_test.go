@@ -3,6 +3,7 @@
 package hysteria
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -70,11 +71,11 @@ func TestManagerMTLSUnknownSameCAIdentityFailsBeforeHTTP(t *testing.T) {
 		_ = client.Close()
 		_ = server.Close()
 	})
-	queueBytes := 1 << 16
+	queueBytes := config.DefaultQueueBytes
 	if err := server.AddPeer(knownClient.peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.AddPeer(serverIdentity.peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}); err != nil {
+	if err := client.AddPeer(unknownClient.peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}); err != nil {
 		t.Fatal(err)
 	}
 	device := transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}
@@ -86,12 +87,12 @@ func TestManagerMTLSUnknownSameCAIdentityFailsBeforeHTTP(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if managerPeerSnapshot(t, client.Metrics(), serverIdentity.peerID).SessionFailures != 0 {
+		if managerPeerSnapshot(t, client.Metrics(), unknownClient.peerID).SessionFailures != 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if failures := managerPeerSnapshot(t, client.Metrics(), serverIdentity.peerID).SessionFailures; failures == 0 {
+	if failures := managerPeerSnapshot(t, client.Metrics(), unknownClient.peerID).SessionFailures; failures == 0 {
 		t.Fatal("unknown same-CA client did not fail its TLS handshake")
 	}
 	if snapshot := server.Metrics().Snapshot(); snapshot.AuthFailures != 0 || snapshot.AuthLimited != 0 {
@@ -108,46 +109,117 @@ func TestManagerMTLSUnknownSameCAIdentityFailsBeforeHTTP(t *testing.T) {
 	}
 }
 
-func managerResolveMTLSConfig(t *testing.T, server bool, port int, caPath string, serverIdentity, clientIdentity managerMTLSIdentity) *config.ResolvedConfig {
-	t.Helper()
-	queueBytes := 1 << 16
-	var raw *config.Config
-	if server {
-		raw = &config.Config{
-			Version: config.CurrentVersion,
-			Interface: config.InterfaceConfig{
-				Name: "hgs-mtls", Address: []string{"10.11.0.1/24"}, MTU: 1280,
-				PeerID:        managerEncodeTransportID(serverIdentity.peerID),
-				ListenAddress: fmt.Sprintf("127.0.0.1:%d", port), AuthProfile: config.ProfileSecureMTLS,
-				TLSCertificate: serverIdentity.certificate, TLSPrivateKey: serverIdentity.privateKey, ClientCA: caPath,
-			},
-			Peers: []config.PeerConfig{{
-				PeerID: managerEncodeTransportID(clientIdentity.peerID), Role: config.RoleAccept,
-				AuthProfile: config.ProfileSecureMTLS, AllowedIPs: []string{"10.12.0.0/24"}, QueueBytes: queueBytes,
-			}},
+func TestManagerMTLSAndTokenOnOneListener(t *testing.T) {
+	ca, caKey, caPath := managerTestCA(t)
+	serverIdentity := managerIssueIdentity(t, ca, caKey, "server", true)
+	identity := managerIssueIdentity(t, ca, caKey, "client", false)
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	port := udp.LocalAddr().(*net.UDPAddr).Port
+	const tokenPeer = `
+[Peer]
+Token = mixed;literal#PSK
+AllowedIPs = 10.13.0.0/24
+`
+	serverConfig := managerLoadWG(t, managerMTLSConfigText(true, port, caPath, serverIdentity, identity)+tokenPeer)
+	clientConfig := managerLoadWG(t, managerMTLSConfigText(false, port, caPath, serverIdentity, identity)+fmt.Sprintf(`
+[Peer]
+Endpoint = 127.0.0.1:%d
+CAFile = %s
+Token = mixed;literal#PSK
+AllowedIPs = 10.14.0.0/24
+PersistentKeepalive = 25s
+`, port, caPath))
+
+	start := func(cfg *config.ResolvedConfig, opts Options) *Manager {
+		t.Helper()
+		m, err := NewManager(cfg, opts)
+		if err != nil {
+			t.Fatal(err)
 		}
-	} else {
-		raw = &config.Config{
-			Version: config.CurrentVersion,
-			Interface: config.InterfaceConfig{
-				Name: "hgc-mtls", Address: []string{"10.12.0.1/24"}, MTU: 1280,
-				PeerID: managerEncodeTransportID(clientIdentity.peerID),
-			},
-			Peers: []config.PeerConfig{{
-				PeerID: managerEncodeTransportID(serverIdentity.peerID), Role: config.RoleDial,
-				AuthProfile: config.ProfileSecureMTLS,
-				Endpoint:    fmt.Sprintf("127.0.0.1:%d", port), ServerName: "localhost", CAFile: caPath,
-				TLSCertificate: clientIdentity.certificate, TLSPrivateKey: clientIdentity.privateKey,
-				AllowedIPs: []string{"10.11.0.0/24"}, QueueBytes: queueBytes,
-				ReconnectMin: config.Duration(200 * time.Millisecond), ReconnectMax: config.Duration(300 * time.Millisecond),
-			}},
+		t.Cleanup(func() { _ = m.Close() })
+		for _, p := range cfg.Peers() {
+			if err := m.AddPeer(transport.PeerID(p.PeerID()), transport.PeerConfig{TxQueueBytes: p.QueueBytes(), Incarnation: 1}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1280, TUNBatchSize: 1, RunGeneration: 1}); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	server := start(serverConfig, Options{ListenPacket: func(context.Context, string, string) (net.PacketConn, error) { return udp, nil }})
+	client := start(clientConfig, Options{})
+	for _, peer := range clientConfig.Peers() {
+		id := transport.PeerID(peer.PeerID())
+		for _, m := range []*Manager{client, server} {
+			managerWaitPeerMetrics(t, m.Metrics(), id, func(s PeerMetricsSnapshot) bool { return s.Active })
+		}
+		wantInterval := 25 * time.Second
+		if id == identity.peerID {
+			wantInterval = 0
+		}
+		conn := managerCurrentActive(t, client, id).session.QUICConn()
+		if got := conn.Config().KeepAlivePeriod; got != wantInterval {
+			t.Fatalf("peer %x keepalive = %v, want %v", id, got, wantInterval)
+		}
+		if got := managerCurrentActive(t, server, id).session.QUICConn().Config().KeepAlivePeriod; got != 0 {
+			t.Fatalf("listener keepalive = %v", got)
+		}
+		packet := managerIPv4Packet([4]byte{10, 12, 0, 1}, [4]byte{10, 11, 0, 1}, []byte("authenticated datagram"))
+		if r := managerSendCurrent(client, id, managerPacketFromBytes(t, packet, nil)); !r.Accepted() {
+			t.Fatalf("send: %+v", r)
+		}
+		ev := managerWaitEvent(t, server, managerEventIsPacket)
+		got := bytes.Clone(managerSingleEventPacket(t, ev).Bytes())
+		ev.Release()
+		if ev.PeerID != id || !bytes.Equal(got, packet) {
+			t.Fatalf("packet on peer %x, wanted %x with original payload", ev.PeerID, id)
 		}
 	}
-	resolved, err := config.Resolve(raw, config.ResolveOptions{})
+}
+
+func managerLoadWG(t *testing.T, conf string) *config.ResolvedConfig {
+	t.Helper()
+	resolved, err := config.LoadAndResolve([]byte(conf), config.ResolveOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return resolved
+}
+
+func managerResolveMTLSConfig(t *testing.T, server bool, port int, caPath string, serverIdentity, clientIdentity managerMTLSIdentity) *config.ResolvedConfig {
+	t.Helper()
+	return managerLoadWG(t, managerMTLSConfigText(server, port, caPath, serverIdentity, clientIdentity))
+}
+
+func managerMTLSConfigText(server bool, port int, caPath string, serverIdentity, clientIdentity managerMTLSIdentity) string {
+	if server {
+		return fmt.Sprintf(`[Interface]
+Name = hgs-mtls
+ListenPort = %d
+TLSCert = %s
+TLSKey = %s
+ClientCA = %s
+
+[Peer]
+SPKIPin = sha256:%s
+AllowedIPs = 10.12.0.0/24
+`, port, serverIdentity.certificate, serverIdentity.privateKey, caPath, base64.RawStdEncoding.EncodeToString(clientIdentity.peerID[:]))
+	}
+	return fmt.Sprintf(`[Interface]
+Name = hgc-mtls
+
+[Peer]
+Endpoint = 127.0.0.1:%d
+CAFile = %s
+TLSCert = %s
+TLSKey = %s
+AllowedIPs = 10.11.0.0/24
+`, port, caPath, clientIdentity.certificate, clientIdentity.privateKey)
 }
 
 func managerTestCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, string) {
@@ -219,8 +291,4 @@ func managerIssueIdentity(t *testing.T, ca *x509.Certificate, caKey *ecdsa.Priva
 	}
 	digest := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
 	return managerMTLSIdentity{certificate: certificatePath, privateKey: privateKeyPath, peerID: transport.PeerID(digest)}
-}
-
-func managerEncodeTransportID(id transport.PeerID) string {
-	return base64.RawURLEncoding.EncodeToString(id[:])
 }

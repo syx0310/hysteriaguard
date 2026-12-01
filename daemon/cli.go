@@ -10,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"time"
+
+	"github.com/syx0310/hysteriaguard/config"
 )
 
 // reloadTimeout bounds only the forward reload path. Once mutation begins,
@@ -25,15 +27,26 @@ func Main(args []string, stdout, stderr io.Writer, version string, dependencies 
 	}
 	flags := flag.NewFlagSet("hysteriaguard", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	configPath := flags.String("config", "", "path to WireGuard-style TOML configuration")
+	configPath := flags.String("config", "", "path to WireGuard-style .conf file")
 	check := flags.Bool("check", false, "validate configuration without starting")
 	showVersion := flags.Bool("version", false, "print version and exit")
 	verbose := flags.Bool("verbose", false, "enable verbose logging")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	if flags.NArg() == 1 && flags.Arg(0) == "genkey" {
+		token, err := config.GenerateToken(nil)
+		if err == nil {
+			_, err = fmt.Fprintln(stdout, token)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "hysteriaguard: unable to generate or write key")
+			return 1
+		}
+		return 0
+	}
 	if flags.NArg() != 0 {
-		fmt.Fprintln(stderr, "hysteriaguard: positional arguments are not supported")
+		fmt.Fprintln(stderr, "hysteriaguard: expected genkey or daemon flags")
 		return 2
 	}
 	if *showVersion {

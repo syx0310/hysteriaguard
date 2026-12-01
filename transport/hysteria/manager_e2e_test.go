@@ -264,8 +264,8 @@ func TestManagerReceivedPacketSurvivesStopUntilReleased(t *testing.T) {
 	}
 }
 
-func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
-	stack := newManagerLoopbackStackWithFallback(t, "reno")
+func TestManagerDefaultCongestionWindowObservedEndToEnd(t *testing.T) {
+	stack := newManagerLoopbackStack(t)
 	stack.start(t)
 	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
 	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
@@ -273,58 +273,19 @@ func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
 	serverActive := managerCurrentActive(t, stack.server, stack.clientPeerID)
 	clientActive := managerCurrentActive(t, stack.client, stack.serverPeerID)
 	for role, active := range map[string]*activeSession{"server": serverActive, "client": clientActive} {
-		if active.controller != nil {
-			t.Fatalf("%s installed %T, want quic-go default Reno", role, active.controller)
+		if active.controller == nil {
+			t.Fatalf("%s did not install the default BBR controller", role)
 		}
 		if window, observed := active.currentCongestionWindow(); !observed || window <= 0 {
-			t.Fatalf("%s Reno CWND = %d, observed=%v", role, window, observed)
+			t.Fatalf("%s BBR CWND = %d, observed=%v", role, window, observed)
 		}
 	}
 	if snapshot := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID); !snapshot.Active || snapshot.CWNDBytes <= 0 {
-		t.Fatalf("server published Reno SessionUp before CWND: %+v", snapshot)
+		t.Fatalf("server published BBR SessionUp before CWND: %+v", snapshot)
 	}
 	if snapshot := managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID); !snapshot.Active || snapshot.CWNDBytes <= 0 {
-		t.Fatalf("client published Reno SessionUp before CWND: %+v", snapshot)
+		t.Fatalf("client published BBR SessionUp before CWND: %+v", snapshot)
 	}
-}
-
-func TestManagerAddressRequestAllocationEndToEnd(t *testing.T) {
-	stack := newManagerLoopbackStackWithDynamicAddress(t)
-	stack.start(t)
-	managerWaitEvent(t, stack.server, func(event transport.Event) bool {
-		return event.PeerID == stack.clientPeerID && event.Type == transport.EventSessionUp
-	})
-	managerWaitEvent(t, stack.client, func(event transport.Event) bool {
-		return event.PeerID == stack.serverPeerID && event.Type == transport.EventSessionUp
-	})
-	client := managerCurrentActive(t, stack.client, stack.serverPeerID)
-	request := &connectip.AddressRequest{Addresses: []connectip.Address{
-		{RequestID: 2, Prefix: netip.MustParsePrefix("0.0.0.0/32")},
-		{RequestID: 1, Prefix: netip.MustParsePrefix("10.0.0.3/32")},
-	}}
-	if err := client.capsules.RegisterAddressRequest(request); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.session.SendCapsule(context.Background(), request); err != nil {
-		t.Fatal(err)
-	}
-	managerWaitCapsuleState(t, client, func(snapshot connectip.CapsuleStateSnapshot) bool {
-		return len(snapshot.Assigned) == 2 && snapshot.Assigned[0].RequestID == 2 && snapshot.Assigned[1].RequestID == 1
-	})
-
-	exhausted := &connectip.AddressRequest{Addresses: []connectip.Address{{
-		RequestID: 3, Prefix: netip.MustParsePrefix("0.0.0.0/32"),
-	}}}
-	if err := client.capsules.RegisterAddressRequest(exhausted); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.session.SendCapsule(context.Background(), exhausted); err != nil {
-		t.Fatal(err)
-	}
-	managerWaitCapsuleState(t, client, func(snapshot connectip.CapsuleStateSnapshot) bool {
-		_, rejected := snapshot.RejectedRequests[3]
-		return rejected && len(snapshot.Assigned) == 2 && len(snapshot.OutstandingRequests) == 0
-	})
 }
 
 func TestManagerRunIdentityRejectsStaleSendAndPreservesUpOrderingEndToEnd(t *testing.T) {
@@ -471,7 +432,9 @@ func TestManagerSynchronizesPathMTUWithoutProbeDatagrams(t *testing.T) {
 
 func TestManagerConfigurationRejectsMasqueradeURLUserInfo(t *testing.T) {
 	certificatePath, privateKeyPath, pin := managerServerIdentity(t)
-	if _, err := managerTryResolveLoopbackConfig(t, true, 443, certificatePath, privateKeyPath, pin, "https://user:secret@example.test/", false); err == nil || !strings.Contains(err.Error(), "MasqueradeURL") {
+	raw := managerRawLoopbackConfig(t, true, 443, certificatePath, privateKeyPath, pin)
+	raw.Interface.MasqueradeURL = "https://user:secret@example.test/"
+	if _, err := config.Resolve(raw, config.ResolveOptions{}); err == nil || !strings.Contains(err.Error(), "MasqueradeURL") {
 		t.Fatalf("userinfo masquerade error = %v", err)
 	}
 }
@@ -497,22 +460,6 @@ func warmManagerPath(t *testing.T, stack *managerLoopbackStack) {
 }
 
 func newManagerLoopbackStack(t *testing.T) *managerLoopbackStack {
-	return newManagerLoopbackStackWithOptions(t, false)
-}
-
-func newManagerLoopbackStackWithDynamicAddress(t *testing.T) *managerLoopbackStack {
-	return newManagerLoopbackStackWithOptions(t, true)
-}
-
-func newManagerLoopbackStackWithOptions(t *testing.T, dynamicAddress bool) *managerLoopbackStack {
-	return newManagerLoopbackStackConfigured(t, dynamicAddress, "")
-}
-
-func newManagerLoopbackStackWithFallback(t *testing.T, fallback string) *managerLoopbackStack {
-	return newManagerLoopbackStackConfigured(t, false, fallback)
-}
-
-func newManagerLoopbackStackConfigured(t *testing.T, dynamicAddress bool, fallback string) *managerLoopbackStack {
 	t.Helper()
 	packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -520,10 +467,13 @@ func newManagerLoopbackStackConfigured(t *testing.T, dynamicAddress bool, fallba
 	}
 	certificatePath, privateKeyPath, pin := managerServerIdentity(t)
 	port := packetConn.LocalAddr().(*net.UDPAddr).Port
-	serverPeerID := transport.PeerID(bytesToID(31))
-	clientPeerID := transport.PeerID(bytesToID(32))
-	serverResolved := managerResolveLoopbackConfig(t, true, port, certificatePath, privateKeyPath, pin, "", dynamicAddress, fallback)
-	clientResolved := managerResolveLoopbackConfig(t, false, port, certificatePath, privateKeyPath, pin, "", dynamicAddress, fallback)
+	serverResolved := resolveLoopbackRaw(t, managerRawLoopbackConfig(t, true, port, certificatePath, privateKeyPath, pin))
+	clientResolved := resolveLoopbackRaw(t, managerRawLoopbackConfig(t, false, port, certificatePath, privateKeyPath, pin))
+	serverPeerID := transport.PeerID(clientResolved.Peers()[0].PeerID())
+	clientPeerID := transport.PeerID(serverResolved.Peers()[0].PeerID())
+	if serverPeerID != clientPeerID {
+		t.Fatal("shared token yielded different peer IDs")
+	}
 	probeConfig := pmtu.Config{
 		MinimumInnerMTU: 1280,
 		MaximumInnerMTU: 1280,
@@ -558,10 +508,10 @@ func newManagerLoopbackStackConfigured(t *testing.T, dynamicAddress bool, fallba
 		_ = stack.server.Close()
 		t.Fatal(err)
 	}
-	if err := stack.server.AddPeer(clientPeerID, transport.PeerConfig{TxQueueBytes: 1 << 16, Incarnation: 1}); err != nil {
+	if err := stack.server.AddPeer(clientPeerID, transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := stack.client.AddPeer(serverPeerID, transport.PeerConfig{TxQueueBytes: 1 << 16, Incarnation: 1}); err != nil {
+	if err := stack.client.AddPeer(serverPeerID, transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -585,27 +535,10 @@ func (s *managerLoopbackStack) start(t *testing.T) {
 	}
 }
 
-func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) *config.ResolvedConfig {
-	t.Helper()
-	resolved, err := managerTryResolveLoopbackConfig(t, server, port, certificatePath, privateKeyPath, pin, masqueradeURL, dynamicAddress, fallbacks...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resolved
-}
-
-func managerTryResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) (*config.ResolvedConfig, error) {
-	t.Helper()
-	raw := managerRawLoopbackConfig(t, server, port, certificatePath, privateKeyPath, pin, masqueradeURL, dynamicAddress, fallbacks...)
-	return config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
-		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
-	}})
-}
-
 func resolveLoopbackRaw(t *testing.T, raw *config.Config) *config.ResolvedConfig {
 	t.Helper()
 	resolved, err := config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
-		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
+		return " test#token;with\twhitespace ", name == "MANAGER_E2E_TOKEN"
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -613,69 +546,40 @@ func resolveLoopbackRaw(t *testing.T, raw *config.Config) *config.ResolvedConfig
 	return resolved
 }
 
-func managerRawLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) *config.Config {
+func managerRawLoopbackConfig(t *testing.T, server bool, port int, certPath, keyPath, pin string) *config.Config {
 	t.Helper()
-	var fallback string
-	if len(fallbacks) != 0 {
-		fallback = fallbacks[0]
+	var data string
+	if server {
+		data = fmt.Sprintf(`[Interface]
+Name = hgs
+Address = 10.1.0.1/24
+ListenAddress = 127.0.0.1:%d
+TLSCert = %s
+TLSKey = %s
+
+[Peer]
+Token = env:MANAGER_E2E_TOKEN
+AllowedIPs = 10.0.0.0/24, 2001:db8:10::/64
+`, port, certPath, keyPath)
+	} else {
+		data = fmt.Sprintf(`[Interface]
+Name = hgc
+Address = 10.0.0.1/24
+
+[Peer]
+Endpoint = 127.0.0.1:%d
+ServerName = localhost
+Insecure = true
+SPKIPin = %s
+Token = env:MANAGER_E2E_TOKEN
+AllowedIPs = 10.1.0.0/24, 2001:db8:11::/64
+`, port, pin)
 	}
-	var token config.SecretRef
-	if err := token.UnmarshalText([]byte("env:MANAGER_E2E_TOKEN")); err != nil {
+	cfg, err := config.Load([]byte(data))
+	if err != nil {
 		t.Fatal(err)
 	}
-	transportConfig := config.TransportConfig{
-		HandshakeTimeout:  config.Duration(3 * time.Second),
-		IdleTimeout:       config.Duration(5 * time.Second),
-		KeepAlive:         config.Duration(time.Second),
-		InboundQueueBytes: 1 << 16,
-	}
-	var raw *config.Config
-	if server {
-		peer := config.PeerConfig{
-			PeerID: managerEncodedID(32), Role: config.RoleAccept,
-			AuthProfile: config.ProfileMasqueradeToken, Token: token,
-			AllowedIPs: []string{"10.0.0.0/24", "2001:db8:10::/64"}, SourceIPs: []string{"10.0.0.0/24", "2001:db8:10::/64"},
-			RoutesToPeer: []string{"10.1.0.0/24", "2001:db8:11::/64"}, RoutesByPeer: []string{"10.0.0.0/24", "2001:db8:10::/64"},
-			QueueBytes: 1 << 16, FallbackCongestion: fallback,
-		}
-		if dynamicAddress {
-			peer.AssignedToPeer = []string{"10.0.0.2/32", "10.0.0.3/32"}
-			peer.AcceptDynamicAddressCapsules = true
-		}
-		raw = &config.Config{
-			Version: config.CurrentVersion,
-			Interface: config.InterfaceConfig{
-				Name: "hgs", Address: []string{"10.1.0.1/24"}, MTU: 1280,
-				PeerID: managerEncodedID(31), ListenAddress: fmt.Sprintf("127.0.0.1:%d", port),
-				AuthProfile:    config.ProfileMasqueradeToken,
-				TLSCertificate: certificatePath, TLSPrivateKey: privateKeyPath,
-				MasqueradeURL: masqueradeURL,
-			},
-			Transport: transportConfig,
-			Peers:     []config.PeerConfig{peer},
-		}
-	} else {
-		peer := config.PeerConfig{
-			PeerID: managerEncodedID(31), Role: config.RoleDial,
-			AuthProfile: config.ProfileMasqueradeToken,
-			Endpoint:    fmt.Sprintf("127.0.0.1:%d", port), ServerName: "localhost", SPKIPin: pin, Token: token,
-			AllowedIPs: []string{"10.1.0.0/24", "2001:db8:11::/64"}, SourceIPs: []string{"10.1.0.0/24", "2001:db8:11::/64"},
-			RoutesToPeer: []string{"10.0.0.0/24", "2001:db8:10::/64"}, RoutesByPeer: []string{"10.1.0.0/24", "2001:db8:11::/64"},
-			QueueBytes: 1 << 16, FallbackCongestion: fallback,
-			ReconnectMin: config.Duration(200 * time.Millisecond), ReconnectMax: config.Duration(300 * time.Millisecond),
-		}
-		if dynamicAddress {
-			peer.AssignedByPeer = []string{"10.0.0.2/32", "10.0.0.3/32"}
-			peer.AcceptDynamicAddressCapsules = true
-		}
-		raw = &config.Config{
-			Version:   config.CurrentVersion,
-			Interface: config.InterfaceConfig{Name: "hgc", Address: []string{"10.0.0.1/24"}, MTU: 1280, PeerID: managerEncodedID(32)},
-			Transport: transportConfig,
-			Peers:     []config.PeerConfig{peer},
-		}
-	}
-	return raw
+	return cfg
 }
 
 func managerServerIdentity(t *testing.T) (string, string, string) {
@@ -714,14 +618,6 @@ func managerServerIdentity(t *testing.T) (string, string, string) {
 	}
 	digest := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
 	return certificatePath, privateKeyPath, "sha256:" + base64.RawStdEncoding.EncodeToString(digest[:])
-}
-
-func bytesToID(value byte) [32]byte {
-	var id [32]byte
-	for index := range id {
-		id[index] = value
-	}
-	return id
 }
 
 func managerIPv4Packet(source, destination [4]byte, payload []byte) []byte {
@@ -927,16 +823,4 @@ func managerWaitPeerMetrics(t *testing.T, metrics *Metrics, id transport.PeerID,
 	snapshot := managerPeerSnapshot(t, metrics, id)
 	t.Fatalf("timed out waiting for peer metrics: %+v", snapshot)
 	return PeerMetricsSnapshot{}
-}
-
-func managerWaitCapsuleState(t *testing.T, active *activeSession, matches func(connectip.CapsuleStateSnapshot) bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if matches(active.capsules.Snapshot()) {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for capsule state: %#v", active.capsules.Snapshot())
 }

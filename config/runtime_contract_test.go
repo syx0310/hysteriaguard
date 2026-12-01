@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
@@ -38,98 +39,64 @@ func TestRuntimeContractInterfaceAddresses(t *testing.T) {
 }
 
 func TestRuntimeContractMTUAndQueueBounds(t *testing.T) {
-	for name, mutate := range map[string]func(*Config){
-		"maximum MTU": func(c *Config) { c.Interface.MTU = MaxMTU + 1 },
-		"default TX queue": func(c *Config) {
-			c.Interface.MTU = 1500
-			c.Transport.QueueBytes = 1499
-		},
-		"inbound queue": func(c *Config) {
-			c.Interface.MTU = 1500
-			c.Transport.InboundQueueBytes = 1499
-		},
-		"peer TX queue": func(c *Config) {
-			c.Interface.MTU = 1500
-			c.Peers[0].QueueBytes = 1499
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := twoDialPeerConfig()
-			mutate(config)
-			if err := config.NormalizeAndValidate(); err == nil {
-				t.Fatal("invalid runtime bound was accepted")
-			}
-		})
+	cfg := twoDialPeerConfig()
+	for _, mtu := range []int{1279, 65535} {
+		cfg.Interface.MTU = mtu
+		if err := cfg.NormalizeAndValidate(); err == nil {
+			t.Fatalf("invalid MTU %d accepted", mtu)
+		}
 	}
-
-	exact := twoDialPeerConfig()
-	exact.Interface.MTU = MaxMTU
-	exact.Transport.QueueBytes = MaxMTU
-	exact.Transport.InboundQueueBytes = MaxMTU
-	for index := range exact.Peers {
-		exact.Peers[index].QueueBytes = MaxMTU
+	for _, mtu := range []int{1280, 65534} {
+		cfg.Interface.MTU = mtu
+		if err := cfg.NormalizeAndValidate(); err != nil {
+			t.Fatalf("MTU %d: %v", mtu, err)
+		}
 	}
-	if err := exact.NormalizeAndValidate(); err != nil {
-		t.Fatalf("exact runtime bounds rejected: %v", err)
-	}
-
-	empty := twoDialPeerConfig()
-	empty.Peers = nil
-	if err := empty.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "at least one peer") {
-		t.Fatalf("empty peer catalog error = %v", err)
+	cfg.Peers = nil
+	if err := cfg.NormalizeAndValidate(); err == nil {
+		t.Fatal("empty peer catalog accepted")
 	}
 }
 
 func TestRuntimeContractAggregatePeerQueueBudget(t *testing.T) {
-	config := twoDialPeerConfig()
-	config.Peers = config.Peers[:1]
-	config.Peers[0].QueueBytes = MaxQueueBytes
-	for index := 1; index < MaxTotalPeerQueueBytes/MaxQueueBytes; index++ {
-		peer := config.Peers[0]
-		peer.PeerID = peerID(byte(60 + index))
-		peer.AllowedIPs = []string{fmt.Sprintf("10.%d.0.0/16", 10+index)}
-		config.Peers = append(config.Peers, peer)
+	cfg := twoDialPeerConfig()
+	peer := cfg.Peers[0]
+	cfg.Peers = nil
+	for n := 0; n < MaxTotalPeerQueueBytes/DefaultQueueBytes; n++ {
+		p := peer
+		p.AllowedIPs = []string{fmt.Sprintf("10.%d.0.0/16", n)}
+		if err := p.Token.UnmarshalText([]byte(fmt.Sprintf("peer-%d-token", n))); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Peers = append(cfg.Peers, p)
 	}
-	if err := config.NormalizeAndValidate(); err != nil {
-		t.Fatalf("exact aggregate peer queue budget rejected: %v", err)
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("catalog at aggregate budget: %v", err)
 	}
-
-	over := cloneConfig(config)
-	peer := over.Peers[0]
-	peer.PeerID = peerID(80)
-	peer.AllowedIPs = []string{"10.80.0.0/16"}
-	over.Peers = append(over.Peers, peer)
-	if err := over.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "combined Peer.QueueBytes") {
-		t.Fatalf("aggregate peer queue budget error = %v", err)
+	peer.AllowedIPs = []string{"192.0.2.0/24"}
+	cfg.Peers = append(cfg.Peers, peer)
+	if err := cfg.NormalizeAndValidate(); err == nil {
+		t.Fatal("catalog above aggregate queue budget accepted")
 	}
 }
 
-func TestRuntimeContractDirectionalPolicies(t *testing.T) {
-	missingRoute := twoDialPeerConfig()
-	missingRoute.Peers[0].SourceIPs = []string{"10.20.0.0/16"}
-	if err := missingRoute.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "RoutesToPeer") {
-		t.Fatalf("missing inbound destination policy error = %v", err)
+func TestRuntimeContractTransportDefaults(t *testing.T) {
+	cfg, err := LoadAndResolve([]byte(tokenDialConfig("default values")), ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	outside := twoDialPeerConfig()
-	outside.Peers[0].SourceIPs = []string{"10.20.0.0/16"}
-	outside.Peers[0].RoutesToPeer = []string{"0.0.0.0/0"}
-	outside.Peers[0].AssignedToPeer = []string{"10.21.0.1/32"}
-	if err := outside.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "outside SourceIPs") {
-		t.Fatalf("assignment outside source ceiling error = %v", err)
+	tr := cfg.Transport()
+	if tr.HandshakeTimeout() != 10*time.Second || tr.IdleTimeout() != 90*time.Second ||
+		tr.InboundQueueBytes() != 4<<20 || tr.MaxCapsuleStateBytes() != connectip.DefaultCapsuleLimits().MaxStateBytes ||
+		tr.MaxUnauthenticatedConnections() != 256 || tr.AuthAttemptsPerSecond() != 128 || tr.AuthBurst() != 256 ||
+		tr.ConnectIPPath() != connectip.DefaultPath {
+		t.Fatalf("default transport = %v", tr)
 	}
-
-	broader := cloneConfig(outside)
-	broader.Peers[0].SourceIPs = []string{"10.20.0.0/24"}
-	broader.Peers[0].AssignedToPeer = []string{"10.20.0.0/16"}
-	if err := broader.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "outside SourceIPs") {
-		t.Fatalf("broader assignment error = %v", err)
-	}
-
-	inside := cloneConfig(outside)
-	inside.Peers[0].AssignedToPeer = []string{"10.20.0.1/32"}
-	if err := inside.NormalizeAndValidate(); err != nil {
-		t.Fatalf("assignment inside source ceiling rejected: %v", err)
+	p := cfg.Peers()[0]
+	if p.PersistentKeepalive() != 0 || p.QueueBytes() != 4<<20 || p.BBRProfile() != "standard" || p.FallbackCongestion() != "bbr" ||
+		p.DisableLossCompensation() || p.ReconnectMin() != time.Second || p.ReconnectMax() != 30*time.Second ||
+		p.DuplicateSessionPolicy() != "replace-old" || p.AllowLinkLocal() || p.AllowUninspectableFragments() {
+		t.Fatalf("default peer = %v", p)
 	}
 }
 
@@ -153,46 +120,16 @@ func TestRuntimeContractBandwidthBound(t *testing.T) {
 func TestMetricsListenAddressValidation(t *testing.T) {
 	for _, value := range []string{"127.0.0.1:9090", "0.0.0.0:9090", "[::1]:9090", "[::]:9090"} {
 		config := twoDialPeerConfig()
-		config.Transport.MetricsListenAddress = value
+		config.Interface.MetricsListenAddress = value
 		if err := config.NormalizeAndValidate(); err != nil {
 			t.Errorf("numeric metrics address %q rejected: %v", value, err)
 		}
 	}
 	for _, value := range []string{"localhost:9090", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:http", "127.0.0.1"} {
 		config := twoDialPeerConfig()
-		config.Transport.MetricsListenAddress = value
+		config.Interface.MetricsListenAddress = value
 		if err := config.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "MetricsListenAddress") {
 			t.Errorf("invalid metrics address %q error = %v", value, err)
 		}
-	}
-	unknown := strings.Replace(minimalConfig(), "[[Peer]]", "[Transport]\nMetricsAddress = \"127.0.0.1:9090\"\n\n[[Peer]]", 1)
-	if _, err := Load([]byte(unknown)); err == nil {
-		t.Fatalf("unknown metrics field error = %v", err)
-	}
-}
-
-func TestCapsuleStateLimitDefaultsAndBounds(t *testing.T) {
-	if DefaultMaxCapsuleStateBytes != connectip.DefaultCapsuleLimits().MaxStateBytes {
-		t.Fatalf("config and CONNECT-IP capsule state defaults diverged")
-	}
-	config := twoDialPeerConfig()
-	config.Transport.MaxCapsuleStateBytes = 0
-	if err := config.NormalizeAndValidate(); err != nil {
-		t.Fatal(err)
-	}
-	if config.Transport.MaxCapsuleStateBytes != DefaultMaxCapsuleStateBytes {
-		t.Fatalf("default capsule state limit = %d", config.Transport.MaxCapsuleStateBytes)
-	}
-	config.Transport.MaxCapsuleStateBytes = -1
-	if err := config.NormalizeAndValidate(); err == nil {
-		t.Fatal("negative capsule state limit was accepted")
-	}
-	config.Transport.MaxCapsuleStateBytes = MaxConfiguredCapsuleStateBytes
-	if err := config.NormalizeAndValidate(); err != nil {
-		t.Fatalf("maximum capsule state limit rejected: %v", err)
-	}
-	config.Transport.MaxCapsuleStateBytes++
-	if err := config.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "MaxCapsuleStateBytes") {
-		t.Fatalf("oversize capsule state limit error = %v", err)
 	}
 }
