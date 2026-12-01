@@ -41,11 +41,16 @@ var (
 )
 
 type RawDeviceConfig struct {
+	// ManagedStart holds link-up events until an explicit Up, including after
+	// an administrative Down while the daemon reconciles routes on reload.
+	ManagedStart       bool
 	MaxInnerPacketSize int
 	InboundQueueBytes  int
 	InterfaceAddresses []netip.Prefix
 	ICMPLimiter        icmp.LimiterConfig
 }
+
+type rawLocalAddrs struct{ ipv4, ipv6 netip.Addr }
 
 type RawPeerConfig struct {
 	// RequireSourceRoute checks inbound source ownership in the outbound routing table.
@@ -131,13 +136,13 @@ type RawDevice struct {
 	inbound    *rawInboundQueue
 	metrics    rawDeviceMetrics
 	icmp       *icmp.Limiter
-	localIPv4  netip.Addr
-	localIPv6  netip.Addr
+	localAddrs atomic.Pointer[rawLocalAddrs]
 	policies   rawPolicies
 
 	state struct {
 		sync.Mutex
-		value atomic.Uint32
+		value        atomic.Uint32
+		permitLinkUp bool
 	}
 	writeGate sync.Mutex
 	closing   atomic.Bool
@@ -234,8 +239,6 @@ func newRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 		tunAcquire:         tunAcquire,
 		inbound:            inbound,
 		icmp:               icmpLimiter,
-		localIPv4:          localIPv4,
-		localIPv6:          localIPv6,
 		peers:              make(map[transport.PeerID]RawPeerConfig),
 		catalog:            make(map[transport.PeerID]*rawPeerCatalogEntry),
 		generations:        make(map[transport.PeerID]uint64),
@@ -245,6 +248,8 @@ func newRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 		cancel:             cancel,
 		closed:             make(chan struct{}),
 	}
+	device.localAddrs.Store(&rawLocalAddrs{localIPv4, localIPv6})
+	device.state.permitLinkUp = !config.ManagedStart
 	device.callbackCond = sync.NewCond(&device.callbackMu)
 	device.state.value.Store(uint32(rawDeviceDown))
 
@@ -389,6 +394,16 @@ func (d *RawDevice) takeCloseCallbacks() transport.PacketReleaseCallbacks {
 	return callbacks
 }
 
+// SetLocalAddresses atomically replaces the source addresses for synthetic ICMP.
+func (d *RawDevice) SetLocalAddresses(prefixes []netip.Prefix) error {
+	ipv4, ipv6, err := rawLocalAddresses(prefixes)
+	if err != nil {
+		return err
+	}
+	d.localAddrs.Store(&rawLocalAddrs{ipv4, ipv6})
+	return nil
+}
+
 func rawLocalAddresses(prefixes []netip.Prefix) (netip.Addr, netip.Addr, error) {
 	var ipv4, ipv6 netip.Addr
 	for _, prefix := range prefixes {
@@ -426,11 +441,16 @@ func (d *RawDevice) isClosing() bool {
 	return d.closing.Load() || d.deviceState() == rawDeviceClosed
 }
 
-func (d *RawDevice) Up() error {
+func (d *RawDevice) Up() error { return d.up(false) }
+
+func (d *RawDevice) up(linkEvent bool) error {
 	d.state.Lock()
 	defer d.state.Unlock()
 	if d.closing.Load() {
 		return ErrRawDeviceClosed
+	}
+	if linkEvent && !d.state.permitLinkUp {
+		return nil
 	}
 	switch d.deviceState() {
 	case rawDeviceClosed:
@@ -465,17 +485,23 @@ func (d *RawDevice) Up() error {
 		_ = d.transport.Stop()
 		return err
 	}
+	d.state.permitLinkUp = true
 	return nil
 }
 
-func (d *RawDevice) Down() error {
-	callbacks, err := d.downDeferred()
+func (d *RawDevice) Down() error { return d.down(false) }
+
+func (d *RawDevice) down(linkEvent bool) error {
+	callbacks, err := d.downDeferred(linkEvent)
 	callbacks.Run()
 	return err
 }
 
-func (d *RawDevice) downDeferred() (transport.PacketReleaseCallbacks, error) {
+func (d *RawDevice) downDeferred(linkEvent bool) (transport.PacketReleaseCallbacks, error) {
 	d.state.Lock()
+	if !linkEvent && d.config.ManagedStart {
+		d.state.permitLinkUp = false
+	}
 	if d.isClosing() {
 		d.state.Unlock()
 		return transport.PacketReleaseCallbacks{}, nil
@@ -856,7 +882,7 @@ func (d *RawDevice) readTUNEvents(worker *rawWorker) {
 	defer worker.finish()
 	for event := range d.tun.Events() {
 		if event&tun.EventUp != 0 {
-			err, keepRunning := worker.runLifecycle(d.Up)
+			err, keepRunning := worker.runLifecycle(func() error { return d.up(true) })
 			if err != nil && !errors.Is(err, ErrRawDeviceClosed) {
 				d.log.Errorf("Failed to start raw device: %v", err)
 			}
@@ -865,7 +891,7 @@ func (d *RawDevice) readTUNEvents(worker *rawWorker) {
 			}
 		}
 		if event&tun.EventDown != 0 {
-			err, keepRunning := worker.runLifecycle(d.Down)
+			err, keepRunning := worker.runLifecycle(func() error { return d.down(true) })
 			if err != nil {
 				d.log.Errorf("Failed to stop raw device: %v", err)
 			}
@@ -1018,9 +1044,10 @@ func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGenerat
 	if len(bytes) == 0 {
 		return callbacks
 	}
-	localSource := d.localIPv6
+	local := d.localAddrs.Load()
+	localSource := local.ipv6
 	if bytes[0]>>4 == 4 {
-		localSource = d.localIPv4
+		localSource = local.ipv4
 	}
 	if !localSource.IsValid() {
 		return callbacks

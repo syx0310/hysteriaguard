@@ -95,7 +95,7 @@ func TestRuntimeContractTransportDefaults(t *testing.T) {
 	p := cfg.Peers()[0]
 	if p.PersistentKeepalive() != 0 || p.QueueBytes() != 4<<20 || p.BBRProfile() != "standard" || p.FallbackCongestion() != "bbr" ||
 		p.DisableLossCompensation() || p.ReconnectMin() != time.Second || p.ReconnectMax() != 30*time.Second ||
-		p.DuplicateSessionPolicy() != "replace-old" || p.AllowLinkLocal() || p.AllowUninspectableFragments() {
+		p.DuplicateSessionPolicy() != "replace-old" || !p.AllowLinkLocal() || !p.AllowUninspectableFragments() {
 		t.Fatalf("default peer = %v", p)
 	}
 }

@@ -726,7 +726,7 @@ func TestSchemaRejectsMappedIPv6WithoutChangingPolicyFamily(t *testing.T) {
 	}
 	config := cloneConfig(base)
 	config.Peers[0].AllowedIPs = []string{"192.0.2.1/24"}
-	if err := config.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "masked") {
+	if err := config.NormalizeAndValidate(); err != nil || config.Peers[0].AllowedIPs[0] != "192.0.2.0/24" {
 		t.Fatalf("unmasked policy prefix error = %v", err)
 	}
 }

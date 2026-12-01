@@ -576,6 +576,9 @@ func validateReloadCompatibility(current, next *runtimeConfig) error {
 	if current.interface_.Name() != next.interface_.Name() {
 		return fmt.Errorf("%w: Interface.Name changed", ErrIncompatibleReload)
 	}
+	if current.interface_.Table() != next.interface_.Table() {
+		return fmt.Errorf("%w: Interface.Table changed", ErrIncompatibleReload)
+	}
 	if current.interface_.MTU() != next.interface_.MTU() {
 		return fmt.Errorf("%w: Interface.MTU changed", ErrIncompatibleReload)
 	}

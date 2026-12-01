@@ -2619,3 +2619,68 @@ func TestRawDevicePeerCatalogTracksOnlyCurrentMemberships(t *testing.T) {
 		}
 	})
 }
+
+func TestRawDeviceManagedStartOrdersLinkEvents(t *testing.T) {
+	link := newRawTestTUN(1)
+	link.events = make(chan tun.Event)
+	d, err := NewRawDevice(link, transporttest.NewManager(transporttest.Options{}), nil, RawDeviceConfig{ManagedStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	checkEvent := func(event tun.Event, want rawDeviceState) {
+		t.Helper()
+		link.events <- event
+		link.events <- 0 // wait until the event worker has finished the preceding operation
+		if got := d.deviceState(); got != want {
+			t.Fatalf("state after link event %d = %v, want %v", event, got, want)
+		}
+	}
+	checkEvent(tun.EventUp, rawDeviceDown)
+	if err := d.Up(); err != nil {
+		t.Fatal(err)
+	}
+	checkEvent(tun.EventDown, rawDeviceDown)
+	checkEvent(tun.EventUp, rawDeviceUp)
+	if err := d.Down(); err != nil {
+		t.Fatal(err)
+	}
+	checkEvent(tun.EventUp, rawDeviceDown)
+	if err := d.Up(); err != nil {
+		t.Fatal(err)
+	}
+	checkEvent(tun.EventUp, rawDeviceUp)
+}
+
+func TestRawPTBDuringAddressRefresh(t *testing.T) {
+	devices, tuns, _, ids := newRawDevicePair(t)
+	d := devices[0]
+	peer := ids[1]
+	incarnation := currentIncarnation(t, d, peer)
+	addr := mustPrefix("192.0.2.9/32")
+	if err := d.SetLocalAddresses([]netip.Prefix{addr}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetLocalAddresses([]netip.Prefix{mustPrefix("::/0")}); err == nil {
+		t.Fatal("accepted invalid update")
+	}
+	oversized := ipv4UDPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), 1400)
+	var updates sync.WaitGroup
+	updates.Go(func() {
+		for range 200 {
+			if err := d.SetLocalAddresses([]netip.Prefix{addr}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	defer updates.Wait()
+	for range 8 {
+		cb := d.handleOutboundPacketTooLarge(peer, 1, incarnation, 1, 1280, transport.NewPacketCopy(oversized))
+		cb.Run()
+		p := receiveRawPacket(t, tuns[0])
+		if len(p) < 28 || netip.AddrFrom4([4]byte(p[12:16])) != addr.Addr() {
+			t.Fatalf("refreshed PTB: %x", p)
+		}
+	}
+}

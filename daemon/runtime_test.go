@@ -3,7 +3,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,7 @@ import (
 	"github.com/syx0310/hysteriaguard/transport"
 	"github.com/syx0310/hysteriaguard/transport/hysteria"
 	"github.com/syx0310/hysteriaguard/tun"
+	"github.com/syx0310/hysteriaguard/tun/tuntest"
 )
 
 func TestRuntimeReloadRemovesAndReaddsCompleteCatalog(t *testing.T) {
@@ -389,7 +392,7 @@ PostDown = done2
 [Peer]
 Endpoint = 127.0.0.1:4433
 Token = dummy#test;token
-AllowedIPs = 0.0.0.0/0
+AllowedIPs = 10.0.0.0/8
 `, f.name, tag, tag)
 	if err := os.WriteFile(f.path, []byte(conf), 0600); err != nil {
 		t.Fatal(err)
@@ -463,7 +466,7 @@ func TestRuntimeHookFailureRollback(t *testing.T) {
 
 func testRuntime(manager *fakeRuntimeManager, raw *fakeRuntimeDevice, current deployment) *Runtime {
 	return &Runtime{
-		builder: Builder{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
+		builder: Builder{Dependencies: Dependencies{RouteManager: noopRouteManager{}}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		manager: manager,
 		device:  raw,
 		current: current,
@@ -478,17 +481,19 @@ func rawPeer(queue int) device.RawPeerConfig {
 }
 
 type fakeRuntimeDevice struct {
-	peers       PeerCatalog
-	calls       []string
-	failAddOnce map[transport.PeerID]bool
-	downCalls   int
-	upCalls     int
-	closed      bool
-	failUp      bool
-	removeHook  func(transport.PeerID)
-	closeErr    error
-	closeHook   func()
-	closeCalls  int
+	upErrorOnce    error
+	localAddresses []netip.Prefix
+	peers          PeerCatalog
+	calls          []string
+	failAddOnce    map[transport.PeerID]bool
+	downCalls      int
+	upCalls        int
+	closed         bool
+	failUp         bool
+	removeHook     func(transport.PeerID)
+	closeErr       error
+	closeHook      func()
+	closeCalls     int
 }
 
 type fakeRuntimeDeviceWithMetrics struct {
@@ -504,9 +509,18 @@ func newFakeRuntimeDevice(peers PeerCatalog) *fakeRuntimeDevice {
 	return &fakeRuntimeDevice{peers: cloneCatalog(peers), failAddOnce: make(map[transport.PeerID]bool)}
 }
 
+func (d *fakeRuntimeDevice) SetLocalAddresses(addrs []netip.Prefix) error {
+	d.localAddresses = slices.Clone(addrs)
+	return nil
+}
+
 func (d *fakeRuntimeDevice) Up() error {
 	d.calls = append(d.calls, "up")
 	d.upCalls++
+	if err := d.upErrorOnce; err != nil {
+		d.upErrorOnce = nil
+		return err
+	}
 	if d.failUp {
 		return errors.New("injected up failure")
 	}
@@ -565,6 +579,7 @@ func (d *fakeRuntimeDevice) Close() error {
 func peerLabel(id transport.PeerID) string { return fmt.Sprintf("%02x", id[0]) }
 
 type fakeRuntimeManager struct {
+	marks      []uint32
 	events     chan transport.Event
 	metrics    *hysteria.Metrics
 	current    *config.ResolvedConfig
@@ -592,7 +607,10 @@ func (m *fakeRuntimeManager) Send(_ transport.PeerID, _ transport.SendIdentity, 
 	return transport.SendResult{Status: transport.SendAccepted}
 }
 func (m *fakeRuntimeManager) Events() <-chan transport.Event { return m.events }
-func (m *fakeRuntimeManager) SetMark(uint32) error           { return nil }
+func (m *fakeRuntimeManager) SetMark(mark uint32) error {
+	m.marks = append(m.marks, mark)
+	return nil
+}
 func (m *fakeRuntimeManager) Close() error {
 	m.closeCalls++
 	return m.closeErr
@@ -612,3 +630,278 @@ type errorListener struct{ err error }
 func (errorListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
 func (l errorListener) Close() error            { return l.err }
 func (errorListener) Addr() net.Addr            { return &net.TCPAddr{} }
+
+func (f *hookFixture) setRoutes(t *testing.T, table, allowed string) {
+	t.Helper()
+	f.write(t, "initial")
+	data, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := strings.Replace(string(data), "[Interface]", "[Interface]\nMTU = 1420\nTable = "+table, 1)
+	conf = strings.Replace(conf, "AllowedIPs = 10.0.0.0/8", "AllowedIPs = "+allowed, 1)
+	if err := os.WriteFile(f.path, []byte(conf), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeReconcilesRoutesAndRollsBackFailedReload(t *testing.T) {
+	for _, failAt := range []string{"add default", "restart"} {
+		t.Run(failAt, func(t *testing.T) {
+			f := newHookFixture(t)
+			m, rec := testRoutes("linux")
+			f.builder.Dependencies.RouteManager = m
+			f.setRoutes(t, "auto", "10.0.0.0/8, 192.0.2.0/24, ::/0")
+			r, err := f.builder.Start(t.Context(), f.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = r.Close() })
+			old := r.current
+			oldEntries := slices.Clone(m.installed)
+			rec.calls = nil
+			f.setRoutes(t, "auto", "10.0.0.0/8, 203.0.113.0/24, 0.0.0.0/0")
+			failure := errors.New("injected reload failure")
+			if failAt == "restart" {
+				f.raw.upErrorOnce = failure
+			} else {
+				rec.fail["ip -4 rule add table main suppress_prefixlength 0"] = failure
+			}
+			err = r.Reload(t.Context())
+			if !errors.Is(err, failure) || fatalReloadFailure(err) {
+				t.Fatalf("Reload = %v", err)
+			}
+			if r.current.resolved != old.resolved || !reflect.DeepEqual(f.raw.peers, old.peers) ||
+				len(oldEntries) != len(m.installed) {
+				t.Fatal("original deployment was not restored")
+			}
+			for _, e := range oldEntries {
+				if !slices.Contains(m.installed, e) {
+					t.Errorf("missing restored entry %v", e)
+				}
+			}
+			for _, call := range rec.calls {
+				if strings.Contains(call, "10.0.0.0/8") {
+					t.Fatalf("changed retained route: %s", call)
+				}
+			}
+			clear(rec.fail)
+			rec.calls = nil
+			if err := r.Reload(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{
+				"ip -6 rule del table main suppress_prefixlength 0",
+				"ip -6 rule del not fwmark 51820 table 51820",
+				"ip -6 route del ::/0 dev kernel0 table 51820",
+				"ip -4 route del 192.0.2.0/24 dev kernel0",
+				"ip -4 route add 203.0.113.0/24 dev kernel0",
+				"ip -4 route add 0.0.0.0/0 dev kernel0 table 51820",
+				"ip -4 rule add not fwmark 51820 table 51820",
+				"ip -4 rule add table main suppress_prefixlength 0",
+			} {
+				if !slices.Contains(rec.calls, want) {
+					t.Errorf("missing %s in %v", want, rec.calls)
+				}
+			}
+
+			rec.calls = nil
+			f.raw.calls = nil
+			f.setRoutes(t, "off", "0.0.0.0/0")
+			if err := r.Reload(t.Context()); !errors.Is(err, hysteria.ErrIncompatibleReload) {
+				t.Fatalf("Table reload = %v", err)
+			}
+			rec.expect(t)
+			f.expect(t)
+		})
+	}
+}
+
+func TestBuilderRoutePreflight(t *testing.T) {
+	f := newHookFixture(t)
+	m, rec := testRoutes("darwin")
+	f.builder.Dependencies.RouteManager = m
+	f.setRoutes(t, "auto", "::/0")
+	if err := f.builder.Check(f.path); err == nil {
+		t.Fatal("check accepted auto default")
+	}
+	if _, err := f.builder.Start(t.Context(), f.path); err == nil {
+		t.Fatal("start accepted auto default")
+	}
+	rec.expect(t)
+	f.expect(t)
+	f.setRoutes(t, "auto", "10.0.0.0/8")
+	r, err := f.builder.Start(t.Context(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	f.setRoutes(t, "auto", "::/0")
+	f.raw.calls = nil
+	rec.calls = nil
+	if err := r.Reload(t.Context()); err == nil {
+		t.Fatal("reload accepted auto default")
+	}
+	rec.expect(t)
+	f.expect(t)
+}
+
+type lifecycleRoutes struct {
+	noopRouteManager
+	f *hookFixture
+}
+
+func (m lifecycleRoutes) Apply(context.Context, string, *config.ResolvedConfig, func(uint32) error) (func() error, error) {
+	m.f.raw.calls = append(m.f.raw.calls, "install routes")
+	return nil, m.f.fail["routes"]
+}
+func (m lifecycleRoutes) Cleanup(ctx context.Context) error {
+	m.f.raw.calls = append(m.f.raw.calls, "remove routes")
+	return ctx.Err()
+}
+
+func TestRuntimeRoutesAndHooksOrdering(t *testing.T) {
+	for _, stage := range []string{"routes", "up", "PostUp", "Close"} {
+		t.Run(stage, func(t *testing.T) {
+			f := newHookFixture(t)
+			f.builder.Dependencies.RouteManager = lifecycleRoutes{f: f}
+			f.builder.Dependencies.LookupLocalAddresses = func(name string) ([]netip.Prefix, error) {
+				f.raw.calls = append(f.raw.calls, "addresses "+name)
+				return prefixes("172.16.19.254/32"), nil
+			}
+			prefix := []string{"PreUp 1 " + f.name + " prepare", "PreUp 2 " + f.name + " prepare2", "create " + f.name, "configure kernel0", "install routes"}
+			fullDown := []string{"PreDown 1 kernel0 undo-initial", "PreDown 2 kernel0 undo2", "remove routes", "close", "PostDown 1 kernel0 done-initial", "PostDown 2 kernel0 done2"}
+			failure := errors.New("injected failure")
+			var want []string
+			switch stage {
+			case "routes":
+				f.fail["routes"] = failure
+				want = append(prefix, "remove routes", "close")
+			case "up":
+				f.raw.upErrorOnce = failure
+				want = append(prefix, "up", "remove routes", "close")
+			case "PostUp":
+				f.fail["setup"] = failure
+				want = append(append(prefix, "up", "PostUp 1 kernel0 setup"), fullDown...)
+			case "Close":
+				want = append(append(prefix, "up", "PostUp 1 kernel0 setup", "PostUp 2 kernel0 setup2", "addresses kernel0"), fullDown...)
+			}
+			r, err := f.builder.Start(t.Context(), f.path)
+			if stage == "Close" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = r.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(f.raw.localAddresses, prefixes("172.16.19.254/32")) {
+					t.Fatalf("local addresses = %v", f.raw.localAddresses)
+				}
+			} else if !errors.Is(err, failure) {
+				t.Fatalf("Start = %v", err)
+			}
+			f.expect(t, want...)
+		})
+	}
+}
+
+// An in-memory transport publishes normal session events to the real RawDevice.
+type packetRuntimeManager struct {
+	*fakeRuntimeManager
+	session transport.Event
+}
+
+func (m *packetRuntimeManager) AddPeer(id transport.PeerID, c transport.PeerConfig) error {
+	m.session = transport.Event{PeerID: id, Incarnation: c.Incarnation, Generation: 1, Type: transport.EventSessionUp}
+	return nil
+}
+func (m *packetRuntimeManager) Start(_ context.Context, c transport.DeviceConfig) error {
+	if !slices.Equal(m.marks, []uint32{51820}) {
+		return fmt.Errorf("transport started with marks %v", m.marks)
+	}
+	m.session.RunGeneration = c.RunGeneration
+	m.events <- m.session
+	return nil
+}
+func (m *packetRuntimeManager) Close() error {
+	close(m.events)
+	return nil
+}
+
+func TestRuntimePostUpPTBAndL3Passthrough(t *testing.T) {
+	f := newHookFixture(t)
+	f.setRoutes(t, "auto", "169.254.0.0/16, ::/0")
+	channel := tuntest.NewChannelTUN()
+	m := &packetRuntimeManager{fakeRuntimeManager: newFakeRuntimeManager(nil)}
+	m.events = make(chan transport.Event, 16)
+	d := &f.builder.Dependencies
+	d.NewManager = func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error) { return m, nil }
+	d.NewDevice = nil
+	d.CreateTUN = func(string, int) (tun.Device, error) { return channel.TUN(), nil }
+	d.RouteManager, _ = testRoutes("linux")
+	d.LookupLocalAddresses = func(name string) ([]netip.Prefix, error) {
+		if name != "loopbackTun1" || !slices.Contains(f.raw.calls, "PostUp 2 loopbackTun1 setup2") {
+			return nil, errors.New("lookup before PostUp or on wrong interface")
+		}
+		return prefixes("172.16.19.254/32", "2001:db8::9/128"), nil
+	}
+	r, err := f.builder.Start(t.Context(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	send := func(kind transport.EventType, packet []byte) {
+		e := m.session
+		e.Type, e.Packet, e.InnerMTU = kind, transport.NewPacketCopy(packet), 1280
+		m.events <- e
+	}
+	receive := func() []byte {
+		t.Helper()
+		select {
+		case b := <-channel.Inbound:
+			return b
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for TUN")
+			return nil
+		}
+	}
+	ipv4 := func(src, dst string, size int) []byte {
+		p := make([]byte, size)
+		p[0], p[8], p[9] = 0x45, 64, 17
+		binary.BigEndian.PutUint16(p[2:4], uint16(len(p)))
+		copy(p[12:16], netip.MustParseAddr(src).AsSlice())
+		copy(p[16:20], netip.MustParseAddr(dst).AsSlice())
+		return p
+	}
+	ipv6 := func(src, dst string, proto byte, size int) []byte {
+		p := make([]byte, size)
+		p[0], p[6], p[7] = 0x60, proto, 64
+		binary.BigEndian.PutUint16(p[4:6], uint16(len(p)-40))
+		copy(p[8:24], netip.MustParseAddr(src).AsSlice())
+		copy(p[24:40], netip.MustParseAddr(dst).AsSlice())
+		return p
+	}
+	send(transport.EventOutboundPacketTooLarge, ipv4("192.0.2.7", "169.254.1.2", 1400))
+	v4 := receive()
+	if len(v4) < 28 || v4[20] != 3 || v4[21] != 4 || netip.AddrFrom4([4]byte(v4[12:16])).String() != "172.16.19.254" {
+		t.Fatalf("IPv4 PTB: %x", v4)
+	}
+	send(transport.EventOutboundPacketTooLarge, ipv6("2001:db8::7", "2001:db8::a", 17, 1400))
+	v6 := receive()
+	if len(v6) < 48 || v6[40] != 2 || netip.AddrFrom16([16]byte(v6[8:24])).String() != "2001:db8::9" {
+		t.Fatalf("IPv6 PTB: %x", v6)
+	}
+
+	// Denied packets precede an accepted packet on the same ordered stream.
+	send(transport.EventPacket, ipv4("192.0.2.88", "169.254.9.8", 28))
+	send(transport.EventPacket, ipv6("ff02::1", "fe80::2", 89, 48))
+	fragment := ipv6("fe80::2", "ff02::5", 44, 56)
+	fragment[40] = 60 // destination options in a non-initial fragment
+	binary.BigEndian.PutUint16(fragment[42:44], 8)
+	for _, p := range [][]byte{ipv4("169.254.1.2", "169.254.9.8", 28), ipv6("fe80::2", "ff02::5", 89, 48), fragment, ipv6("fe80::2", "fe80::1", 50, 56)} {
+		send(transport.EventPacket, p)
+		if got := receive(); !bytes.Equal(got, p) {
+			t.Fatalf("passthrough packet %x, want %x", got, p)
+		}
+	}
+}

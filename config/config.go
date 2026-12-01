@@ -79,6 +79,7 @@ type InterfaceConfig struct {
 	Salamander                       SalamanderPassword
 	MasqueradeURL                    string
 	FwMark                           uint32
+	Table                            string
 	PreUp, PostUp, PreDown, PostDown []string
 
 	BindInterface         string
@@ -144,10 +145,15 @@ func (c *Config) NormalizeAndValidate() error {
 	if iface.MTU < MinMTU || iface.MTU > MaxMTU {
 		return fmt.Errorf("Interface.MTU must be between %d and %d", MinMTU, MaxMTU)
 	}
+	table, err := normalizeTable(iface.Table)
+	if err != nil {
+		return err
+	}
+	iface.Table = table
 	if len(iface.Address) > MaxInterfaceAddresses {
 		return errors.New("too many interface addresses")
 	}
-	if err := validateAddresses("Interface.Address", iface.Address); err != nil {
+	if err := normalizeAddresses("Interface.Address", iface.Address); err != nil {
 		return err
 	}
 	if iface.ListenPort != 0 {
@@ -229,7 +235,7 @@ func (p *PeerConfig) normalizeAndValidate(iface *InterfaceConfig) error {
 	if len(p.AllowedIPs) == 0 || len(p.AllowedIPs) > MaxPrefixesPerPeer {
 		return fmt.Errorf("expected between 1 and %d AllowedIPs prefixes", MaxPrefixesPerPeer)
 	}
-	if err := validatePrefixes("AllowedIPs", p.AllowedIPs); err != nil {
+	if err := normalizePrefixes("AllowedIPs", p.AllowedIPs); err != nil {
 		return err
 	}
 	if uint64(p.MaxRx) > MaxBandwidthBytesPerSecond || uint64(p.MaxTx) > MaxBandwidthBytesPerSecond {
@@ -319,25 +325,53 @@ func validatePort(value string) error {
 	return nil
 }
 
-func validatePrefixes(field string, values []string) error {
+func normalizeTable(value string) (string, error) {
+	switch {
+	case value == "" || strings.EqualFold(value, "auto"):
+		return "auto", nil
+	case strings.EqualFold(value, "off"):
+		return "off", nil
+	case strings.Trim(value, "0123456789") == "":
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil || n == 0 {
+			return "", errors.New("Interface.Table ID must be between 1 and 4294967295")
+		}
+		return strconv.FormatUint(n, 10), nil
+	case len(value) > 64 || ValidateInterfaceName(value) != nil:
+		return "", errors.New("invalid Interface.Table name")
+	default:
+		return value, nil
+	}
+}
+
+func normalizePrefixes(field string, values []string) error {
 	for index, value := range values {
 		prefix, err := netip.ParsePrefix(value)
 		if err != nil {
 			return fmt.Errorf("%s[%d]: %w", field, index, err)
 		}
-		if _, err := canonicalConfigPrefix(prefix); err != nil {
-			return fmt.Errorf("%s[%d]: %w", field, index, err)
+		if prefix.Addr().Is4In6() {
+			return fmt.Errorf("%s[%d] must not use an IPv4-mapped IPv6 prefix", field, index)
 		}
-		if prefix != prefix.Masked() {
-			return fmt.Errorf("%s[%d] must use a masked network prefix", field, index)
-		}
+		values[index] = prefix.Masked().String()
 	}
 	return nil
 }
 
-func validateAddresses(field string, values []string) error {
+func normalizeAddresses(field string, values []string) error {
 	for index, value := range values {
-		prefix, err := netip.ParsePrefix(value)
+		var prefix netip.Prefix
+		var err error
+		if strings.Contains(value, "/") {
+			prefix, err = netip.ParsePrefix(value)
+		} else {
+			var addr netip.Addr
+			addr, err = netip.ParseAddr(value)
+			if addr.Zone() != "" {
+				return fmt.Errorf("%s[%d] must not include a zone", field, index)
+			}
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		}
 		if err != nil {
 			return fmt.Errorf("%s[%d]: %w", field, index, err)
 		}
@@ -347,28 +381,20 @@ func validateAddresses(field string, values []string) error {
 		if !connectip.IsValidUnicastSource(prefix.Addr()) {
 			return fmt.Errorf("%s[%d] must use a valid unicast host address", field, index)
 		}
+		values[index] = prefix.String()
 	}
 	return nil
 }
 
 func rejectCrossPeerDuplicates(field string, peerIndex int, values []string, owners map[netip.Prefix]int) error {
 	for _, value := range values {
-		prefix, _ := netip.ParsePrefix(value)
-		prefix, _ = canonicalConfigPrefix(prefix)
+		prefix := netip.MustParsePrefix(value)
 		if owner, exists := owners[prefix]; exists {
 			return fmt.Errorf("Peer[%d].%s duplicates %s from Peer[%d]", peerIndex, field, prefix, owner)
 		}
 		owners[prefix] = peerIndex
 	}
 	return nil
-}
-
-func canonicalConfigPrefix(prefix netip.Prefix) (netip.Prefix, error) {
-	addr := prefix.Addr()
-	if addr.Is4In6() {
-		return netip.Prefix{}, errors.New("IPv4-mapped IPv6 prefixes are not supported")
-	}
-	return netip.PrefixFrom(addr, prefix.Bits()).Masked(), nil
 }
 
 func parseSPKIPin(value string) ([32]byte, error) {

@@ -27,7 +27,7 @@ func TestInterfaceCommands(t *testing.T) {
 		}},
 		{goos: "darwin", name: "utun3", want: []InterfaceCommand{
 			{Binary: "ifconfig", Args: []string{"utun3", "mtu", "1380"}},
-			{Binary: "ifconfig", Args: []string{"utun3", "inet", "10.0.0.1", "netmask", "255.255.255.0", "alias"}},
+			{Binary: "ifconfig", Args: []string{"utun3", "inet", "10.0.0.1/24", "10.0.0.1", "alias"}},
 			{Binary: "ifconfig", Args: []string{"utun3", "inet6", "2001:db8::1/64", "alias"}},
 			{Binary: "ifconfig", Args: []string{"utun3", "up"}},
 		}},
@@ -80,6 +80,16 @@ func TestInterfaceCommands(t *testing.T) {
 			if _, err := InterfaceCommands(test.goos, name, addresses, 1380); err == nil {
 				t.Fatalf("%s invalid name %q accepted", test.goos, name)
 			}
+		}
+	}
+	for _, goos := range []string{"freebsd", "openbsd"} {
+		commands, err := InterfaceCommands(goos, "tun0", addresses, 1380)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"tun0", "inet", "10.0.0.1", "netmask", "255.255.255.0", "alias"}
+		if !reflect.DeepEqual(commands[1], InterfaceCommand{"ifconfig", want}) {
+			t.Errorf("%s address command = %v", goos, commands[1])
 		}
 	}
 	if _, err := InterfaceCommands("freebsd", "hg0", addresses, 1380); err != nil {

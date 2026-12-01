@@ -169,6 +169,7 @@ type ResolvedInterface struct {
 	clientCAs     *x509.CertPool
 	masqueradeURL string
 	fwMark        uint32
+	table         string
 	bindInterface string
 }
 
@@ -181,6 +182,7 @@ func (i ResolvedInterface) PreDown() []string         { return slicesClone(i.pre
 func (i ResolvedInterface) PostDown() []string        { return slicesClone(i.postDown) }
 func (i ResolvedInterface) ListenAddress() HostPort   { return i.listenAddress }
 func (i ResolvedInterface) MasqueradeURL() string     { return i.masqueradeURL }
+func (i ResolvedInterface) Table() string             { return i.table }
 func (i ResolvedInterface) FwMark() uint32            { return i.fwMark }
 func (i ResolvedInterface) BindInterface() string     { return i.bindInterface }
 func (i ResolvedInterface) Addresses() []netip.Prefix { return slicesClone(i.addresses) }
@@ -310,8 +312,8 @@ func (p ResolvedPeer) ReconnectMax() time.Duration        { return 30 * time.Sec
 func (p ResolvedPeer) DuplicateSessionPolicy() string     { return "replace-old" }
 func (p ResolvedPeer) AcceptDynamicAddressCapsules() bool { return false }
 func (p ResolvedPeer) AcceptDynamicRouteCapsules() bool   { return false }
-func (p ResolvedPeer) AllowLinkLocal() bool               { return false }
-func (p ResolvedPeer) AllowUninspectableFragments() bool  { return false }
+func (p ResolvedPeer) AllowLinkLocal() bool               { return true }
+func (p ResolvedPeer) AllowUninspectableFragments() bool  { return true }
 func (p ResolvedPeer) AllowedIPs() []netip.Prefix         { return slicesClone(p.allowedIPs) }
 func (p ResolvedPeer) SourceIPs() []netip.Prefix          { return p.AllowedIPs() }
 func (p ResolvedPeer) AssignedToPeer() []netip.Prefix     { return nil }
@@ -557,7 +559,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 	resolved := &ResolvedConfig{
 		interfaceConfig: ResolvedInterface{
 			name:          iface.Name,
-			addresses:     mustParseAddresses(iface.Address),
+			addresses:     mustParsePrefixes(iface.Address),
 			mtu:           iface.MTU,
 			preUp:         iface.PreUp,
 			postUp:        iface.PostUp,
@@ -565,6 +567,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 			postDown:      iface.PostDown,
 			masqueradeURL: iface.MasqueradeURL,
 			fwMark:        iface.FwMark,
+			table:         iface.Table,
 			bindInterface: iface.BindInterface,
 		},
 		transport: ResolvedTransport{
@@ -753,15 +756,6 @@ func cloneConfig(config *Config) Config {
 }
 
 func mustParsePrefixes(values []string) []netip.Prefix {
-	prefixes := make([]netip.Prefix, len(values))
-	for index, value := range values {
-		prefix, _ := canonicalConfigPrefix(netip.MustParsePrefix(value))
-		prefixes[index] = prefix
-	}
-	return prefixes
-}
-
-func mustParseAddresses(values []string) []netip.Prefix {
 	prefixes := make([]netip.Prefix, len(values))
 	for index, value := range values {
 		prefixes[index] = netip.MustParsePrefix(value)

@@ -271,3 +271,79 @@ func TestParseBandwidth(t *testing.T) {
 		}
 	}
 }
+
+func TestWGCaseAndPrefixNormalization(t *testing.T) {
+	input := `[iNTERFACE]
+aDdress = 172.16.0.0/31, 172.16.0.1/31, 192.0.2.19, fe80::1/64
+ADDRESS = 2001:0db8::1
+TaBlE = AuTo
+[pEer]
+ENDPOINT = 127.0.0.1:443
+ToKen = test
+allowedIPS = 10.70.0.2/24, 2001:db8::1/64`
+	cfg, err := Load([]byte(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"172.16.0.0/31", "172.16.0.1/31", "192.0.2.19/32", "fe80::1/64", "2001:db8::1/128"}
+	if !reflect.DeepEqual(cfg.Interface.Address, want) || !reflect.DeepEqual(cfg.Peers[0].AllowedIPs, []string{"10.70.0.0/24", "2001:db8::/64"}) {
+		t.Fatalf("normalized addresses %v, allowed %v", cfg.Interface.Address, cfg.Peers[0].AllowedIPs)
+	}
+	resolved, err := Resolve(cfg, ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, prefix := range resolved.Interface().Addresses() {
+		if prefix.String() != want[i] {
+			t.Fatalf("address[%d] = %v", i, prefix)
+		}
+	}
+	out, err := Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"[Interface]", "Table = auto", "Address = 192.0.2.19/32", "Address = fe80::1/64", "[Peer]", "AllowedIPs = 2001:db8::/64"} {
+		if !strings.Contains(string(out), line+"\n") {
+			t.Errorf("missing canonical line %q", line)
+		}
+	}
+	for _, tc := range []struct{ input, message string }{
+		{input + "\n[INTERFACE]", "duplicate [Interface]"},
+		{strings.Replace(input, "TaBlE", "MTU = 1280\nmtu = 1360\nTaBlE", 1), "duplicate"},
+		{strings.Replace(input, "TaBlE", "ListenPort = 80\nlistenaddress = :80\nTaBlE", 1), "either ListenPort or ListenAddress"},
+		{strings.Replace(input, "TaBlE", "ListenAddress = :80\nlistenport = 80\nTaBlE", 1), "either ListenPort or ListenAddress"},
+		{input + "\n[PEER]\nEndpoint = host:80\nToken = second\nAllowedIPs = 10.70.0.100/24", "duplicates 10.70.0.0/24"},
+		{input + "\nAllowedIPs = 192.0.2.1", "AllowedIPs"},
+	} {
+		if _, err := Load([]byte(tc.input)); err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("expected %q, got %v", tc.message, err)
+		}
+	}
+	for _, invalid := range []string{"::ffff:192.0.2.1", "::", "ff02::1", "127.0.0.1", "fe80::1%eth0", "garbage"} {
+		if _, err := Load([]byte(strings.Replace(input, "192.0.2.19", invalid, 1))); err == nil {
+			t.Errorf("accepted Address = %s", invalid)
+		}
+	}
+}
+
+func TestWGTable(t *testing.T) {
+	base := strings.Replace(minimalConfig(), "env:TOKEN", "test", 1)
+	for input, want := range map[string]string{"": "auto", "AuTO": "auto", "Off": "off", "1": "1", "00518": "518", "4294967295": "4294967295", "42.DN-42_internal": "42.DN-42_internal", strings.Repeat("a", 64): strings.Repeat("a", 64)} {
+		conf := base
+		if input != "" {
+			conf = strings.Replace(base, "[Peer]", "Table = "+input+"\n[Peer]", 1)
+		}
+		c, err := LoadAndResolve([]byte(conf), ResolveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Interface().Table(); got != want {
+			t.Errorf("Table %q resolved to %q, want %q", input, got, want)
+		}
+	}
+	for _, invalid := range []string{"", "0", "000", "4294967296", "-1", "-rt", "a/b", "a b", "a\tb", "a\x01b", "路由", strings.Repeat("x", 65)} {
+		if _, err := Load([]byte(strings.Replace(base, "[Peer]", "Table = "+invalid+"\n[Peer]", 1))); err == nil {
+			t.Errorf("accepted Table = %q", invalid)
+		}
+	}
+}

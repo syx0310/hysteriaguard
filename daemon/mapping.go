@@ -45,10 +45,12 @@ func MapPeers(resolved *config.ResolvedConfig) (PeerCatalog, error) {
 			destinations = append(destinations, device.RawInboundRoute{Prefix: netip.PrefixFrom(netip.IPv6Unspecified(), 0)})
 		}
 		catalog[id] = device.RawPeerConfig{
-			Transport:          transport.PeerConfig{TxQueueBytes: peer.QueueBytes()},
-			OutboundRoutes:     allowed,
-			RequireSourceRoute: true,
-			InboundRoutes:      destinations,
+			Transport:                   transport.PeerConfig{TxQueueBytes: peer.QueueBytes()},
+			OutboundRoutes:              allowed,
+			RequireSourceRoute:          true,
+			AllowLinkLocal:              peer.AllowLinkLocal(),
+			AllowUninspectableFragments: peer.AllowUninspectableFragments(),
+			InboundRoutes:               destinations,
 		}
 	}
 	return catalog, nil

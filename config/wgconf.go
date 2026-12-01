@@ -28,7 +28,7 @@ func interfaceFields(i *InterfaceConfig) []confField {
 		{"Name", &i.Name}, {"Address", &i.Address}, {"MTU", &i.MTU},
 		{"ListenPort", &i.ListenPort}, {"ListenAddress", &i.ListenAddress},
 		{"TLSCert", &i.TLSCert}, {"TLSKey", &i.TLSKey}, {"ClientCA", &i.ClientCA},
-		{"Salamander", &i.Salamander}, {"MasqueradeURL", &i.MasqueradeURL}, {"FwMark", &i.FwMark},
+		{"Salamander", &i.Salamander}, {"MasqueradeURL", &i.MasqueradeURL}, {"FwMark", &i.FwMark}, {"Table", &i.Table},
 		{"PreUp", &i.PreUp}, {"PostUp", &i.PostUp}, {"PreDown", &i.PreDown}, {"PostDown", &i.PostDown},
 		{"BindInterface", &i.BindInterface}, {"MetricsListenAddress", &i.MetricsListenAddress},
 		{"IgnoreClientBandwidth", &i.IgnoreClientBandwidth}, {"IdleTimeout", &i.IdleTimeout},
@@ -96,14 +96,14 @@ func parseConf(data []byte, path string) (*Config, error) {
 			return nil, fmt.Errorf("line %d: unexpected control character", lineNum)
 		}
 		if strings.HasPrefix(line, "[") {
-			switch line {
-			case "[Interface]":
+			switch {
+			case strings.EqualFold(line, "[Interface]"):
 				if haveInterface {
 					return nil, fmt.Errorf("line %d: duplicate [Interface]", lineNum)
 				}
 				haveInterface = true
 				fields = interfaceFields(&cfg.Interface)
-			case "[Peer]":
+			case strings.EqualFold(line, "[Peer]"):
 				if len(cfg.Peers) >= MaxPeers {
 					return nil, fmt.Errorf("line %d: too many peers", lineNum)
 				}
@@ -127,7 +127,7 @@ func parseConf(data []byte, path string) (*Config, error) {
 		value = strings.Trim(value, " \t")
 		var field confField
 		for _, f := range fields {
-			if f.name == key {
+			if strings.EqualFold(f.name, key) {
 				field = f
 				break
 			}
@@ -135,6 +135,7 @@ func parseConf(data []byte, path string) (*Config, error) {
 		if field.dst == nil {
 			return nil, fmt.Errorf("line %d: unknown %s key %q; check the supported .conf keys", lineNum, section, key)
 		}
+		key = field.name
 		_, repeatable := field.dst.(*[]string)
 		if seen[key] && !repeatable {
 			return nil, fmt.Errorf("line %d: duplicate %s key %s", lineNum, section, key)
@@ -162,6 +163,9 @@ func parseConf(data []byte, path string) (*Config, error) {
 func (f confField) parse(s string) error {
 	switch dst := f.dst.(type) {
 	case *string:
+		if f.name == "Table" && s == "" {
+			return errors.New("empty routing table")
+		}
 		*dst = s
 	case *SalamanderPassword:
 		*dst = SalamanderPassword(s)

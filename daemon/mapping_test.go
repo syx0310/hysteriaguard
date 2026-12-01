@@ -29,7 +29,7 @@ func TestMapAllowedIPs(t *testing.T) {
 			}
 			spec := cfg.Peers()[0]
 			p := catalog[transport.PeerID(spec.PeerID())]
-			if !p.RequireSourceRoute || !reflect.DeepEqual(p.OutboundRoutes, spec.AllowedIPs()) || p.Transport.TxQueueBytes != 4<<20 {
+			if !p.AllowLinkLocal || !p.AllowUninspectableFragments || !p.RequireSourceRoute || !reflect.DeepEqual(p.OutboundRoutes, spec.AllowedIPs()) || p.Transport.TxQueueBytes != 4<<20 {
 				t.Fatalf("wrong routing or source verification: %+v", p)
 			}
 			var routes []netip.Prefix

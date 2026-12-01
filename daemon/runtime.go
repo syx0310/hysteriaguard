@@ -36,6 +36,7 @@ type RuntimeManager interface {
 
 type RuntimeDevice interface {
 	Up() error
+	SetLocalAddresses([]netip.Prefix) error
 	Down() error
 	AddPeer(transport.PeerID, device.RawPeerConfig) error
 	UpdatePeer(transport.PeerID, device.RawPeerConfig) error
@@ -49,14 +50,16 @@ func prepareRuntimeMetricsServer(address string, metrics *hysteria.Metrics, rawD
 }
 
 type Dependencies struct {
-	HookRunner         HookRunner
-	LoadResolved       func(string, config.ResolveOptions) (*config.ResolvedConfig, error)
-	NewManager         func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error)
-	CreateTUN          func(string, int) (tun.Device, error)
-	NewDevice          func(tun.Device, transport.Manager, *device.Logger, device.RawDeviceConfig) (RuntimeDevice, error)
-	ConfigureInterface func(context.Context, string, []netip.Prefix, int) error
-	Listen             ListenFunc
-	SubscribeSignals   func() (<-chan os.Signal, func())
+	HookRunner           HookRunner
+	LoadResolved         func(string, config.ResolveOptions) (*config.ResolvedConfig, error)
+	NewManager           func(*config.ResolvedConfig, hysteria.Options) (RuntimeManager, error)
+	CreateTUN            func(string, int) (tun.Device, error)
+	NewDevice            func(tun.Device, transport.Manager, *device.Logger, device.RawDeviceConfig) (RuntimeDevice, error)
+	ConfigureInterface   func(context.Context, string, []netip.Prefix, int) error
+	LookupLocalAddresses func(string) ([]netip.Prefix, error)
+	RouteManager         RouteManager
+	Listen               ListenFunc
+	SubscribeSignals     func() (<-chan os.Signal, func())
 }
 
 type Builder struct {
@@ -116,6 +119,16 @@ func (b Builder) withDefaults() Builder {
 			return device.NewRawDevice(tunDevice, manager, logger, rawConfig)
 		}
 	}
+	if b.Dependencies.RouteManager == nil {
+		if b.Dependencies.ConfigureInterface == nil {
+			b.Dependencies.RouteManager = &OSRouteManager{Logger: b.Logger}
+		} else {
+			b.Dependencies.RouteManager = noopRouteManager{}
+		}
+	}
+	if b.Dependencies.LookupLocalAddresses == nil {
+		b.Dependencies.LookupLocalAddresses = interfaceAddresses
+	}
 	if b.Dependencies.ConfigureInterface == nil {
 		configurator := OSInterfaceConfigurator{}
 		b.Dependencies.ConfigureInterface = configurator.Configure
@@ -142,9 +155,16 @@ func (b Builder) prepare(path string) (deployment, error) {
 	}, nil
 }
 
-func (b Builder) preflight(next deployment) error {
+func (b Builder) validateInterface(next deployment) error {
 	interfaceConfig := next.resolved.Interface()
 	if _, err := InterfaceCommands(runtime.GOOS, interfaceConfig.Name(), interfaceConfig.Addresses(), interfaceConfig.MTU()); err != nil {
+		return err
+	}
+	return b.Dependencies.RouteManager.Validate(next.resolved)
+}
+
+func (b Builder) preflight(next deployment) error {
+	if err := b.validateInterface(next); err != nil {
 		return err
 	}
 	options := b.ManagerOptions
@@ -192,7 +212,7 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 		return nil, err
 	}
 	interfaceConfig := next.resolved.Interface()
-	if _, err := InterfaceCommands(runtime.GOOS, interfaceConfig.Name(), interfaceConfig.Addresses(), interfaceConfig.MTU()); err != nil {
+	if err := b.validateInterface(next); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -241,6 +261,7 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 		MaxInnerPacketSize: interfaceConfig.MTU(),
 		InboundQueueBytes:  next.resolved.Transport().InboundQueueBytes(),
 		InterfaceAddresses: interfaceConfig.Addresses(),
+		ManagedStart:       true,
 	})
 	if err != nil {
 		if rawDevice != nil {
@@ -282,15 +303,31 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
 	}
+	routes := b.Dependencies.RouteManager
+	if _, err := routes.Apply(ctx, actualName, next.resolved, manager.SetMark); err != nil {
+		return nil, failWithCleanup(fmt.Errorf("apply routes: %w", err), closeRoutesAndDevice(routes, rawDevice, metricsServer))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failWithCleanup(err, closeRoutesAndDevice(routes, rawDevice, metricsServer))
+	}
 	if err := rawDevice.Up(); err != nil {
-		return nil, failWithCleanup(fmt.Errorf("start raw device: %w", err), closeRawAndMetrics(rawDevice, metricsServer))
+		return nil, failWithCleanup(fmt.Errorf("start raw device: %w", err), closeRoutesAndDevice(routes, rawDevice, metricsServer))
 	}
 	err = runHooks(ctx, b.Dependencies.HookRunner, PostUp, interfaceConfig.PostUp(), actualName)
+	if err == nil && ctx.Err() == nil {
+		addresses, lookupErr := b.Dependencies.LookupLocalAddresses(actualName)
+		if lookupErr == nil && len(addresses) > 0 {
+			lookupErr = rawDevice.SetLocalAddresses(addresses)
+		}
+		if lookupErr != nil {
+			b.Logger.Warn("could not refresh local ICMP source addresses", "interface", actualName, "error", lookupErr)
+		}
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
-		return nil, failWithCleanup(err, stopWithHooks(b.Dependencies.HookRunner, interfaceConfig, actualName, rawDevice, metricsServer))
+		return nil, failWithCleanup(err, stopWithHooks(b.Dependencies.HookRunner, interfaceConfig, actualName, routes, rawDevice, metricsServer))
 	}
 	runtime := &Runtime{
 		builder:       b,
@@ -393,6 +430,9 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if next.resolved.Interface().Table() != r.current.resolved.Interface().Table() {
+		return fmt.Errorf("%w: Interface.Table changed", hysteria.ErrIncompatibleReload)
+	}
 	if next.resolved.Fingerprint() == r.current.resolved.Fingerprint() {
 		return nil
 	}
@@ -428,16 +468,23 @@ func (r *Runtime) applyDeployment(ctx context.Context, next deployment, nextMetr
 		return failReload(fmt.Errorf("reload manager configuration: %w", err), closeMetricsServer(nextMetrics), r.device.Up())
 	}
 	if err := ctx.Err(); err != nil {
-		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old))
+		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old, nil))
 	}
 	if err := r.replaceAllPeers(ctx, next.peers); err != nil {
-		return failReload(fmt.Errorf("replace peers: %w", err), closeMetricsServer(nextMetrics), r.restore(old))
+		return failReload(fmt.Errorf("replace peers: %w", err), closeMetricsServer(nextMetrics), r.restore(old, nil))
 	}
 	if err := ctx.Err(); err != nil {
-		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old))
+		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old, nil))
+	}
+	undoRoutes, err := r.builder.Dependencies.RouteManager.Apply(ctx, r.interfaceName, next.resolved, r.manager.SetMark)
+	if err != nil {
+		return failReload(fmt.Errorf("reload routes: %w", err), closeMetricsServer(nextMetrics), r.restore(old, nil))
+	}
+	if err := ctx.Err(); err != nil {
+		return failReload(err, closeMetricsServer(nextMetrics), r.restore(old, undoRoutes))
 	}
 	if err := r.device.Up(); err != nil {
-		return failReload(fmt.Errorf("restart raw device: %w", err), closeMetricsServer(nextMetrics), r.restore(old))
+		return failReload(fmt.Errorf("restart raw device: %w", err), closeMetricsServer(nextMetrics), r.restore(old, undoRoutes))
 	}
 	r.current = next
 	if metricsChanged {
@@ -478,7 +525,7 @@ func (r *Runtime) replaceAllPeers(ctx context.Context, target PeerCatalog) error
 	return ctx.Err()
 }
 
-func (r *Runtime) restore(old deployment) error {
+func (r *Runtime) restore(old deployment, undoRoutes func() error) error {
 	// Rollback is intentionally not context-bound: once the forward mutation
 	// starts, restoring a coherent stopped catalog takes priority over timeout.
 	var rollbackErr error
@@ -522,6 +569,11 @@ func (r *Runtime) restore(old deployment) error {
 			continue
 		}
 		r.actual[id] = cloneRawPeerConfig(peer)
+	}
+	if undoRoutes != nil {
+		if err := undoRoutes(); err != nil {
+			return errors.Join(rollbackErr, fmt.Errorf("restore routes: %w", err))
+		}
 	}
 	if err := r.device.Up(); err != nil {
 		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restart old configuration: %w", err))
@@ -578,12 +630,17 @@ func closeRawAndMetrics(rawDevice RuntimeDevice, metrics *MetricsServer) error {
 	return errors.Join(metricsErr, rawErr)
 }
 
+func closeRoutesAndDevice(routes RouteManager, raw RuntimeDevice, metrics *MetricsServer) error {
+	routeErr := routes.Cleanup(context.Background())
+	return errors.Join(routeErr, closeRawAndMetrics(raw, metrics))
+}
+
 // Rollback and shutdown get a fresh context so canceled startup or reload
 // work cannot suppress teardown. Each shell command has its own deadline.
-func stopWithHooks(runner HookRunner, iface config.ResolvedInterface, name string, raw RuntimeDevice, metrics *MetricsServer) error {
+func stopWithHooks(runner HookRunner, iface config.ResolvedInterface, name string, routes RouteManager, raw RuntimeDevice, metrics *MetricsServer) error {
 	ctx := context.Background()
 	before := runHooks(ctx, runner, PreDown, iface.PreDown(), name)
-	closed := closeRawAndMetrics(raw, metrics)
+	closed := closeRoutesAndDevice(routes, raw, metrics)
 	after := runHooks(ctx, runner, PostDown, iface.PostDown(), name)
 	return errors.Join(before, closed, after)
 }
@@ -604,7 +661,7 @@ func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		r.opMu.Lock()
 		defer r.opMu.Unlock()
-		r.closeErr = stopWithHooks(r.builder.Dependencies.HookRunner, r.current.resolved.Interface(), r.interfaceName, r.device, r.metricsHTTP)
+		r.closeErr = stopWithHooks(r.builder.Dependencies.HookRunner, r.current.resolved.Interface(), r.interfaceName, r.builder.Dependencies.RouteManager, r.device, r.metricsHTTP)
 		r.serviceWG.Wait()
 		close(r.closed)
 		close(r.errors)

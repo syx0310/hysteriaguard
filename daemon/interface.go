@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 const defaultCommandTimeout = 10 * time.Second
@@ -31,6 +33,15 @@ type ExecRunner struct {
 }
 
 func (r ExecRunner) Run(parent context.Context, binary string, args ...string) error {
+	_, err := r.execute(parent, false, binary, args...)
+	return err
+}
+
+func (r ExecRunner) Output(parent context.Context, binary string, args ...string) ([]byte, error) {
+	return r.execute(parent, true, binary, args...)
+}
+
+func (r ExecRunner) execute(parent context.Context, capture bool, binary string, args ...string) ([]byte, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -40,15 +51,24 @@ func (r ExecRunner) Run(parent context.Context, binary string, args ...string) e
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	if err := exec.CommandContext(ctx, binary, args...).Run(); err != nil {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	var output []byte
+	var err error
+	if capture {
+		// Output keeps stderr on ExitError, separate from route query results.
+		output, err = cmd.Output()
+	} else {
+		err = cmd.Run()
+	}
+	if err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("%s interrupted: %w", binary, ctx.Err())
+			return nil, fmt.Errorf("%s interrupted: %w", binary, ctx.Err())
 		}
 		// Do not include subprocess output: platform tools can echo command-line
 		// input, and daemon errors must remain safe to log.
-		return fmt.Errorf("%s failed: %w", binary, err)
+		return nil, fmt.Errorf("%s failed: %w", binary, err)
 	}
-	return nil
+	return output, nil
 }
 
 type InterfaceCommand struct {
@@ -104,7 +124,7 @@ func InterfaceCommands(goos, name string, addresses []netip.Prefix, mtu int) ([]
 	case "linux":
 		return linuxInterfaceCommands(name, addresses, mtu), nil
 	case "darwin", "freebsd", "openbsd":
-		return bsdInterfaceCommands(name, addresses, mtu), nil
+		return bsdInterfaceCommands(goos, name, addresses, mtu), nil
 	case "windows":
 		return windowsInterfaceCommands(name, addresses, mtu), nil
 	default:
@@ -140,9 +160,13 @@ func linuxInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []In
 	return append(commands, InterfaceCommand{Binary: "ip", Args: []string{"link", "set", "dev", name, "up"}})
 }
 
-func bsdInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []InterfaceCommand {
+func bsdInterfaceCommands(goos, name string, addresses []netip.Prefix, mtu int) []InterfaceCommand {
 	commands := []InterfaceCommand{{Binary: "ifconfig", Args: []string{name, "mtu", strconv.Itoa(mtu)}}}
 	for _, prefix := range addresses {
+		if goos == "darwin" && prefix.Addr().Is4() {
+			commands = append(commands, InterfaceCommand{Binary: "ifconfig", Args: []string{name, "inet", prefix.String(), prefix.Addr().String(), "alias"}})
+			continue
+		}
 		if prefix.Addr().Is4() {
 			mask := net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
 			commands = append(commands, InterfaceCommand{Binary: "ifconfig", Args: []string{name, "inet", prefix.Addr().String(), "netmask", mask, "alias"}})
@@ -168,4 +192,47 @@ func windowsInterfaceCommands(name string, addresses []netip.Prefix, mtu int) []
 		commands = append(commands, InterfaceCommand{Binary: "netsh", Args: []string{"interface", "ipv6", "add", "address", "interface=" + name, "address=" + prefix.String(), "store=active"}})
 	}
 	return append(commands, InterfaceCommand{Binary: "netsh", Args: []string{"interface", "set", "interface", "name=" + name, "admin=enabled"}})
+}
+
+func interfaceAddresses(name string) ([]netip.Prefix, error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return nil, err
+	}
+	var global, linkLocal []netip.Prefix
+	for _, addr := range addrs {
+		var prefix netip.Prefix
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip, ok := netip.AddrFromSlice(v.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			ones, bits := v.Mask.Size()
+			if bits != ip.BitLen() {
+				ones = ip.BitLen()
+			}
+			prefix = netip.PrefixFrom(ip, ones)
+		default:
+			parsed, err := netip.ParsePrefix(addr.String())
+			if err != nil {
+				continue
+			}
+			prefix = parsed
+		}
+		if !connectip.IsValidUnicastSource(prefix.Addr()) {
+			continue
+		}
+		if prefix.Addr().IsLinkLocalUnicast() {
+			linkLocal = append(linkLocal, prefix)
+		} else {
+			global = append(global, prefix)
+		}
+	}
+	return append(global, linkLocal...), nil
 }

@@ -398,6 +398,7 @@ func TestManagerReloadRejectsRawDeviceConstructionChanges(t *testing.T) {
 
 	tests := map[string]func(*config.Config){
 		"interface name": func(c *config.Config) { c.Interface.Name = "hg1" },
+		"routing table":  func(c *config.Config) { c.Interface.Table = "off" },
 		"interface MTU":  func(c *config.Config) { c.Interface.MTU = 1400 },
 		"interface address": func(c *config.Config) {
 			c.Interface.Address = []string{"192.0.2.1/24"}

@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT
+
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/syx0310/hysteriaguard/config"
+)
+
+type routeRecorder struct {
+	calls  []string
+	output map[string]string
+	fail   map[string]error
+}
+
+func testRoutes(goos string) (*OSRouteManager, *routeRecorder) {
+	rec := &routeRecorder{output: map[string]string{}, fail: map[string]error{}}
+	return &OSRouteManager{GOOS: goos, Runner: rec, Output: rec}, rec
+}
+
+func (rec *routeRecorder) Output(ctx context.Context, binary string, args ...string) ([]byte, error) {
+	call := binary + " " + strings.Join(args, " ")
+	rec.calls = append(rec.calls, call)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return []byte(rec.output[call]), rec.fail[call]
+}
+
+func (rec *routeRecorder) Run(ctx context.Context, binary string, args ...string) error {
+	_, err := rec.Output(ctx, binary, args...)
+	return err
+}
+
+func (rec *routeRecorder) expect(t *testing.T, want ...string) {
+	t.Helper()
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("commands\n  %s\nwant\n  %s", strings.Join(rec.calls, "\n  "), strings.Join(want, "\n  "))
+	}
+	rec.calls = nil
+}
+
+func routeConfig(t *testing.T, table string, mark uint32, peers ...string) *config.ResolvedConfig {
+	t.Helper()
+	input := fmt.Sprintf("[Interface]\nAddress = 172.16.0.0/31, 2001:db8::1/64\nTable = %s\nFwMark = %d\n", table, mark)
+	for i, allowed := range peers {
+		input += fmt.Sprintf("[Peer]\nEndpoint = localhost:80\nToken = peer-%d\nAllowedIPs = %s\n", i, allowed)
+	}
+	c, err := config.LoadAndResolve([]byte(input), config.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestRoutePreflightAndTableOff(t *testing.T) {
+	for _, goos := range []string{"darwin", "freebsd", "openbsd", "windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			m, rec := testRoutes(goos)
+			for _, table := range []string{"auto", "off", "123", "vpn_test"} {
+				for _, allowed := range []string{"0.0.0.0/0", "::/0", "10.0.0.0/8"} {
+					c := routeConfig(t, table, 0, allowed)
+					err := m.Validate(c)
+					wantErr := goos != "linux" && (table != "off" && table != "auto" || table == "auto" && strings.HasSuffix(allowed, "/0"))
+					if (err != nil) != wantErr {
+						t.Fatalf("validate table=%s, allowed=%s: %v", table, allowed, err)
+					}
+					if err != nil && table == "auto" && !(strings.Contains(err.Error(), "Table = off") && strings.Contains(err.Error(), "PostUp/PostDown")) {
+						t.Fatal(err)
+					}
+					if table == "off" || wantErr {
+						if _, err := m.Apply(t.Context(), "tun0", c, nil); (err != nil) != wantErr {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			if err := m.Cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			rec.expect(t)
+		})
+	}
+}
+
+func TestAutoConnectedAndCustomTableRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		table string
+		want  []string
+	}{
+		{"auto", []string{
+			"ip -6 route show dev tun0 match 2001:db8::2/128",
+			"ip -4 route show dev tun0 match 10.0.0.1/32",
+			"ip -4 route add 10.0.0.1/32 dev tun0",
+			"ip -4 route show dev tun0 match 172.16.0.1/32",
+			"ip -4 route show dev tun0 match 172.16.0.0/31",
+			"ip -4 route del 10.0.0.1/32 dev tun0",
+		}},
+		{"DN42", []string{
+			"ip -6 route add 2001:db8::2/128 dev tun0 table DN42",
+			"ip -4 route add 10.0.0.1/32 dev tun0 table DN42",
+			"ip -4 route add 172.16.0.1/32 dev tun0 table DN42",
+			"ip -4 route add 172.16.0.0/31 dev tun0 table DN42",
+			"ip -4 route add 0.0.0.0/0 dev tun0 table DN42",
+			"ip -6 route add ::/0 dev tun0 table DN42",
+			"ip -6 route del ::/0 dev tun0 table DN42",
+			"ip -4 route del 0.0.0.0/0 dev tun0 table DN42",
+			"ip -4 route del 172.16.0.0/31 dev tun0 table DN42",
+			"ip -4 route del 172.16.0.1/32 dev tun0 table DN42",
+			"ip -4 route del 10.0.0.1/32 dev tun0 table DN42",
+			"ip -6 route del 2001:db8::2/128 dev tun0 table DN42",
+		}},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			m, rec := testRoutes("linux")
+			rec.output["ip -4 route show dev tun0 match 172.16.0.1/32"] = "172.16.0.0/31 proto kernel scope link"
+			rec.output["ip -4 route show dev tun0 match 172.16.0.0/31"] = "172.16.0.0/31 proto kernel scope link"
+			rec.output["ip -6 route show dev tun0 match 2001:db8::2/128"] = "2001:db8::/64 proto kernel"
+			allowed := "2001:db8::2/128, 172.16.0.0/31"
+			if tc.table != "auto" {
+				allowed += ", ::/0, 0.0.0.0/0"
+			}
+			c := routeConfig(t, tc.table, 0, allowed, "172.16.0.1/32, 10.0.0.1/32")
+			if _, err := m.Apply(t.Context(), "tun0", c, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			rec.expect(t, tc.want...)
+		})
+	}
+}
+
+func TestLinuxDualStackDefaultRoutes(t *testing.T) {
+	m, rec := testRoutes("linux")
+	rec.output["ip -4 -N rule show"] = "32765: from all not fwmark 0xca6c/0xffffffff lookup 100\n"
+	rec.output["ip -6 -N rule show"] = "32760: from all lookup 51821\n"
+	rec.output["ip -4 route show table 51822"] = "default via 192.0.2.1"
+	rec.output["ip -6 route show table 51823"] = "::/0 dev other"
+	rec.fail["ip -4 route show table 51824"] = &exec.ExitError{Stderr: []byte("Error: ipv4: FIB table does not exist.\nDump terminated")}
+	rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "0\n"
+	c := routeConfig(t, "auto", 0, "::/0, 0.0.0.0/0")
+	var marks []uint32
+	setMark := func(mark uint32) error { marks = append(marks, mark); return nil }
+	if _, err := m.Apply(t.Context(), "tun0", c, setMark); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(marks, []uint32{51824}) {
+		t.Fatalf("socket marks = %v", marks)
+	}
+	rec.expect(t, "ip -4 -N rule show", "ip -6 -N rule show",
+		"ip -4 route show table 51822", "ip -4 route show table 51823", "ip -6 route show table 51823",
+		"ip -4 route show table 51824", "ip -6 route show table 51824",
+		"ip -4 route add 0.0.0.0/0 dev tun0 table 51824",
+		"ip -4 rule add not fwmark 51824 table 51824", "ip -4 rule add table main suppress_prefixlength 0",
+		"sysctl -n net.ipv4.conf.all.src_valid_mark", "sysctl -q -w net.ipv4.conf.all.src_valid_mark=1",
+		"ip -6 route add ::/0 dev tun0 table 51824", "ip -6 rule add not fwmark 51824 table 51824", "ip -6 rule add table main suppress_prefixlength 0")
+	if _, err := m.Apply(t.Context(), "tun0", c, setMark); err != nil {
+		t.Fatal(err)
+	}
+	rec.expect(t)
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec.expect(t, "ip -6 rule del table main suppress_prefixlength 0", "ip -6 rule del not fwmark 51824 table 51824", "ip -6 route del ::/0 dev tun0 table 51824",
+		"ip -4 rule del table main suppress_prefixlength 0", "ip -4 rule del not fwmark 51824 table 51824", "ip -4 route del 0.0.0.0/0 dev tun0 table 51824")
+}
+
+func TestExplicitMarkAndBestEffortSysctl(t *testing.T) {
+	for _, tc := range []struct{ value, fail string }{
+		{"1", ""}, {"", "sysctl -n net.ipv4.conf.all.src_valid_mark"}, {"0", "sysctl -q -w net.ipv4.conf.all.src_valid_mark=1"},
+	} {
+		m, rec := testRoutes("linux")
+		var log bytes.Buffer
+		m.Logger = slog.New(slog.NewTextHandler(&log, nil))
+		rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = tc.value
+		rec.fail[tc.fail] = errors.New("read-only")
+		c := routeConfig(t, "auto", 126, "0.0.0.0/0")
+		if _, err := m.Apply(t.Context(), "tun0", c, nil); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"ip -4 route add 0.0.0.0/0 dev tun0 table 126", "ip -4 rule add not fwmark 126 table 126", "ip -4 rule add table main suppress_prefixlength 0", "sysctl -n net.ipv4.conf.all.src_valid_mark"}
+		if tc.value == "0" {
+			want = append(want, tc.fail)
+		}
+		rec.expect(t, want...)
+		if strings.Contains(log.String(), "WARN") != (tc.fail != "") {
+			t.Fatalf("warnings: %q", log.String())
+		}
+	}
+}
+
+func TestRouteFailureRollback(t *testing.T) {
+	c := routeConfig(t, "auto", 123, "10.0.0.0/24, ::/0")
+	for i, failure := range []string{"ip -4 route show dev tun0 match 10.0.0.0/24", "ip -4 route add 10.0.0.0/24 dev tun0", "ip -6 route add ::/0 dev tun0 table 123", "ip -6 rule add not fwmark 123 table 123", "ip -6 rule add table main suppress_prefixlength 0"} {
+		t.Run(failure, func(t *testing.T) {
+			m, rec := testRoutes("linux")
+			rec.fail[failure] = errors.New("injected failure")
+			if _, err := m.Apply(t.Context(), "tun0", c, nil); !errors.Is(err, rec.fail[failure]) {
+				t.Fatalf("Apply = %v", err)
+			}
+			want := []string{"ip -4 route del 10.0.0.0/24 dev tun0", "ip -6 route del ::/0 dev tun0 table 123", "ip -6 rule del not fwmark 123 table 123"}[:max(0, i-1)]
+			slices.Reverse(want)
+			if got := rec.calls[i+1:]; !slices.Equal(got, want) {
+				t.Fatalf("rollback = %v, want %v", got, want)
+			}
+			rec.calls = nil
+			if err := m.Cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			rec.expect(t)
+		})
+	}
+}
+
+func TestRouteMarkAndProbeFailure(t *testing.T) {
+	c := routeConfig(t, "auto", 0, "::/0")
+	failure := errors.New("not permitted")
+	for _, where := range []string{"ip -4 -N rule show", "ip -6 route show table 51820", "SetMark"} {
+		m, rec := testRoutes("linux")
+		rec.fail[where] = failure
+		marked := false
+		_, err := m.Apply(t.Context(), "tun0", c, func(uint32) error { marked = true; return failure })
+		if !errors.Is(err, failure) || marked != (where == "SetMark") {
+			t.Fatalf("%s: Apply = %v, set mark = %v", where, err, marked)
+		}
+		if where == "SetMark" {
+			got := rec.calls[len(rec.calls)-3:]
+			want := []string{"ip -6 rule del table main suppress_prefixlength 0", "ip -6 rule del not fwmark 51820 table 51820", "ip -6 route del ::/0 dev tun0 table 51820"}
+			if !slices.Equal(got, want) {
+				t.Fatalf("rollback = %v", got)
+			}
+		}
+		if len(m.installed) != 0 {
+			t.Fatalf("leftover routes: %v", m.installed)
+		}
+	}
+}
+
+func TestBSDAndWindowsRouteCommands(t *testing.T) {
+	for _, goos := range []string{"darwin", "freebsd", "openbsd", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			m, rec := testRoutes(goos)
+			c := routeConfig(t, "auto", 0, "172.16.0.1/32, 2001:db8::2/128, 2001:db8:1::/64, 172.16.0.0/30")
+			if _, err := m.Apply(t.Context(), "tun0", c, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if goos == "windows" {
+				rec.expect(t, "netsh interface ipv6 add route 2001:db8:1::/64 interface=tun0 store=active", "netsh interface ipv4 add route 172.16.0.0/30 interface=tun0 store=active",
+					"netsh interface ipv4 delete route 172.16.0.0/30 interface=tun0 store=active", "netsh interface ipv6 delete route 2001:db8:1::/64 interface=tun0 store=active")
+			} else {
+				rec.expect(t, "route -q -n add -inet6 2001:db8:1::/64 -interface tun0", "route -q -n add -inet 172.16.0.0/30 -interface tun0",
+					"route -q -n delete -inet 172.16.0.0/30 -interface tun0", "route -q -n delete -inet6 2001:db8:1::/64 -interface tun0")
+			}
+		})
+	}
+}
+
+func TestUndoRestoresSelectedTableAndSocketMark(t *testing.T) {
+	m, rec := testRoutes("linux")
+	rec.output["ip -4 route show table 51820"] = "default dev occupied"
+	var marks []uint32
+	setMark := func(mark uint32) error { marks = append(marks, mark); return nil }
+	old := routeConfig(t, "auto", 0, "::/0")
+	if _, err := m.Apply(t.Context(), "tun0", old, setMark); err != nil {
+		t.Fatal(err)
+	}
+	rec.calls = nil
+	delete(rec.output, "ip -4 route show table 51820")
+	undo, err := m.Apply(t.Context(), "tun0", routeConfig(t, "auto", 7, "192.0.2.0/24"), setMark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.calls = nil
+	if err := undo(); err != nil {
+		t.Fatal(err)
+	}
+	rec.expect(t, "ip -4 route del 192.0.2.0/24 dev tun0", "ip -6 route add ::/0 dev tun0 table 51821", "ip -6 rule add not fwmark 51821 table 51821", "ip -6 rule add table main suppress_prefixlength 0")
+	if !slices.Equal(marks, []uint32{51821, 7, 51821}) {
+		t.Fatalf("socket marks = %v", marks)
+	}
+	if _, err := m.Apply(t.Context(), "tun0", old, setMark); err != nil {
+		t.Fatal(err)
+	}
+	rec.expect(t)
+}
+
+func TestRouteDeletionFailurePreservesOwnership(t *testing.T) {
+	m, rec := testRoutes("linux")
+	old := routeConfig(t, "auto", 7, "::/0")
+	if _, err := m.Apply(t.Context(), "tun0", old, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec.calls = nil
+	del := "ip -6 rule del not fwmark 7 table 7"
+	rec.fail[del] = errors.New("delete failed")
+	if _, err := m.Apply(t.Context(), "tun0", routeConfig(t, "auto", 7, "192.0.2.0/24"), nil); !errors.Is(err, rec.fail[del]) {
+		t.Fatal(err)
+	}
+	rec.expect(t, "ip -6 rule del table main suppress_prefixlength 0", del, "ip -6 rule add table main suppress_prefixlength 0")
+	if err := m.Cleanup(t.Context()); !errors.Is(err, rec.fail[del]) {
+		t.Fatal(err)
+	}
+	rec.expect(t, "ip -6 rule del table main suppress_prefixlength 0", del, "ip -6 route del ::/0 dev tun0 table 7")
+	delete(rec.fail, del)
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec.expect(t, del)
+}
+
+func TestFreshSocketMarkAfterCleanup(t *testing.T) {
+	m, rec := testRoutes("linux")
+	c := routeConfig(t, "auto", 0, "::/0")
+	var mark uint32
+	set := func(n uint32) error { mark = n; return nil }
+	if _, err := m.Apply(t.Context(), "tun0", c, set); err != nil || mark != 51820 {
+		t.Fatalf("initial mark=%d, err=%v", mark, err)
+	}
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec.output["ip -6 route show table 51820"] = "default dev other"
+	if _, err := m.Apply(t.Context(), "tun1", c, set); err != nil || mark != 51821 {
+		t.Fatalf("fresh mark=%d, err=%v", mark, err)
+	}
+}
+
+func TestRouteReloadAfterCoveringPrefixRemoved(t *testing.T) {
+	m, rec := testRoutes("linux")
+	parent := "10.0.0.0/8"
+	child := "10.1.0.0/16"
+	apply := func(allowed string) {
+		t.Helper()
+		if _, err := m.Apply(t.Context(), "tun0", routeConfig(t, "auto", 0, allowed), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(parent)
+	rec.calls = nil
+	query := "ip -4 route show dev tun0 match " + child
+	rec.output[query] = parent + " dev tun0"
+	apply(parent + ", " + child)
+	rec.expect(t, query)
+	delete(rec.output, query)
+	apply(child)
+	rec.expect(t, "ip -4 route del 10.0.0.0/8 dev tun0", query, "ip -4 route add 10.1.0.0/16 dev tun0")
+}
