@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/qlogwriter"
@@ -61,15 +62,17 @@ func (m *Manager) prepareRunObservability(run *managerRun) error {
 	return nil
 }
 
+func (m *Manager) keepAlivePeriod() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.spec.transport.KeepAlive()
+}
+
 func (m *Manager) quicConfig(run *managerRun) *quic.Config {
-	keepAlive := run.spec.transport.KeepAlive()
-	if run.spec.transport.DisableKeepAlive() {
-		keepAlive = 0
-	}
 	quicConfig := (QUICConfig{
 		HandshakeIdleTimeout: run.spec.transport.HandshakeTimeout(),
 		MaxIdleTimeout:       run.spec.transport.IdleTimeout(),
-		KeepAlivePeriod:      keepAlive,
+		KeepAlivePeriod:      m.keepAlivePeriod(),
 		DisablePMTUD:         run.spec.transport.DisablePMTUD(),
 	}).Build()
 	quicConfig.InitialStreamReceiveWindow = controlStreamInitialWindow

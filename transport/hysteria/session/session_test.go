@@ -461,6 +461,12 @@ func TestProbeDatagramBoundariesAndError(t *testing.T) {
 			}
 		}
 	}
+	if err := session.WakePathMTUDiscovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if wire := <-stream.sent; len(wire) != 1 || wire[0] != probeContextID {
+		t.Fatalf("wake datagram = %x, want one reserved context byte", wire)
+	}
 	probeCeiling := limits.MaxDatagramBytes - 1 - probePackerSafetyMargin
 	if got := session.MaximumProbeInnerPacketSize(); got != probeCeiling {
 		t.Fatalf("MaximumProbeInnerPacketSize = %d, want %d", got, probeCeiling)

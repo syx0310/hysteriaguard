@@ -60,11 +60,11 @@ func TestQUICMetricSamplerSamplesStartTicksAndEnd(t *testing.T) {
 	ticks := make(chan time.Time, 1)
 	ticks <- time.Now()
 	var samples atomic.Uint64
-	runQUICMetricSampler(done, ticks, func() {
+	runQUICMetricSampler(done, ticks, nil, func() {
 		if samples.Add(1) == 2 {
 			close(done)
 		}
-	})
+	}, func() {})
 	if got := samples.Load(); got != 3 {
 		t.Fatalf("samples = %d, want start + tick + final = 3", got)
 	}

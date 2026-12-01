@@ -27,10 +27,14 @@ import (
 	"testing"
 	"time"
 
+	quic "github.com/apernet/quic-go"
+
 	"github.com/syx0310/hysteriaguard/config"
 	"github.com/syx0310/hysteriaguard/transport"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/fec"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 type managerLoopbackStack struct {
@@ -163,6 +167,8 @@ func TestManagerCompleteL3PacketsOverQUICDatagrams(t *testing.T) {
 	stack.start(t)
 	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
 	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+
+	warmManagerPath(t, stack)
 
 	clientBefore := managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
 		return snapshot.Active
@@ -365,58 +371,101 @@ func TestManagerRunIdentityRejectsStaleSendAndPreservesUpOrderingEndToEnd(t *tes
 	received.Release()
 }
 
-func TestRemovePeerCancelsAndJoinsAcceptedSetup(t *testing.T) {
-	stack := newManagerLoopbackStack(t)
-	gate := newManagerDiscoveryGate(t)
-	stack.server.discoverPathMTU = gate.discover
-	stack.start(t)
-	managerAwaitSignal(t, gate.entered, "accepted PMTU setup")
-	removed := make(chan error, 1)
-	go func() { removed <- stack.server.RemovePeer(stack.clientPeerID) }()
-	managerAwaitSignal(t, gate.canceled, "accepted setup cancellation")
-	select {
-	case err := <-removed:
-		t.Fatalf("RemovePeer returned before accepted setup joined: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	gate.release()
-	managerAwaitSignal(t, gate.returned, "accepted setup return")
-	select {
-	case err := <-removed:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("RemovePeer did not join accepted setup")
-	}
-	if failures := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID).SessionFailures; failures != 0 {
-		t.Fatalf("ordinary accepted setup cancellation counted as %d failures", failures)
+func TestRemovePeerCancelsAndJoinsSessionSetup(t *testing.T) {
+	for _, role := range []string{"dial", "accept"} {
+		t.Run(role, func(t *testing.T) {
+			stack := newManagerLoopbackStack(t)
+			manager, id := stack.client, stack.serverPeerID
+			if role == "accept" {
+				manager, id = stack.server, stack.clientPeerID
+			}
+			peer := manager.activePeer(id)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			manager.currentDatagramSize = func(s *session.Session) (*quic.DatagramTooLargeError, error) {
+				close(entered)
+				<-release
+				return s.CurrentDatagramSizeError()
+			}
+			stack.start(t)
+			managerAwaitSignal(t, entered, "session setup")
+			removed := make(chan error, 1)
+			go func() { removed <- manager.RemovePeer(id) }()
+			managerAwaitSignal(t, peer.lifetime.Done(), "peer cancellation")
+			select {
+			case err := <-removed:
+				t.Fatalf("RemovePeer returned before setup joined: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+			unblock()
+			select {
+			case err := <-removed:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("RemovePeer did not join session setup")
+			}
+			if failures := peer.metrics.sessionFailures.Load(); failures != 0 {
+				t.Fatalf("ordinary setup cancellation counted as %d failures", failures)
+			}
+		})
 	}
 }
 
-func TestRemovePeerCancelsAndJoinsDialSetup(t *testing.T) {
+func TestManagerSynchronizesPathMTUWithoutProbeDatagrams(t *testing.T) {
 	stack := newManagerLoopbackStack(t)
-	gate := newManagerDiscoveryGate(t)
-	stack.client.discoverPathMTU = gate.discover
-	stack.start(t)
-	managerAwaitSignal(t, gate.entered, "dial PMTU setup")
-	removed := make(chan error, 1)
-	go func() { removed <- stack.client.RemovePeer(stack.serverPeerID) }()
-	managerAwaitSignal(t, gate.canceled, "dial setup cancellation")
-	select {
-	case err := <-removed:
-		t.Fatalf("RemovePeer returned before dial setup joined: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	const deviceMTU = 1420
+	var simulatedPayload atomic.Int64
+	simulatedPayload.Store(1200 - 37)
+	var queries atomic.Int64
+	stack.client.currentDatagramSize = func(s *session.Session) (*quic.DatagramTooLargeError, error) {
+		queries.Add(1)
+		if _, err := s.CurrentDatagramSizeError(); err != nil {
+			return nil, err
+		}
+		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: simulatedPayload.Load()}, nil
 	}
-	gate.release()
-	managerAwaitSignal(t, gate.returned, "dial setup return")
-	select {
-	case err := <-removed:
-		if err != nil {
+	stack.client.options.PMTUConfig = pmtu.Config{}
+	stack.client.options.ReprobeInterval = 20 * time.Millisecond
+	device := transport.DeviceConfig{MaxInnerPacketSize: deviceMTU, TUNBatchSize: 8, RunGeneration: 1}
+	for _, manager := range []*Manager{stack.server, stack.client} {
+		if err := manager.Start(context.Background(), device); err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("RemovePeer did not join dial setup")
+	}
+	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+	up := managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+	client := managerCurrentActive(t, stack.client, stack.serverPeerID)
+	server := managerCurrentActive(t, stack.server, stack.clientPeerID)
+	if up.InnerMTU != 1280 || client.fecMaxInner.Load() != 1200-37-1-1-7-fec.MaxDatagramOverhead {
+		t.Fatalf("initial inner/FEC MTU = %d/%d", up.InnerMTU, client.fecMaxInner.Load())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for queries.Load() < 4 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if queries.Load() < 4 {
+		t.Fatal("idle local ceiling was not sampled")
+	}
+	// A PMTU probe uses an unregistered context ID, counted by the peer.
+	for _, active := range []*activeSession{client, server} {
+		if got := active.session.DatagramStats().UnknownContextDrops; got != 0 {
+			t.Fatalf("received %d startup/idle probe datagrams", got)
+		}
+	}
+	simulatedPayload.Store(1380)
+	if err := stack.client.ReprobePeer(stack.serverPeerID); err != nil {
+		t.Fatal(err)
+	}
+	changed := managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+		return event.Type == transport.EventPathMTUChanged && event.InnerMTU > up.InnerMTU
+	})
+	want := 1380 - 1 - 1 - 7 - fec.MaxDatagramOverhead
+	if changed.InnerMTU != want || client.fecMaxInner.Load() != int64(want) ||
+		client.peer.metrics.innerMTU.Load() != int64(want) {
+		t.Fatalf("promoted event/FEC/gauge MTU = %d/%d/%d, want %d", changed.InnerMTU, client.fecMaxInner.Load(), client.peer.metrics.innerMTU.Load(), want)
 	}
 }
 
@@ -427,38 +476,24 @@ func TestManagerConfigurationRejectsMasqueradeURLUserInfo(t *testing.T) {
 	}
 }
 
-type managerDiscoveryGate struct {
-	entered      chan struct{}
-	canceled     chan struct{}
-	allow        chan struct{}
-	returned     chan struct{}
-	enteredOnce  sync.Once
-	canceledOnce sync.Once
-	allowOnce    sync.Once
-	returnedOnce sync.Once
-}
-
-func newManagerDiscoveryGate(t *testing.T) *managerDiscoveryGate {
+// Exchange small data packets until DPLPMTUD grows the live ceiling to the
+// full device MTU. Each send is acknowledged here by consuming the L3 event.
+func warmManagerPath(t *testing.T, stack *managerLoopbackStack) {
 	t.Helper()
-	gate := &managerDiscoveryGate{
-		entered: make(chan struct{}), canceled: make(chan struct{}),
-		allow: make(chan struct{}), returned: make(chan struct{}),
+	client := managerCurrentActive(t, stack.client, stack.serverPeerID)
+	wire := managerIPv4Packet([4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, []byte("warmup"))
+	deadline := time.Now().Add(5 * time.Second)
+	for client.fecMaxInner.Load() < 1280 {
+		if time.Now().After(deadline) {
+			t.Fatalf("FEC ceiling remained at %d", client.fecMaxInner.Load())
+		}
+		if result := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, wire, nil)); !result.Accepted() {
+			t.Fatalf("send warmup packet: %+v", result)
+		}
+		event := managerWaitEvent(t, stack.server, managerEventIsPacket)
+		event.Release()
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Cleanup(gate.release)
-	return gate
-}
-
-func (g *managerDiscoveryGate) discover(ctx context.Context, _ pmtu.Prober, _ pmtu.Config) (pmtu.Result, error) {
-	g.enteredOnce.Do(func() { close(g.entered) })
-	<-ctx.Done()
-	g.canceledOnce.Do(func() { close(g.canceled) })
-	<-g.allow
-	g.returnedOnce.Do(func() { close(g.returned) })
-	return pmtu.Result{}, ctx.Err()
-}
-
-func (g *managerDiscoveryGate) release() {
-	g.allowOnce.Do(func() { close(g.allow) })
 }
 
 func newManagerLoopbackStack(t *testing.T) *managerLoopbackStack {
@@ -561,6 +596,25 @@ func managerResolveLoopbackConfig(t *testing.T, server bool, port int, certifica
 
 func managerTryResolveLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) (*config.ResolvedConfig, error) {
 	t.Helper()
+	raw := managerRawLoopbackConfig(t, server, port, certificatePath, privateKeyPath, pin, masqueradeURL, dynamicAddress, fallbacks...)
+	return config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
+		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
+	}})
+}
+
+func resolveLoopbackRaw(t *testing.T, raw *config.Config) *config.ResolvedConfig {
+	t.Helper()
+	resolved, err := config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
+		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func managerRawLoopbackConfig(t *testing.T, server bool, port int, certificatePath, privateKeyPath, pin, masqueradeURL string, dynamicAddress bool, fallbacks ...string) *config.Config {
+	t.Helper()
 	var fallback string
 	if len(fallbacks) != 0 {
 		fallback = fallbacks[0]
@@ -621,9 +675,7 @@ func managerTryResolveLoopbackConfig(t *testing.T, server bool, port int, certif
 			Peers:     []config.PeerConfig{peer},
 		}
 	}
-	return config.Resolve(raw, config.ResolveOptions{LookupEnv: func(name string) (string, bool) {
-		return managerStrongToken(71), name == "MANAGER_E2E_TOKEN"
-	}})
+	return raw
 }
 
 func managerServerIdentity(t *testing.T) (string, string, string) {

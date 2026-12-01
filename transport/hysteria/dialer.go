@@ -84,44 +84,64 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 		maximumBackoff = minimumBackoff
 	}
 	backoff := minimumBackoff
-	firstAttempt := true
-	for ctx.Err() == nil {
-		wasActive, err := m.dialPeerOnce(ctx, run, peer)
-		if ctx.Err() != nil {
-			return
-		}
-		if wasActive {
-			backoff = minimumBackoff
-		}
-		if err != nil {
-			peer.metrics.sessionFailures.Add(1)
-			m.logger.Warn("QUIC peer session failed",
-				"peer_id", encodeTransportPeerID(peer.id),
-				"role", config.RoleDial,
-				"error", err,
-			)
-		}
+	for firstAttempt := true; ctx.Err() == nil; firstAttempt = false {
 		if !firstAttempt {
 			peer.metrics.reconnects.Add(1)
 		}
-		firstAttempt = false
-		delay := m.jitterBackoff(backoff)
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return
+
+		// Keep the attempt cancellable through both idle parking and backoff.
+		// ReloadConfig and UpdatePeer can then restart it at any point.
+		attemptCtx, cancel := context.WithCancel(ctx)
+		peer.mu.Lock()
+		peer.dialCancel = cancel
+		peer.mu.Unlock()
+		wasActive, err := m.dialPeerOnce(attemptCtx, run, peer)
+		if wasActive {
+			backoff = minimumBackoff
 		}
-		if backoff < maximumBackoff {
-			if backoff > maximumBackoff/2 {
-				backoff = maximumBackoff
-			} else {
+		var idleErr *quic.IdleTimeoutError
+		switch {
+		case attemptCtx.Err() != nil:
+		case wasActive && errors.As(err, &idleErr) && m.keepAlivePeriod() == 0:
+			select {
+			case <-peer.wakeDial:
+			default:
+			}
+			if !peer.hasPendingOutbound() {
+				m.logger.Debug("idle QUIC dial peer is dormant", "peer_id", encodeTransportPeerID(peer.id))
+				select {
+				case <-peer.wakeDial:
+				case <-attemptCtx.Done():
+				}
+			}
+		default:
+			if err != nil {
+				peer.metrics.sessionFailures.Add(1)
+				m.logger.Warn("QUIC peer session failed",
+					"peer_id", encodeTransportPeerID(peer.id),
+					"role", config.RoleDial,
+					"error", err,
+				)
+			}
+			timer := time.NewTimer(m.jitterBackoff(backoff))
+			select {
+			case <-timer.C:
+			case <-attemptCtx.Done():
+				timer.Stop()
+			}
+			if backoff <= maximumBackoff/2 {
 				backoff *= 2
+			} else {
+				backoff = maximumBackoff
 			}
 		}
+		if attemptCtx.Err() != nil {
+			backoff = minimumBackoff
+		}
+		peer.mu.Lock()
+		peer.dialCancel = nil
+		peer.mu.Unlock()
+		cancel()
 	}
 }
 
@@ -197,7 +217,7 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 		network = "udp4"
 		local = "0.0.0.0:0"
 	}
-	packetConn, err := m.openPacketConn(ctx, run, network, local)
+	packetConn, err := m.openPacketConn(ctx, run, network, local, spec.Salamander())
 	if err != nil {
 		return false, err
 	}

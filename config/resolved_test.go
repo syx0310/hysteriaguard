@@ -84,6 +84,97 @@ func TestResolvedTokenReloadIsImmutable(t *testing.T) {
 	}
 }
 
+func TestSalamanderInheritanceAndRotation(t *testing.T) {
+	cfg := twoDialPeerConfig()
+	cfg.Interface.Salamander = "env:INTERFACE_PSK"
+	path := filepath.Join(t.TempDir(), "peer-psk")
+	cfg.Peers[1].Salamander = SalamanderPassword("file:" + path)
+	t.Setenv("FIRST_TOKEN", strongToken(1))
+	t.Setenv("SECOND_TOKEN", strongToken(2))
+	t.Setenv("INTERFACE_PSK", "interface password")
+	writeFile(t, path, []byte("peer password\n"))
+	encoded, err := Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func(data []byte) *ResolvedConfig {
+		t.Helper()
+		resolved, err := LoadAndResolve(data, ResolveOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resolved
+	}
+	first := snapshot(encoded)
+	if string(first.Interface().Salamander()) != "interface password" ||
+		string(first.Peers()[0].Salamander()) != "interface password" ||
+		string(first.Peers()[1].Salamander()) != "peer password" {
+		t.Fatal("listener default or dial override was lost")
+	}
+	cloned := first.Clone()
+	cloned.Interface().Salamander()[0] = 0
+	cloned.Peers()[0].Salamander()[0] = 0
+	cloned.Peers()[1].Salamander()[0] = 0
+	writeFile(t, path, []byte("rotated peer password"))
+	rotated := snapshot(encoded)
+	if rotated.Fingerprint() == first.Fingerprint() || string(rotated.Peers()[1].Salamander()) != "rotated peer password" {
+		t.Fatal("file rotation was not detected")
+	}
+	t.Setenv("INTERFACE_PSK", "rotated default")
+	next := snapshot(encoded)
+	if next.Fingerprint() == rotated.Fingerprint() || string(next.Peers()[0].Salamander()) != "rotated default" {
+		t.Fatal("default rotation was not detected")
+	}
+	if string(first.Interface().Salamander()) != "interface password" || string(first.Peers()[0].Salamander()) != "interface password" ||
+		string(first.Peers()[1].Salamander()) != "peer password" {
+		t.Fatal("previous snapshot changed")
+	}
+
+	cfg.Interface.Salamander = "literal password"
+	cfg.Peers[1].Salamander = "none"
+	encoded, err = Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled := snapshot(encoded)
+	if string(disabled.Peers()[0].Salamander()) != "literal password" || disabled.Peers()[1].Salamander() != nil {
+		t.Fatal("literal PSK or explicit opt-out was lost")
+	}
+}
+
+func TestSalamanderValidationAndRedaction(t *testing.T) {
+	cfg := twoDialPeerConfig()
+	cfg.Interface.Salamander = "bad"
+	if err := cfg.NormalizeAndValidate(); err == nil || strings.Contains(err.Error(), "bad") {
+		t.Fatal("invalid interface PSK was accepted or disclosed")
+	}
+	cfg.Interface.Salamander = ""
+	cfg.Peers[0].Salamander = "file:relative"
+	if err := cfg.NormalizeAndValidate(); err == nil || strings.Contains(err.Error(), "relative") {
+		t.Fatal("invalid peer reference was accepted or disclosed")
+	}
+	t.Setenv("SHORT_PSK", "bad")
+	cfg.Peers[0].Salamander = "env:SHORT_PSK"
+	if _, err := Resolve(cfg, ResolveOptions{}); err == nil || !strings.Contains(err.Error(), "Peer[0].Salamander") || strings.Contains(err.Error(), "bad") {
+		t.Fatal("invalid referenced PSK was accepted or disclosed")
+	}
+	cfg.Peers[0].Role = RoleAccept
+	if err := cfg.NormalizeAndValidate(); err == nil || !strings.Contains(err.Error(), "Salamander") {
+		t.Fatal("per-peer setting applied to a shared listener")
+	}
+	cfg.Interface.Salamander = "sensitive plain text"
+	for _, value := range []any{cfg.Interface.Salamander, cfg.Peers[0].Salamander, cfg.Interface, cfg.Peers[0], cfg} {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		slog.New(slog.NewJSONHandler(&output, nil)).Info("config", "value", value)
+		rendered := fmt.Sprintf("%s %s %#v", encoded, output.String(), value)
+		assertNoCredentialLeak(t, rendered, "sensitive plain text", "SHORT_PSK")
+	}
+}
+
 func TestResolvedEnvironmentSecretIsSnapshotted(t *testing.T) {
 	firstToken, secondToken := strongToken(17), strongToken(23)
 	t.Setenv("ROTATING_TOKEN", firstToken)

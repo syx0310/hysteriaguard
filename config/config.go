@@ -80,18 +80,19 @@ type Config struct {
 // InterfaceConfig mirrors the familiar WireGuard [Interface] table while
 // replacing WireGuard keys and UDP listen fields with QUIC/TLS identity.
 type InterfaceConfig struct {
-	Name           string      `toml:"Name"`
-	Address        []string    `toml:"Address,omitempty"`
-	MTU            int         `toml:"MTU,omitempty"`
-	PeerID         string      `toml:"PeerID"`
-	ListenAddress  string      `toml:"ListenAddress,omitempty"`
-	AuthProfile    AuthProfile `toml:"AuthProfile,omitempty"`
-	TLSCertificate string      `toml:"TLSCertificate,omitempty"`
-	TLSPrivateKey  string      `toml:"TLSPrivateKey,omitempty"`
-	ClientCA       string      `toml:"ClientCA,omitempty"`
-	MasqueradeURL  string      `toml:"MasqueradeURL,omitempty"`
-	FwMark         uint32      `toml:"FwMark,omitempty"`
-	BindInterface  string      `toml:"BindInterface,omitempty"`
+	Salamander     SalamanderPassword `toml:"Salamander,omitempty"`
+	Name           string             `toml:"Name"`
+	Address        []string           `toml:"Address,omitempty"`
+	MTU            int                `toml:"MTU,omitempty"`
+	PeerID         string             `toml:"PeerID"`
+	ListenAddress  string             `toml:"ListenAddress,omitempty"`
+	AuthProfile    AuthProfile        `toml:"AuthProfile,omitempty"`
+	TLSCertificate string             `toml:"TLSCertificate,omitempty"`
+	TLSPrivateKey  string             `toml:"TLSPrivateKey,omitempty"`
+	ClientCA       string             `toml:"ClientCA,omitempty"`
+	MasqueradeURL  string             `toml:"MasqueradeURL,omitempty"`
+	FwMark         uint32             `toml:"FwMark,omitempty"`
+	BindInterface  string             `toml:"BindInterface,omitempty"`
 }
 
 type TransportConfig struct {
@@ -119,18 +120,19 @@ type TransportConfig struct {
 // meaning users expect from WireGuard. SourceIPs is a separate authorization
 // boundary and must never be inferred from AllowedIPs.
 type PeerConfig struct {
-	PeerID         string      `toml:"PeerID"`
-	Role           Role        `toml:"Role"`
-	AuthProfile    AuthProfile `toml:"AuthProfile"`
-	Endpoint       string      `toml:"Endpoint,omitempty"`
-	ServerName     string      `toml:"ServerName,omitempty"`
-	CAFile         string      `toml:"CAFile,omitempty"`
-	SPKIPin        string      `toml:"SPKIPin,omitempty"`
-	TLSCertificate string      `toml:"TLSCertificate,omitempty"`
-	TLSPrivateKey  string      `toml:"TLSPrivateKey,omitempty"`
-	Token          SecretRef   `toml:"Token,omitempty"`
-	AllowedIPs     []string    `toml:"AllowedIPs"`
-	SourceIPs      []string    `toml:"SourceIPs"`
+	Salamander     SalamanderPassword `toml:"Salamander,omitempty"`
+	PeerID         string             `toml:"PeerID"`
+	Role           Role               `toml:"Role"`
+	AuthProfile    AuthProfile        `toml:"AuthProfile"`
+	Endpoint       string             `toml:"Endpoint,omitempty"`
+	ServerName     string             `toml:"ServerName,omitempty"`
+	CAFile         string             `toml:"CAFile,omitempty"`
+	SPKIPin        string             `toml:"SPKIPin,omitempty"`
+	TLSCertificate string             `toml:"TLSCertificate,omitempty"`
+	TLSPrivateKey  string             `toml:"TLSPrivateKey,omitempty"`
+	Token          SecretRef          `toml:"Token,omitempty"`
+	AllowedIPs     []string           `toml:"AllowedIPs"`
+	SourceIPs      []string           `toml:"SourceIPs"`
 	// AssignedToPeer and RoutesToPeer are static values this endpoint sends.
 	// AssignedByPeer and RoutesByPeer are the maximum static ceilings accepted
 	// from the peer. Dynamic capsules may only narrow these ceilings.
@@ -204,6 +206,9 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if _, err := ParsePeerID(c.Interface.PeerID); err != nil {
 		return fmt.Errorf("Interface.PeerID: %w", err)
+	}
+	if err := c.Interface.Salamander.validate(); err != nil {
+		return fmt.Errorf("Interface.Salamander: %w", err)
 	}
 	if c.Interface.Name == "" {
 		return errors.New("Interface.Name is required")
@@ -385,6 +390,12 @@ func (p *PeerConfig) normalizeAndValidate(index, defaultQueueBytes, mtu int) err
 	field := fmt.Sprintf("Peer[%d]", index)
 	if p.Role != RoleDial && p.Role != RoleAccept {
 		return fmt.Errorf("%s.Role must be dial or accept", field)
+	}
+	if p.Role == RoleAccept && p.Salamander != "" {
+		return fmt.Errorf("%s.Salamander is only valid for a dial peer", field)
+	}
+	if err := p.Salamander.validate(); err != nil {
+		return fmt.Errorf("%s.Salamander: %w", field, err)
 	}
 	if p.AuthProfile != ProfileSecureMTLS && p.AuthProfile != ProfileMasqueradeToken {
 		return fmt.Errorf("%s.AuthProfile is invalid", field)

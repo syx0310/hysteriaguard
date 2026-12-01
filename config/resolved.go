@@ -161,6 +161,7 @@ func (p resolvedKeyPair) certificate() (*tls.Certificate, bool) {
 // ResolvedInterface is an immutable, typed interface snapshot. Slice and TLS
 // getters return defensive copies.
 type ResolvedInterface struct {
+	salamander    []byte // Immutable, shared with dial peers that inherit the interface PSK.
 	name          string
 	addresses     []netip.Prefix
 	mtu           int
@@ -174,6 +175,7 @@ type ResolvedInterface struct {
 	bindInterface string
 }
 
+func (i ResolvedInterface) Salamander() []byte        { return bytes.Clone(i.salamander) }
 func (i ResolvedInterface) Name() string              { return i.name }
 func (i ResolvedInterface) MTU() int                  { return i.mtu }
 func (i ResolvedInterface) PeerID() [32]byte          { return i.peerID }
@@ -284,6 +286,7 @@ func (t ResolvedTransport) MarshalJSON() ([]byte, error) {
 // tokens only for dial peers, which must send them. Accept peers keep only the
 // SHA-256 digest used by constant-time matching.
 type ResolvedPeer struct {
+	salamander                   []byte
 	peerID                       [32]byte
 	role                         Role
 	authProfile                  AuthProfile
@@ -317,6 +320,7 @@ type ResolvedPeer struct {
 	duplicateSessionPolicy       string
 }
 
+func (p ResolvedPeer) Salamander() []byte                 { return bytes.Clone(p.salamander) }
 func (p ResolvedPeer) PeerID() [32]byte                   { return p.peerID }
 func (p ResolvedPeer) Role() Role                         { return p.role }
 func (p ResolvedPeer) AuthProfile() AuthProfile           { return p.authProfile }
@@ -465,10 +469,11 @@ func (p ResolvedPeer) clone() ResolvedPeer {
 // ResolvedConfig is immutable outside this package. All compound getters clone
 // their values so a running manager can retain the snapshot across reloads.
 type ResolvedConfig struct {
-	interfaceConfig ResolvedInterface
-	transport       ResolvedTransport
-	peers           []ResolvedPeer
-	fingerprint     [32]byte
+	interfaceConfig  ResolvedInterface
+	transport        ResolvedTransport
+	peers            []ResolvedPeer
+	fingerprint      [32]byte
+	withoutKeepAlive [32]byte
 }
 
 func (c *ResolvedConfig) Interface() ResolvedInterface {
@@ -538,6 +543,12 @@ func (c *ResolvedConfig) Fingerprint() [32]byte {
 	return c.fingerprint
 }
 
+// EqualExceptKeepAlive compares every normalized setting and credential except
+// the transport keepalive policy, which a dialer can change between sessions.
+func (c *ResolvedConfig) EqualExceptKeepAlive(other *ResolvedConfig) bool {
+	return c != nil && other != nil && c.withoutKeepAlive == other.withoutKeepAlive
+}
+
 func (c *ResolvedConfig) FingerprintString() string {
 	fingerprint := c.Fingerprint()
 	return hex.EncodeToString(fingerprint[:])
@@ -548,10 +559,11 @@ func (c *ResolvedConfig) Clone() *ResolvedConfig {
 		return nil
 	}
 	clone := &ResolvedConfig{
-		interfaceConfig: c.interfaceConfig.clone(),
-		transport:       c.transport,
-		fingerprint:     c.fingerprint,
-		peers:           make([]ResolvedPeer, len(c.peers)),
+		interfaceConfig:  c.interfaceConfig.clone(),
+		transport:        c.transport,
+		fingerprint:      c.fingerprint,
+		withoutKeepAlive: c.withoutKeepAlive,
+		peers:            make([]ResolvedPeer, len(c.peers)),
 	}
 	for index := range c.peers {
 		clone.peers[index] = c.peers[index].clone()
@@ -624,6 +636,14 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 		peers:     make([]ResolvedPeer, 0, len(normalized.Peers)),
 	}
 	credentialDigests := make([][32]byte, 0, 3*len(normalized.Peers)+3)
+	if normalized.Interface.Salamander != "" {
+		key, err := normalized.Interface.Salamander.resolve(lookupEnv, credentials)
+		if err != nil {
+			return nil, fmt.Errorf("Interface.Salamander: %w", err)
+		}
+		resolved.interfaceConfig.salamander = key
+		credentialDigests = append(credentialDigests, sha256.Sum256(key))
+	}
 	if normalized.Interface.ListenAddress != "" {
 		resolved.interfaceConfig.listenAddress = mustParseHostPort(normalized.Interface.ListenAddress)
 		pair, serverSPKI, err := resolveKeyPair(credentials, "Interface TLS key pair", normalized.Interface.TLSCertificate, normalized.Interface.TLSPrivateKey)
@@ -672,6 +692,21 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 			reconnectMin:                 peer.ReconnectMin.Duration(),
 			reconnectMax:                 peer.ReconnectMax.Duration(),
 			duplicateSessionPolicy:       peer.DuplicateSessionPolicy,
+		}
+		if peer.Role == RoleDial {
+			switch peer.Salamander {
+			case "":
+				entry.salamander = resolved.interfaceConfig.salamander
+			case "none":
+				// Explicitly disable the interface default.
+			default:
+				key, err := peer.Salamander.resolve(lookupEnv, credentials)
+				if err != nil {
+					return nil, fmt.Errorf("Peer[%d].Salamander: %w", index, err)
+				}
+				entry.salamander = key
+				credentialDigests = append(credentialDigests, sha256.Sum256(key))
+			}
 		}
 		if peer.Endpoint != "" {
 			entry.endpoint = mustParseHostPort(peer.Endpoint)
@@ -730,17 +765,34 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 		resolved.peers = append(resolved.peers, entry)
 	}
 
-	canonical, err := toml.Marshal(&normalized)
+	var err error
+	resolved.fingerprint, err = configFingerprint(&normalized, credentialDigests)
 	if err != nil {
-		return nil, errors.New("normalized configuration cannot be fingerprinted")
+		return nil, err
+	}
+	normalized.Transport.KeepAlive = 0
+	normalized.Transport.DisableKeepAlive = false
+	resolved.withoutKeepAlive, err = configFingerprint(&normalized, credentialDigests)
+	if err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+func configFingerprint(normalized *Config, credentialDigests [][32]byte) ([32]byte, error) {
+	canonical, err := toml.Marshal(normalized)
+	if err != nil {
+		return [32]byte{}, errors.New("normalized configuration cannot be fingerprinted")
 	}
 	hash := sha256.New()
 	_, _ = hash.Write(canonical)
+	clear(canonical)
 	for _, digest := range credentialDigests {
 		_, _ = hash.Write(digest[:])
 	}
-	copy(resolved.fingerprint[:], hash.Sum(nil))
-	return resolved, nil
+	var fingerprint [32]byte
+	hash.Sum(fingerprint[:0])
+	return fingerprint, nil
 }
 
 func resolvedTransport(config TransportConfig) ResolvedTransport {

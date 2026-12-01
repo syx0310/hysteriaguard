@@ -3,9 +3,11 @@
 package hysteria
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"reflect"
 	"strconv"
 	"sync"
@@ -17,7 +19,7 @@ import (
 
 	"github.com/syx0310/hysteriaguard/transport"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
-	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/fec"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
@@ -32,6 +34,7 @@ type activeBatchSender struct {
 	send       func(context.Context, int, [][]byte) (int, error)
 	ceiling    int
 	closeCalls atomic.Int32
+	wakeCalls  int
 }
 
 func (s *activeBatchSender) SendPackets(ctx context.Context, packets [][]byte) (int, error) {
@@ -60,6 +63,11 @@ func (s *activeBatchSender) ProbeInnerPacketCeiling(*quic.DatagramTooLargeError)
 	return s.ceiling
 }
 
+func (s *activeBatchSender) WakePathMTUDiscovery(context.Context) error {
+	s.wakeCalls++
+	return nil
+}
+
 func (s *activeBatchSender) Close() error {
 	s.closeCalls.Add(1)
 	return nil
@@ -81,6 +89,7 @@ func newActiveBatchFixture(t testing.TB, sender packetBatchSession, mtu, queueBy
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	manager := &Manager{
+		options:      Options{Clock: time.Now},
 		events:       make(chan transport.Event, 32),
 		callbackStop: true,
 	}
@@ -395,37 +404,170 @@ func TestActiveSessionPMTUErrorConsumesOnlyFailingPacket(t *testing.T) {
 	active.peer.queue.Close()
 }
 
-func TestActiveSessionPMTUBelowMinimumRestoresUnattemptedTail(t *testing.T) {
-	sender := &activeBatchSender{ceiling: pmtu.MinimumIPv6InnerMTU - 1}
-	sender.send = func(context.Context, int, [][]byte) (int, error) {
-		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+func TestActiveSessionWarmupPassesSmallerPacketsAndLimitsWake(t *testing.T) {
+	sender := &activeBatchSender{ceiling: 1150}
+	sender.send = func(_ context.Context, _ int, packets [][]byte) (int, error) {
+		for i, p := range packets {
+			if len(p) > sender.ceiling {
+				return i, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1160}
+			}
+		}
+		return len(packets), nil
 	}
-	active, cancel := newActiveBatchFixture(t, sender, 1500, 64<<10)
+	active, cancel := newActiveBatchFixture(t, sender, 1280, 64<<10)
 	defer cancel()
-	var releases [3]atomic.Int32
-	packets := activeBatchPackets(t, len(releases), 1300, releases[:])
-	var payloads [transport.MaxTUNBatchSize][]byte
-	if active.sendOutboundBatch(packets, payloads[:len(packets)]) {
-		t.Fatal("sub-minimum PMTU kept the session active")
+	now := time.Unix(100, 0)
+	active.manager.options.Clock = func() time.Time { return now }
+	for i, elapsed := range []time.Duration{0, 199 * time.Millisecond, time.Millisecond} {
+		now = now.Add(elapsed)
+		var releases [3]atomic.Int32
+		packets := []*transport.Packet{
+			activeBatchPacket(t, 1, 1280, &releases[0]),
+			activeBatchPacket(t, 2, 1280, &releases[1]),
+			activeBatchPacket(t, 3, 64, &releases[2]),
+		}
+		if !active.sendOutboundBatch(packets, make([][]byte, len(packets))) {
+			t.Fatal("sub-minimum rejection ended session")
+		}
+		requireActiveBatchReleaseCounts(t, releases[:])
+		if want := []int{1, 1, 2}[i]; sender.wakeCalls != want {
+			t.Fatalf("after %s, wake calls = %d, want %d", elapsed, sender.wakeCalls, want)
+		}
 	}
-	if got := sender.closeCalls.Load(); got != 1 {
-		t.Fatalf("close calls = %d", got)
+	if sender.closeCalls.Load() != 0 || active.innerMTU.Load() != 1280 || len(active.manager.events) != 0 {
+		t.Fatal("warm-up changed the session, MTU or event stream")
 	}
-	path := <-active.manager.events
-	failed := <-active.manager.events
-	if path.Type != transport.EventPathMTUChanged || failed.Packet != packets[0] {
-		t.Fatalf("PMTU events = path %+v, failed %+v", path, failed)
+	if active.peer.metrics.txPackets.Load() != 3 || active.peer.metrics.quicDrops.Load() != 6 {
+		t.Fatalf("tx packets = %d, drops = %d", active.peer.metrics.txPackets.Load(), active.peer.metrics.quicDrops.Load())
 	}
-	dequeued := make([]*transport.Packet, 2)
-	if count := active.peer.queue.TryDequeueBatch(dequeued); count != len(dequeued) || dequeued[0] != packets[1] || dequeued[1] != packets[2] {
-		t.Fatalf("restored tail = %v", dequeued)
+}
+
+func TestWarmupWarningRequiresSustainedRejections(t *testing.T) {
+	sender := &activeBatchSender{ceiling: 1200}
+	active, cancel := newActiveBatchFixture(t, sender, 1280, 64<<10)
+	defer cancel()
+	var log bytes.Buffer
+	active.manager.logger = slog.New(slog.NewTextHandler(&log, nil))
+	now := time.Unix(100, 0)
+	active.manager.options.Clock = func() time.Time { return now }
+	active.wakeAfterWarmupRejection(sender, 1200)
+	now = now.Add(time.Minute)
+	for range 11 {
+		active.wakeAfterWarmupRejection(sender, 1200)
+		now = now.Add(time.Second)
 	}
-	failed.Packet.Release()
-	for _, packet := range dequeued {
-		packet.Release()
+	if log.Len() != 0 {
+		t.Fatalf("premature warning: %s", log.Bytes())
+	}
+	for range 3 {
+		active.wakeAfterWarmupRejection(sender, 1200)
+		now = now.Add(time.Second)
+	}
+	if got := bytes.Count(log.Bytes(), []byte("level=WARN")); got != 1 {
+		t.Fatalf("warnings = %d, want 1: %s", got, log.Bytes())
+	}
+}
+
+type fecBatchTestSender struct {
+	activeBatchSender
+	sendExtension func([][]byte) (int, error)
+}
+
+func (s *fecBatchTestSender) SendExtensionDatagrams(_ context.Context, frames [][]byte) (int, error) {
+	return s.sendExtension(frames)
+}
+
+func TestFECOversizePreservesPacketOwnershipAndSendsTail(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ceiling  int
+		wantMTU  int
+		wantWake int
+	}{
+		{"warmup", 1150, 1400, 1},
+		{"shrink", 1300, 1300, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender := &fecBatchTestSender{}
+			sender.ceiling = tc.ceiling
+			active, cancel := newActiveBatchFixture(t, sender, 1400, 64<<10)
+			defer cancel()
+			active.fecController = fec.NewController(16)
+			active.fecController.ObserveTransport(0, 0)
+			active.fecController.ObserveTransport(100, 10)
+			active.fecEncoder = fec.NewEncoder(16, active.fecController)
+			active.fecMaxInner.Store(1400)
+			sender.sendExtension = func(frames [][]byte) (int, error) {
+				for i, frame := range frames {
+					if len(frame) > tc.ceiling {
+						return i, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(tc.ceiling + 9)}
+					}
+				}
+				return len(frames), nil
+			}
+			var releases [3]atomic.Int32
+			packets := []*transport.Packet{
+				activeBatchPacket(t, 1, 1024, &releases[0]),
+				activeBatchPacket(t, 2, 1360, &releases[1]),
+				activeBatchPacket(t, 3, 64, &releases[2]),
+			}
+			if !active.sendOutboundLane(packets, make([][]byte, len(packets)), true) {
+				t.Fatal("FEC size error ended session")
+			}
+			if sender.wakeCalls != tc.wantWake || sender.closeCalls.Load() != 0 || active.innerMTU.Load() != int64(tc.wantMTU) || active.fecMaxInner.Load() != int64(tc.ceiling-fec.MaxDatagramOverhead) {
+				t.Fatalf("wake=%d close=%d MTU=%d FEC=%d", sender.wakeCalls, sender.closeCalls.Load(), active.innerMTU.Load(), active.fecMaxInner.Load())
+			}
+			if tc.wantWake == 0 {
+				if len(active.manager.events) != 2 {
+					t.Fatalf("expected path and packet events, got %d", len(active.manager.events))
+				}
+				path := <-active.manager.events
+				failed := <-active.manager.events
+				if path.Type != transport.EventPathMTUChanged || failed.Type != transport.EventOutboundPacketTooLarge || failed.Packet != packets[1] || failed.InnerMTU != tc.wantMTU || failed.Packet.Released() {
+					t.Fatalf("path=%+v packet=%+v", path, failed)
+				}
+				failed.Release()
+			} else if len(active.manager.events) != 0 {
+				t.Fatal("warmup sent ICMP feedback")
+			}
+			if tx := active.peer.metrics.txPackets.Load(); tx != 2 || active.peer.metrics.txBytes.Load() != 1088 || active.peer.metrics.priorityPacketsSent.Load() != 2 || active.peer.metrics.quicDrops.Load() != 1 {
+				t.Fatalf("tx=%d bytes=%d priority=%d drops=%d", tx, active.peer.metrics.txBytes.Load(), active.peer.metrics.priorityPacketsSent.Load(), active.peer.metrics.quicDrops.Load())
+			}
+			requireActiveBatchReleaseCounts(t, releases[:])
+			// The timer flush contains parity for the rejected large data shard.
+			if !active.flushFECParity() || sender.closeCalls.Load() != 0 || len(active.manager.events) != 0 || sender.wakeCalls != tc.wantWake {
+				t.Fatalf("oversized parity ended session or emitted extra feedback")
+			}
+		})
+	}
+}
+
+func TestFECRawFallbackRequeuesInOrderOnTerminalError(t *testing.T) {
+	sender := &fecBatchTestSender{}
+	sender.send = func(context.Context, int, [][]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+	active, cancel := newActiveBatchFixture(t, sender, 1400, 64<<10)
+	defer cancel()
+	active.fecController = fec.NewController(16)
+	active.fecController.ObserveTransport(0, 0)
+	active.fecController.ObserveTransport(100, 10)
+	active.fecEncoder = fec.NewEncoder(16, active.fecController)
+	active.fecMaxInner.Store(1200)
+	var releases [2]atomic.Int32
+	packets := []*transport.Packet{
+		activeBatchPacket(t, 1, 1300, &releases[0]),
+		activeBatchPacket(t, 2, 64, &releases[1]),
+	}
+	if active.sendOutboundLane(packets, make([][]byte, len(packets)), false) {
+		t.Fatal("terminal raw send failure left session active")
+	}
+	var queued [2]*transport.Packet
+	if n := active.peer.queue.TryDequeueBatch(queued[:]); n != 2 || queued[0] != packets[0] || queued[1] != packets[1] {
+		t.Fatalf("requeued packets out of order: %v", queued)
+	}
+	for _, pkt := range queued {
+		pkt.Release()
 	}
 	requireActiveBatchReleaseCounts(t, releases[:])
-	active.peer.queue.Close()
 }
 
 func TestActiveSessionCancellationRestoresBatchBeforeNewTraffic(t *testing.T) {
@@ -510,6 +652,8 @@ func (s *benchmarkActiveBatchSender) SendPackets(_ context.Context, packets [][]
 func (*benchmarkActiveBatchSender) ProbeInnerPacketCeiling(*quic.DatagramTooLargeError) int {
 	return 1280
 }
+
+func (*benchmarkActiveBatchSender) WakePathMTUDiscovery(context.Context) error { return nil }
 
 func (*benchmarkActiveBatchSender) Close() error { return nil }
 

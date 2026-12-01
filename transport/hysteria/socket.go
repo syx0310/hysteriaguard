@@ -9,6 +9,7 @@ import (
 	"net"
 
 	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/obfs"
 )
 
 var ErrSocketOptionUnsupported = errors.New("hysteriaguard socket option is unsupported on this platform")
@@ -18,7 +19,7 @@ type socketBufferSetter interface {
 	SetWriteBuffer(int) error
 }
 
-func (m *Manager) openPacketConn(ctx context.Context, run *managerRun, network, address string) (net.PacketConn, error) {
+func (m *Manager) openPacketConn(ctx context.Context, run *managerRun, network, address string, salamanderPSK []byte) (net.PacketConn, error) {
 	var (
 		packetConn net.PacketConn
 		err        error
@@ -37,10 +38,29 @@ func (m *Manager) openPacketConn(ctx context.Context, run *managerRun, network, 
 		_ = packetConn.Close()
 		return nil, err
 	}
+	if len(salamanderPSK) != 0 {
+		sal, err := obfs.NewSalamander(salamanderPSK)
+		if err != nil {
+			_ = m.closePacketConn(packetConn)
+			return nil, err
+		}
+		return obfs.NewPacketConn(packetConn, sal), nil
+	}
 	return packetConn, nil
 }
 
+func rawPacketConn(conn net.PacketConn) net.PacketConn {
+	for {
+		wrapper, ok := conn.(interface{ Unwrap() net.PacketConn })
+		if !ok {
+			return conn
+		}
+		conn = wrapper.Unwrap()
+	}
+}
+
 func (m *Manager) registerSocket(packetConn net.PacketConn, spec *runtimeConfig) error {
+	packetConn = rawPacketConn(packetConn)
 	if packetConn == nil {
 		return errors.New("nil packet connection")
 	}
@@ -64,7 +84,7 @@ func (m *Manager) closePacketConn(packetConn net.PacketConn) error {
 		return nil
 	}
 	m.socketMu.Lock()
-	delete(m.sockets, packetConn)
+	delete(m.sockets, rawPacketConn(packetConn))
 	m.socketMu.Unlock()
 	return packetConn.Close()
 }

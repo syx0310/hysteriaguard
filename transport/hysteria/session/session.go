@@ -281,6 +281,12 @@ func outboundPacketValidationError(index int, err error) error {
 	return fmt.Errorf("send packet %d: %w: %w", index, ErrPacketValidation, err)
 }
 
+// WakePathMTUDiscovery queues the smallest reserved-context datagram to
+// wake the QUIC send loop after it rejected an oversized first packet.
+func (s *Session) WakePathMTUDiscovery(ctx context.Context) error {
+	return s.ProbeDatagram(ctx, 1)
+}
+
 // ProbeDatagram sends an HTTP Datagram of exactly totalPayloadBytes bytes.
 // The size includes the one-byte, unregistered Context ID and excludes the
 // HTTP/3 Quarter Stream ID added by the HTTP/3 implementation. The remaining

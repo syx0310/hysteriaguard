@@ -23,6 +23,8 @@ func TestFECNegotiatedAndFullMTUPacketsProtected(t *testing.T) {
 		t.Fatalf("initial MTUs = server %d client %d, want 1280", serverUp.InnerMTU, clientUp.InnerMTU)
 	}
 
+	warmManagerPath(t, stack)
+
 	clientPeer := stack.client.activePeer(stack.serverPeerID)
 	if clientPeer == nil {
 		t.Fatal("missing client peer")

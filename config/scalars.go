@@ -133,6 +133,76 @@ func bandwidthUnit(unit string) (multiplier, divisor int64, ok bool) {
 	}
 }
 
+// SalamanderPassword is a literal PSK or an env:/file: reference. A dialing
+// peer inherits the interface setting when empty and can disable it with "none".
+type SalamanderPassword string
+
+func (p SalamanderPassword) String() string {
+	if p == "" {
+		return "<unset>"
+	}
+	return "<redacted>"
+}
+func (p SalamanderPassword) Format(state fmt.State, _ rune) { _, _ = io.WriteString(state, p.String()) }
+func (p SalamanderPassword) LogValue() slog.Value           { return slog.StringValue(p.String()) }
+func (p SalamanderPassword) MarshalJSON() ([]byte, error)   { return json.Marshal(p.String()) }
+
+func (p SalamanderPassword) reference() (SecretRef, error) {
+	var ref SecretRef
+	if strings.HasPrefix(string(p), "env:") || strings.HasPrefix(string(p), "file:") {
+		if err := ref.UnmarshalText([]byte(p)); err != nil {
+			return SecretRef{}, err
+		}
+	}
+	return ref, nil
+}
+
+const minSalamanderPasswordBytes = 4
+
+func (p SalamanderPassword) validate() error {
+	if p == "" {
+		return nil
+	}
+	if len(p) < minSalamanderPasswordBytes {
+		return errors.New("password must contain at least four bytes")
+	}
+	_, err := p.reference()
+	return err
+}
+
+func (p SalamanderPassword) resolve(lookupEnv func(string) (string, bool), credentials *credentialResolver) ([]byte, error) {
+	ref, err := p.reference()
+	if err != nil {
+		return nil, err
+	}
+	if ref.IsZero() {
+		if p == "" {
+			return nil, nil
+		}
+		if err := credentials.consume(len(p)); err != nil {
+			return nil, err
+		}
+		return []byte(p), nil
+	}
+	value, err := ref.resolve(lookupEnv, MaxConfigSize, credentials)
+	if err != nil {
+		return nil, err
+	}
+	// File-backed values are copied out of the resolver's file cache. Account
+	// for each retained copy, including peers that reference the same file.
+	if ref.kind == "file" {
+		if err := credentials.consume(len(value)); err != nil {
+			clear(value)
+			return nil, err
+		}
+	}
+	if len(value) < minSalamanderPasswordBytes {
+		clear(value)
+		return nil, errors.New("password must contain at least four bytes")
+	}
+	return value, nil
+}
+
 type SecretRef struct {
 	kind  string
 	value string

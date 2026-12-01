@@ -73,7 +73,7 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 	if listenAddress == "" {
 		return fmt.Errorf("start QUIC listener: %w: empty address", ErrInvalidManagerConfig)
 	}
-	packetConn, err := m.openPacketConn(run.ctx, run, "udp", listenAddress)
+	packetConn, err := m.openPacketConn(run.ctx, run, "udp", listenAddress, run.spec.interface_.Salamander())
 	if err != nil {
 		return fmt.Errorf("start QUIC listener: %w", err)
 	}

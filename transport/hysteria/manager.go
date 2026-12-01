@@ -48,8 +48,6 @@ type Resolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
 }
 
-type pathMTUDiscoverer func(context.Context, pmtu.Prober, pmtu.Config) (pmtu.Result, error)
-
 // Options contains injectable process services and implementation limits.
 // Zero values select production defaults.
 type Options struct {
@@ -145,22 +143,25 @@ type managedPeer struct {
 	queue         *transport.PacketQueue
 	priorityQueue *transport.PacketQueue
 	sendWake      chan struct{}
+	wakeDial      chan struct{}
 	metrics       *PeerMetrics
 	markers       *connectip.SessionMarkerSet
 
-	installMu        sync.Mutex
-	mu               sync.Mutex
-	config           transport.PeerConfig
-	spec             config.ResolvedPeer
-	removed          bool
-	active           *activeSession
-	supervisorCancel context.CancelFunc
-	supervisorDone   chan struct{}
-	supervisorRunID  uint64
-	lifetime         context.Context
-	lifetimeCancel   context.CancelFunc
-	operations       sync.WaitGroup
-	setup            chan struct{}
+	installMu          sync.Mutex
+	mu                 sync.Mutex
+	catalogFingerprint [32]byte
+	config             transport.PeerConfig
+	spec               config.ResolvedPeer
+	removed            bool
+	active             *activeSession
+	dialCancel         context.CancelFunc
+	supervisorCancel   context.CancelFunc
+	supervisorDone     chan struct{}
+	supervisorRunID    uint64
+	lifetime           context.Context
+	lifetimeCancel     context.CancelFunc
+	operations         sync.WaitGroup
+	setup              chan struct{}
 }
 
 type peerSetupLease struct {
@@ -169,11 +170,31 @@ type peerSetupLease struct {
 }
 
 func (p *managedPeer) signalSend() {
-	if p == nil || p.sendWake == nil {
+	if p == nil {
 		return
 	}
 	select {
 	case p.sendWake <- struct{}{}:
+	default:
+	}
+	select {
+	case p.wakeDial <- struct{}{}:
+	default:
+	}
+}
+
+func (p *managedPeer) hasPendingOutbound() bool {
+	return p.queue.Snapshot().Packets > 0 || p.priorityQueue.Snapshot().Packets > 0
+}
+
+// The caller holds p.mu. Canceling the attempt also wakes a supervisor between
+// the idle close and the select that parks it, even if it drains the signal.
+func (p *managedPeer) dialSettingsChanged() {
+	if p.dialCancel != nil {
+		p.dialCancel()
+	}
+	select {
+	case p.wakeDial <- struct{}{}:
 	default:
 	}
 }
@@ -234,12 +255,12 @@ type Manager struct {
 	opMu sync.Mutex
 	mu   sync.Mutex
 
-	options         Options
-	metrics         *Metrics
-	logger          *slog.Logger
-	discoverPathMTU pathMTUDiscoverer
-	events          chan transport.Event
-	closed          chan struct{}
+	options             Options
+	metrics             *Metrics
+	logger              *slog.Logger
+	currentDatagramSize func(*session.Session) (*quic.DatagramTooLargeError, error)
+	events              chan transport.Event
+	closed              chan struct{}
 
 	spec                       *runtimeConfig
 	peers                      map[transport.PeerID]*managedPeer
@@ -299,24 +320,24 @@ func NewManager(resolved *config.ResolvedConfig, options Options) (*Manager, err
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	manager := &Manager{
-		options:          preparedOptions,
-		metrics:          metrics,
-		logger:           logger,
-		discoverPathMTU:  pmtu.Discover,
-		events:           make(chan transport.Event, preparedOptions.EventBuffer),
-		closed:           make(chan struct{}),
-		spec:             spec,
-		peers:            make(map[transport.PeerID]*managedPeer),
-		sockets:          make(map[net.PacketConn]struct{}),
-		mark:             spec.interface_.FwMark(),
-		closeDone:        make(chan struct{}),
-		callbackWake:     make(chan struct{}, 1),
-		callbackDone:     make(chan struct{}),
-		lifecyclePending: make(map[transport.PeerID]pendingLifecycle),
-		lifecycleLastUp:  make(map[transport.PeerID]transport.Event),
-		lifecycleSentUp:  make(map[transport.PeerID]transport.Event),
-		lifecycleWake:    make(chan struct{}, 1),
-		lifecycleDone:    make(chan struct{}),
+		options:             preparedOptions,
+		metrics:             metrics,
+		logger:              logger,
+		currentDatagramSize: (*session.Session).CurrentDatagramSizeError,
+		events:              make(chan transport.Event, preparedOptions.EventBuffer),
+		closed:              make(chan struct{}),
+		spec:                spec,
+		peers:               make(map[transport.PeerID]*managedPeer),
+		sockets:             make(map[net.PacketConn]struct{}),
+		mark:                spec.interface_.FwMark(),
+		closeDone:           make(chan struct{}),
+		callbackWake:        make(chan struct{}, 1),
+		callbackDone:        make(chan struct{}),
+		lifecyclePending:    make(map[transport.PeerID]pendingLifecycle),
+		lifecycleLastUp:     make(map[transport.PeerID]transport.Event),
+		lifecycleSentUp:     make(map[transport.PeerID]transport.Event),
+		lifecycleWake:       make(chan struct{}, 1),
+		lifecycleDone:       make(chan struct{}),
 	}
 	go manager.runReleaseCallbacks()
 	go manager.runLifecycleEvents()
@@ -334,7 +355,7 @@ func normalizeManagerOptions(options Options) (Options, error) {
 		options.Rand = cryptorand.Reader
 	}
 	if options.ReprobeInterval == 0 {
-		options.ReprobeInterval = 30 * time.Second
+		options.ReprobeInterval = time.Second
 	}
 	if options.ReprobeInterval < 10*time.Millisecond || options.ReprobeInterval > time.Hour {
 		return Options{}, fmt.Errorf("%w: PMTU reprobe interval is outside its safe range", ErrInvalidManagerConfig)
@@ -513,10 +534,23 @@ func (m *Manager) ReloadConfig(resolved *config.ResolvedConfig) error {
 	if m.closing || m.terminal {
 		return transport.ErrClosed
 	}
-	if m.running {
-		return ErrManagerRunning
-	}
 	if m.spec.resolved.Fingerprint() == prepared.resolved.Fingerprint() {
+		return nil
+	}
+	if m.running {
+		// A dial-only run can apply keepalive to its next connection. Other
+		// changes, including a listening socket's QUIC config, go through
+		// the daemon's transactional Down/ReloadConfig/Up lifecycle.
+		if runtimeHasAcceptPeers(m.spec) || !m.spec.resolved.EqualExceptKeepAlive(prepared.resolved) {
+			return ErrManagerRunning
+		}
+		m.spec = prepared
+		for _, peer := range m.peers {
+			peer.mu.Lock()
+			peer.catalogFingerprint = prepared.resolved.Fingerprint()
+			peer.dialSettingsChanged()
+			peer.mu.Unlock()
+		}
 		return nil
 	}
 	if err := validateReloadCompatibility(m.spec, prepared); err != nil {
@@ -820,15 +854,17 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 	}
 	peerMetrics := m.metrics.peer(id)
 	peer := &managedPeer{
-		id:            id,
-		queue:         queue,
-		priorityQueue: priorityQueue,
-		sendWake:      make(chan struct{}, 1),
-		metrics:       peerMetrics,
-		markers:       markers,
-		config:        peerConfig,
-		spec:          spec,
-		setup:         make(chan struct{}, 1),
+		id:                 id,
+		queue:              queue,
+		priorityQueue:      priorityQueue,
+		sendWake:           make(chan struct{}, 1),
+		wakeDial:           make(chan struct{}, 1),
+		metrics:            peerMetrics,
+		markers:            markers,
+		catalogFingerprint: m.spec.resolved.Fingerprint(),
+		config:             peerConfig,
+		spec:               spec,
+		setup:              make(chan struct{}, 1),
 	}
 	m.metrics.bindPeerTXQueueWithPriority(id, peerMetrics, queue, priorityQueue)
 	peer.lifetime, peer.lifetimeCancel = context.WithCancel(context.Background())
@@ -891,6 +927,7 @@ func (m *Manager) UpdatePeer(id transport.PeerID, peerConfig transport.PeerConfi
 		m.opMu.Unlock()
 		return ErrPeerIncarnationMismatch
 	}
+	fingerprint := m.spec.resolved.Fingerprint()
 	m.mu.Unlock()
 
 	result, releases, err := peer.queue.SetMaxBytesDeferred(queueLimit)
@@ -907,8 +944,12 @@ func (m *Manager) UpdatePeer(id transport.PeerID, peerConfig transport.PeerConfi
 		}
 	}
 	peer.mu.Lock()
-	peer.config = peerConfig
-	peer.spec = spec
+	if peer.config != peerConfig || peer.catalogFingerprint != fingerprint {
+		peer.config = peerConfig
+		peer.spec = spec
+		peer.catalogFingerprint = fingerprint
+		peer.dialSettingsChanged()
+	}
 	peer.mu.Unlock()
 	m.recordTXQueueDrops(peer.metrics, result)
 	m.opMu.Unlock()
