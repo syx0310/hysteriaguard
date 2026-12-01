@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 const (

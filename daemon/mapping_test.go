@@ -7,11 +7,12 @@ import (
 	"encoding/base64"
 	"net/netip"
 	"reflect"
+	"runtime"
 	"testing"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/device"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 func TestMapPeersKeepsPolicyDirectionsSeparate(t *testing.T) {
@@ -70,11 +71,15 @@ func mappingResolvedConfig(t *testing.T) *config.ResolvedConfig {
 	localID := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
 	peerID := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{2}, 32))
 	pin := base64.RawStdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	name := "tun0"
+	if runtime.GOOS == "darwin" {
+		name = "utun0"
+	}
 	data := []byte(`
 Version = 1
 
 [Interface]
-Name = "hgtest0"
+Name = "` + name + `"
 Address = ["10.0.0.1/24", "2001:db8::1/64"]
 MTU = 1280
 PeerID = "` + localID + `"

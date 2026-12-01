@@ -15,10 +15,10 @@ import (
 
 	quic "github.com/apernet/quic-go"
 
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
-	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 type activeBatchCall struct {
@@ -86,13 +86,12 @@ func newActiveBatchFixture(t testing.TB, sender packetBatchSession, mtu, queueBy
 	}
 	peer := &managedPeer{queue: queue, metrics: new(PeerMetrics)}
 	active := &activeSession{
-		receiveLeases: new(receiveLeaseMetricTracker),
-		manager:       manager,
-		run:           &managerRun{device: transport.DeviceConfig{TUNBatchSize: transport.MaxTUNBatchSize, RunGeneration: 1}},
-		peer:          peer,
-		outbound:      sender,
-		ctx:           ctx,
-		cancel:        cancel,
+		manager:  manager,
+		run:      &managerRun{device: transport.DeviceConfig{TUNBatchSize: transport.MaxTUNBatchSize, RunGeneration: 1}},
+		peer:     peer,
+		outbound: sender,
+		ctx:      ctx,
+		cancel:   cancel,
 	}
 	active.innerMTU.Store(int64(mtu))
 	peer.active = active

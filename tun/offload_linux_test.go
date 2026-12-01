@@ -6,13 +6,11 @@
 package tun
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"testing"
 
 	"golang.org/x/sys/unix"
-	"golang.zx2c4.com/wireguard/conn"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 const (
@@ -28,142 +26,62 @@ var (
 	ip6PortC = netip.MustParseAddrPort("[2001:db8::3]:1")
 )
 
-func udp4PacketMutateIPFields(srcIPPort, dstIPPort netip.AddrPort, payloadLen int, ipFn func(*header.IPv4Fields)) []byte {
-	totalLen := 28 + payloadLen
-	b := make([]byte, offset+int(totalLen), 65535)
-	ipv4H := header.IPv4(b[offset:])
-	srcAs4 := srcIPPort.Addr().As4()
-	dstAs4 := dstIPPort.Addr().As4()
-	ipFields := &header.IPv4Fields{
-		SrcAddr:     tcpip.AddrFromSlice(srcAs4[:]),
-		DstAddr:     tcpip.AddrFromSlice(dstAs4[:]),
-		Protocol:    unix.IPPROTO_UDP,
-		TTL:         64,
-		TotalLength: uint16(totalLen),
-	}
-	if ipFn != nil {
-		ipFn(ipFields)
-	}
-	ipv4H.Encode(ipFields)
-	udpH := header.UDP(b[offset+20:])
-	udpH.Encode(&header.UDPFields{
-		SrcPort: srcIPPort.Port(),
-		DstPort: dstIPPort.Port(),
-		Length:  uint16(payloadLen + udphLen),
-	})
-	ipv4H.SetChecksum(^ipv4H.CalculateChecksum())
-	pseudoCsum := header.PseudoHeaderChecksum(unix.IPPROTO_UDP, ipv4H.SourceAddress(), ipv4H.DestinationAddress(), uint16(udphLen+payloadLen))
-	udpH.SetChecksum(^udpH.CalculateChecksum(pseudoCsum))
-	return b
+func udpPacket(src, dst netip.AddrPort, payloadLen int) []byte {
+	segment := make([]byte, udphLen+payloadLen)
+	binary.BigEndian.PutUint16(segment[0:2], src.Port())
+	binary.BigEndian.PutUint16(segment[2:4], dst.Port())
+	binary.BigEndian.PutUint16(segment[4:6], uint16(len(segment)))
+	return ipPacket(src.Addr(), dst.Addr(), unix.IPPROTO_UDP, segment, 6)
 }
 
-func udp6Packet(srcIPPort, dstIPPort netip.AddrPort, payloadLen int) []byte {
-	return udp6PacketMutateIPFields(srcIPPort, dstIPPort, payloadLen, nil)
+func tcpPacket(src, dst netip.AddrPort, flags byte, payloadLen int, seq uint32) []byte {
+	segment := make([]byte, 20+payloadLen)
+	binary.BigEndian.PutUint16(segment[0:2], src.Port())
+	binary.BigEndian.PutUint16(segment[2:4], dst.Port())
+	binary.BigEndian.PutUint32(segment[4:8], seq)
+	binary.BigEndian.PutUint32(segment[8:12], 1) // acknowledgment number
+	segment[12] = 5 << 4                         // data offset in 32-bit words
+	segment[13] = flags
+	binary.BigEndian.PutUint16(segment[14:16], 3000) // window size
+	return ipPacket(src.Addr(), dst.Addr(), unix.IPPROTO_TCP, segment, 16)
 }
 
-func udp6PacketMutateIPFields(srcIPPort, dstIPPort netip.AddrPort, payloadLen int, ipFn func(*header.IPv6Fields)) []byte {
-	totalLen := 48 + payloadLen
-	b := make([]byte, offset+int(totalLen), 65535)
-	ipv6H := header.IPv6(b[offset:])
-	srcAs16 := srcIPPort.Addr().As16()
-	dstAs16 := dstIPPort.Addr().As16()
-	ipFields := &header.IPv6Fields{
-		SrcAddr:           tcpip.AddrFromSlice(srcAs16[:]),
-		DstAddr:           tcpip.AddrFromSlice(dstAs16[:]),
-		TransportProtocol: unix.IPPROTO_UDP,
-		HopLimit:          64,
-		PayloadLength:     uint16(payloadLen + udphLen),
+func ipPacket(src, dst netip.Addr, protocol byte, segment []byte, checksumOffset int) []byte {
+	srcAddr, dstAddr := src.AsSlice(), dst.AsSlice()
+	pseudoSum := pseudoHeaderChecksumRefNoFold(protocol, srcAddr, dstAddr, uint16(len(segment)))
+	binary.BigEndian.PutUint16(segment[checksumOffset:], ^checksumRef(segment, pseudoSum))
+
+	var header []byte
+	if src.Is4() {
+		header = make([]byte, 20)
+		header[0] = 0x45
+		binary.BigEndian.PutUint16(header[2:4], uint16(len(header)+len(segment)))
+		header[8], header[9] = 64, protocol
+		copy(header[12:16], srcAddr)
+		copy(header[16:20], dstAddr)
+		binary.BigEndian.PutUint16(header[10:12], ^checksumRef(header, 0))
+	} else {
+		header = make([]byte, 40)
+		header[0] = 0x60
+		binary.BigEndian.PutUint16(header[4:6], uint16(len(segment)))
+		header[6], header[7] = protocol, 64
+		copy(header[8:24], srcAddr)
+		copy(header[24:40], dstAddr)
 	}
-	if ipFn != nil {
-		ipFn(ipFields)
-	}
-	ipv6H.Encode(ipFields)
-	udpH := header.UDP(b[offset+40:])
-	udpH.Encode(&header.UDPFields{
-		SrcPort: srcIPPort.Port(),
-		DstPort: dstIPPort.Port(),
-		Length:  uint16(payloadLen + udphLen),
-	})
-	pseudoCsum := header.PseudoHeaderChecksum(unix.IPPROTO_UDP, ipv6H.SourceAddress(), ipv6H.DestinationAddress(), uint16(udphLen+payloadLen))
-	udpH.SetChecksum(^udpH.CalculateChecksum(pseudoCsum))
-	return b
+	packet := make([]byte, offset, 65535) // room for the virtio header and GRO
+	packet = append(packet, header...)
+	return append(packet, segment...)
 }
 
-func udp4Packet(srcIPPort, dstIPPort netip.AddrPort, payloadLen int) []byte {
-	return udp4PacketMutateIPFields(srcIPPort, dstIPPort, payloadLen, nil)
-}
-
-func tcp4PacketMutateIPFields(srcIPPort, dstIPPort netip.AddrPort, flags header.TCPFlags, segmentSize, seq uint32, ipFn func(*header.IPv4Fields)) []byte {
-	totalLen := 40 + segmentSize
-	b := make([]byte, offset+int(totalLen), 65535)
-	ipv4H := header.IPv4(b[offset:])
-	srcAs4 := srcIPPort.Addr().As4()
-	dstAs4 := dstIPPort.Addr().As4()
-	ipFields := &header.IPv4Fields{
-		SrcAddr:     tcpip.AddrFromSlice(srcAs4[:]),
-		DstAddr:     tcpip.AddrFromSlice(dstAs4[:]),
-		Protocol:    unix.IPPROTO_TCP,
-		TTL:         64,
-		TotalLength: uint16(totalLen),
+// withIPHeaderByte changes fields outside the transport pseudo-header.
+func withIPHeaderByte(packet []byte, index int, value byte) []byte {
+	ip := packet[offset:]
+	ip[index] = value
+	if ip[0]>>4 == 4 {
+		clear(ip[10:12])
+		binary.BigEndian.PutUint16(ip[10:12], ^checksumRef(ip[:20], 0))
 	}
-	if ipFn != nil {
-		ipFn(ipFields)
-	}
-	ipv4H.Encode(ipFields)
-	tcpH := header.TCP(b[offset+20:])
-	tcpH.Encode(&header.TCPFields{
-		SrcPort:    srcIPPort.Port(),
-		DstPort:    dstIPPort.Port(),
-		SeqNum:     seq,
-		AckNum:     1,
-		DataOffset: 20,
-		Flags:      flags,
-		WindowSize: 3000,
-	})
-	ipv4H.SetChecksum(^ipv4H.CalculateChecksum())
-	pseudoCsum := header.PseudoHeaderChecksum(unix.IPPROTO_TCP, ipv4H.SourceAddress(), ipv4H.DestinationAddress(), uint16(20+segmentSize))
-	tcpH.SetChecksum(^tcpH.CalculateChecksum(pseudoCsum))
-	return b
-}
-
-func tcp4Packet(srcIPPort, dstIPPort netip.AddrPort, flags header.TCPFlags, segmentSize, seq uint32) []byte {
-	return tcp4PacketMutateIPFields(srcIPPort, dstIPPort, flags, segmentSize, seq, nil)
-}
-
-func tcp6PacketMutateIPFields(srcIPPort, dstIPPort netip.AddrPort, flags header.TCPFlags, segmentSize, seq uint32, ipFn func(*header.IPv6Fields)) []byte {
-	totalLen := 60 + segmentSize
-	b := make([]byte, offset+int(totalLen), 65535)
-	ipv6H := header.IPv6(b[offset:])
-	srcAs16 := srcIPPort.Addr().As16()
-	dstAs16 := dstIPPort.Addr().As16()
-	ipFields := &header.IPv6Fields{
-		SrcAddr:           tcpip.AddrFromSlice(srcAs16[:]),
-		DstAddr:           tcpip.AddrFromSlice(dstAs16[:]),
-		TransportProtocol: unix.IPPROTO_TCP,
-		HopLimit:          64,
-		PayloadLength:     uint16(segmentSize + 20),
-	}
-	if ipFn != nil {
-		ipFn(ipFields)
-	}
-	ipv6H.Encode(ipFields)
-	tcpH := header.TCP(b[offset+40:])
-	tcpH.Encode(&header.TCPFields{
-		SrcPort:    srcIPPort.Port(),
-		DstPort:    dstIPPort.Port(),
-		SeqNum:     seq,
-		AckNum:     1,
-		DataOffset: 20,
-		Flags:      flags,
-		WindowSize: 3000,
-	})
-	pseudoCsum := header.PseudoHeaderChecksum(unix.IPPROTO_TCP, ipv6H.SourceAddress(), ipv6H.DestinationAddress(), uint16(20+segmentSize))
-	tcpH.SetChecksum(^tcpH.CalculateChecksum(pseudoCsum))
-	return b
-}
-
-func tcp6Packet(srcIPPort, dstIPPort netip.AddrPort, flags header.TCPFlags, segmentSize, seq uint32) []byte {
-	return tcp6PacketMutateIPFields(srcIPPort, dstIPPort, flags, segmentSize, seq, nil)
+	return packet
 }
 
 func Test_handleVirtioRead(t *testing.T) {
@@ -184,7 +102,7 @@ func Test_handleVirtioRead(t *testing.T) {
 				csumStart:  20,
 				csumOffset: 16,
 			},
-			tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck|header.TCPFlagPsh, 200, 1),
+			tcpPacket(ip4PortA, ip4PortB, tcpFlagACK|tcpFlagPSH, 200, 1),
 			[]int{140, 140},
 			false,
 		},
@@ -198,7 +116,7 @@ func Test_handleVirtioRead(t *testing.T) {
 				csumStart:  40,
 				csumOffset: 16,
 			},
-			tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck|header.TCPFlagPsh, 200, 1),
+			tcpPacket(ip6PortA, ip6PortB, tcpFlagACK|tcpFlagPSH, 200, 1),
 			[]int{160, 160},
 			false,
 		},
@@ -212,7 +130,7 @@ func Test_handleVirtioRead(t *testing.T) {
 				csumStart:  20,
 				csumOffset: 6,
 			},
-			udp4Packet(ip4PortA, ip4PortB, 200),
+			udpPacket(ip4PortA, ip4PortB, 200),
 			[]int{128, 128},
 			false,
 		},
@@ -226,7 +144,7 @@ func Test_handleVirtioRead(t *testing.T) {
 				csumStart:  40,
 				csumOffset: 6,
 			},
-			udp6Packet(ip6PortA, ip6PortB, 200),
+			udpPacket(ip6PortA, ip6PortB, 200),
 			[]int{148, 148},
 			false,
 		},
@@ -234,8 +152,8 @@ func Test_handleVirtioRead(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out := make([][]byte, conn.IdealBatchSize)
-			sizes := make([]int, conn.IdealBatchSize)
+			out := make([][]byte, IdealBatchSize)
+			sizes := make([]int, IdealBatchSize)
 			for i := range out {
 				out[i] = make([]byte, 65535)
 			}
@@ -274,18 +192,18 @@ func flipUDP4Checksum(b []byte) []byte {
 }
 
 func Fuzz_handleGRO(f *testing.F) {
-	pkt0 := tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1)
-	pkt1 := tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101)
-	pkt2 := tcp4Packet(ip4PortA, ip4PortC, header.TCPFlagAck, 100, 201)
-	pkt3 := tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1)
-	pkt4 := tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 101)
-	pkt5 := tcp6Packet(ip6PortA, ip6PortC, header.TCPFlagAck, 100, 201)
-	pkt6 := udp4Packet(ip4PortA, ip4PortB, 100)
-	pkt7 := udp4Packet(ip4PortA, ip4PortB, 100)
-	pkt8 := udp4Packet(ip4PortA, ip4PortC, 100)
-	pkt9 := udp6Packet(ip6PortA, ip6PortB, 100)
-	pkt10 := udp6Packet(ip6PortA, ip6PortB, 100)
-	pkt11 := udp6Packet(ip6PortA, ip6PortC, 100)
+	pkt0 := tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1)
+	pkt1 := tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101)
+	pkt2 := tcpPacket(ip4PortA, ip4PortC, tcpFlagACK, 100, 201)
+	pkt3 := tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1)
+	pkt4 := tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 101)
+	pkt5 := tcpPacket(ip6PortA, ip6PortC, tcpFlagACK, 100, 201)
+	pkt6 := udpPacket(ip4PortA, ip4PortB, 100)
+	pkt7 := udpPacket(ip4PortA, ip4PortB, 100)
+	pkt8 := udpPacket(ip4PortA, ip4PortC, 100)
+	pkt9 := udpPacket(ip6PortA, ip6PortB, 100)
+	pkt10 := udpPacket(ip6PortA, ip6PortB, 100)
+	pkt11 := udpPacket(ip6PortA, ip6PortC, 100)
 	f.Add(pkt0, pkt1, pkt2, pkt3, pkt4, pkt5, pkt6, pkt7, pkt8, pkt9, pkt10, pkt11, true, offset)
 	f.Fuzz(func(t *testing.T, pkt0, pkt1, pkt2, pkt3, pkt4, pkt5, pkt6, pkt7, pkt8, pkt9, pkt10, pkt11 []byte, canUDPGRO bool, offset int) {
 		pkts := [][]byte{pkt0, pkt1, pkt2, pkt3, pkt4, pkt5, pkt6, pkt7, pkt8, pkt9, pkt10, pkt11}
@@ -319,17 +237,17 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"multiple protocols and flows",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),   // tcp4 flow 1
-				udp4Packet(ip4PortA, ip4PortB, 100),                         // udp4 flow 1
-				udp4Packet(ip4PortA, ip4PortC, 100),                         // udp4 flow 2
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101), // tcp4 flow 1
-				tcp4Packet(ip4PortA, ip4PortC, header.TCPFlagAck, 100, 201), // tcp4 flow 2
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1),   // tcp6 flow 1
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 101), // tcp6 flow 1
-				tcp6Packet(ip6PortA, ip6PortC, header.TCPFlagAck, 100, 201), // tcp6 flow 2
-				udp4Packet(ip4PortA, ip4PortB, 100),                         // udp4 flow 1
-				udp6Packet(ip6PortA, ip6PortB, 100),                         // udp6 flow 1
-				udp6Packet(ip6PortA, ip6PortB, 100),                         // udp6 flow 1
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),   // tcp4 flow 1
+				udpPacket(ip4PortA, ip4PortB, 100),                  // udp4 flow 1
+				udpPacket(ip4PortA, ip4PortC, 100),                  // udp4 flow 2
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), // tcp4 flow 1
+				tcpPacket(ip4PortA, ip4PortC, tcpFlagACK, 100, 201), // tcp4 flow 2
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1),   // tcp6 flow 1
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 101), // tcp6 flow 1
+				tcpPacket(ip6PortA, ip6PortC, tcpFlagACK, 100, 201), // tcp6 flow 2
+				udpPacket(ip4PortA, ip4PortB, 100),                  // udp4 flow 1
+				udpPacket(ip6PortA, ip6PortB, 100),                  // udp6 flow 1
+				udpPacket(ip6PortA, ip6PortB, 100),                  // udp6 flow 1
 			},
 			true,
 			[]int{0, 1, 2, 4, 5, 7, 9},
@@ -339,17 +257,17 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"multiple protocols and flows no UDP GRO",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),   // tcp4 flow 1
-				udp4Packet(ip4PortA, ip4PortB, 100),                         // udp4 flow 1
-				udp4Packet(ip4PortA, ip4PortC, 100),                         // udp4 flow 2
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101), // tcp4 flow 1
-				tcp4Packet(ip4PortA, ip4PortC, header.TCPFlagAck, 100, 201), // tcp4 flow 2
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1),   // tcp6 flow 1
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 101), // tcp6 flow 1
-				tcp6Packet(ip6PortA, ip6PortC, header.TCPFlagAck, 100, 201), // tcp6 flow 2
-				udp4Packet(ip4PortA, ip4PortB, 100),                         // udp4 flow 1
-				udp6Packet(ip6PortA, ip6PortB, 100),                         // udp6 flow 1
-				udp6Packet(ip6PortA, ip6PortB, 100),                         // udp6 flow 1
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),   // tcp4 flow 1
+				udpPacket(ip4PortA, ip4PortB, 100),                  // udp4 flow 1
+				udpPacket(ip4PortA, ip4PortC, 100),                  // udp4 flow 2
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), // tcp4 flow 1
+				tcpPacket(ip4PortA, ip4PortC, tcpFlagACK, 100, 201), // tcp4 flow 2
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1),   // tcp6 flow 1
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 101), // tcp6 flow 1
+				tcpPacket(ip6PortA, ip6PortC, tcpFlagACK, 100, 201), // tcp6 flow 2
+				udpPacket(ip4PortA, ip4PortB, 100),                  // udp4 flow 1
+				udpPacket(ip6PortA, ip6PortB, 100),                  // udp6 flow 1
+				udpPacket(ip6PortA, ip6PortB, 100),                  // udp6 flow 1
 			},
 			false,
 			[]int{0, 1, 2, 4, 5, 7, 8, 9, 10},
@@ -359,14 +277,14 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"PSH interleaved",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),                     // v4 flow 1
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck|header.TCPFlagPsh, 100, 101), // v4 flow 1
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 201),                   // v4 flow 1
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 301),                   // v4 flow 1
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1),                     // v6 flow 1
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck|header.TCPFlagPsh, 100, 101), // v6 flow 1
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 201),                   // v6 flow 1
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 301),                   // v6 flow 1
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),              // v4 flow 1
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK|tcpFlagPSH, 100, 101), // v4 flow 1
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 201),            // v4 flow 1
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 301),            // v4 flow 1
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1),              // v6 flow 1
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK|tcpFlagPSH, 100, 101), // v6 flow 1
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 201),            // v6 flow 1
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 301),            // v6 flow 1
 			},
 			true,
 			[]int{0, 2, 4, 6},
@@ -376,12 +294,12 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"coalesceItemInvalidCSum",
 			[][]byte{
-				flipTCP4Checksum(tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1)), // v4 flow 1 seq 1 len 100
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101),                 // v4 flow 1 seq 101 len 100
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 201),                 // v4 flow 1 seq 201 len 100
-				flipUDP4Checksum(udp4Packet(ip4PortA, ip4PortB, 100)),
-				udp4Packet(ip4PortA, ip4PortB, 100),
-				udp4Packet(ip4PortA, ip4PortB, 100),
+				flipTCP4Checksum(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1)), // v4 flow 1 seq 1 len 100
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101),                 // v4 flow 1 seq 101 len 100
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 201),                 // v4 flow 1 seq 201 len 100
+				flipUDP4Checksum(udpPacket(ip4PortA, ip4PortB, 100)),
+				udpPacket(ip4PortA, ip4PortB, 100),
+				udpPacket(ip4PortA, ip4PortB, 100),
 			},
 			true,
 			[]int{0, 1, 3, 4},
@@ -391,9 +309,9 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"out of order",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101), // v4 flow 1 seq 101 len 100
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),   // v4 flow 1 seq 1 len 100
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 201), // v4 flow 1 seq 201 len 100
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), // v4 flow 1 seq 101 len 100
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),   // v4 flow 1 seq 1 len 100
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 201), // v4 flow 1 seq 201 len 100
 			},
 			true,
 			[]int{0},
@@ -403,14 +321,10 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"unequal TTL",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),
-				tcp4PacketMutateIPFields(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101, func(fields *header.IPv4Fields) {
-					fields.TTL++
-				}),
-				udp4Packet(ip4PortA, ip4PortB, 100),
-				udp4PacketMutateIPFields(ip4PortA, ip4PortB, 100, func(fields *header.IPv4Fields) {
-					fields.TTL++
-				}),
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),
+				withIPHeaderByte(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), 8, 65), // TTL
+				udpPacket(ip4PortA, ip4PortB, 100),
+				withIPHeaderByte(udpPacket(ip4PortA, ip4PortB, 100), 8, 65), // TTL
 			},
 			true,
 			[]int{0, 1, 2, 3},
@@ -420,14 +334,10 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"unequal ToS",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),
-				tcp4PacketMutateIPFields(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101, func(fields *header.IPv4Fields) {
-					fields.TOS++
-				}),
-				udp4Packet(ip4PortA, ip4PortB, 100),
-				udp4PacketMutateIPFields(ip4PortA, ip4PortB, 100, func(fields *header.IPv4Fields) {
-					fields.TOS++
-				}),
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),
+				withIPHeaderByte(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), 1, 1), // ToS
+				udpPacket(ip4PortA, ip4PortB, 100),
+				withIPHeaderByte(udpPacket(ip4PortA, ip4PortB, 100), 1, 1), // ToS
 			},
 			true,
 			[]int{0, 1, 2, 3},
@@ -437,14 +347,10 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"unequal flags more fragments set",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),
-				tcp4PacketMutateIPFields(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101, func(fields *header.IPv4Fields) {
-					fields.Flags = 1
-				}),
-				udp4Packet(ip4PortA, ip4PortB, 100),
-				udp4PacketMutateIPFields(ip4PortA, ip4PortB, 100, func(fields *header.IPv4Fields) {
-					fields.Flags = 1
-				}),
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),
+				withIPHeaderByte(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), 6, 0x20), // more fragments
+				udpPacket(ip4PortA, ip4PortB, 100),
+				withIPHeaderByte(udpPacket(ip4PortA, ip4PortB, 100), 6, 0x20), // more fragments
 			},
 			true,
 			[]int{0, 1, 2, 3},
@@ -454,14 +360,10 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"unequal flags DF set",
 			[][]byte{
-				tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1),
-				tcp4PacketMutateIPFields(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101, func(fields *header.IPv4Fields) {
-					fields.Flags = 2
-				}),
-				udp4Packet(ip4PortA, ip4PortB, 100),
-				udp4PacketMutateIPFields(ip4PortA, ip4PortB, 100, func(fields *header.IPv4Fields) {
-					fields.Flags = 2
-				}),
+				tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1),
+				withIPHeaderByte(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101), 6, 0x40), // don’t fragment
+				udpPacket(ip4PortA, ip4PortB, 100),
+				withIPHeaderByte(udpPacket(ip4PortA, ip4PortB, 100), 6, 0x40), // don’t fragment
 			},
 			true,
 			[]int{0, 1, 2, 3},
@@ -471,14 +373,10 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"ipv6 unequal hop limit",
 			[][]byte{
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1),
-				tcp6PacketMutateIPFields(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 101, func(fields *header.IPv6Fields) {
-					fields.HopLimit++
-				}),
-				udp6Packet(ip6PortA, ip6PortB, 100),
-				udp6PacketMutateIPFields(ip6PortA, ip6PortB, 100, func(fields *header.IPv6Fields) {
-					fields.HopLimit++
-				}),
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1),
+				withIPHeaderByte(tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 101), 7, 65), // hop limit
+				udpPacket(ip6PortA, ip6PortB, 100),
+				withIPHeaderByte(udpPacket(ip6PortA, ip6PortB, 100), 7, 65), // hop limit
 			},
 			true,
 			[]int{0, 1, 2, 3},
@@ -488,14 +386,10 @@ func Test_handleGRO(t *testing.T) {
 		{
 			"ipv6 unequal traffic class",
 			[][]byte{
-				tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1),
-				tcp6PacketMutateIPFields(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 101, func(fields *header.IPv6Fields) {
-					fields.TrafficClass++
-				}),
-				udp6Packet(ip6PortA, ip6PortB, 100),
-				udp6PacketMutateIPFields(ip6PortA, ip6PortB, 100, func(fields *header.IPv6Fields) {
-					fields.TrafficClass++
-				}),
+				tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1),
+				withIPHeaderByte(tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 101), 1, 0x10), // traffic class 1
+				udpPacket(ip6PortA, ip6PortB, 100),
+				withIPHeaderByte(udpPacket(ip6PortA, ip6PortB, 100), 1, 0x10), // traffic class 1
 			},
 			true,
 			[]int{0, 1, 2, 3},
@@ -530,7 +424,7 @@ func Test_handleGRO(t *testing.T) {
 }
 
 func Test_packetIsGROCandidate(t *testing.T) {
-	tcp4 := tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1)[virtioNetHdrLen:]
+	tcp4 := tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1)[virtioNetHdrLen:]
 	tcp4TooShort := tcp4[:39]
 	ip4InvalidHeaderLen := make([]byte, len(tcp4))
 	copy(ip4InvalidHeaderLen, tcp4)
@@ -539,16 +433,16 @@ func Test_packetIsGROCandidate(t *testing.T) {
 	copy(ip4InvalidProtocol, tcp4)
 	ip4InvalidProtocol[9] = unix.IPPROTO_GRE
 
-	tcp6 := tcp6Packet(ip6PortA, ip6PortB, header.TCPFlagAck, 100, 1)[virtioNetHdrLen:]
+	tcp6 := tcpPacket(ip6PortA, ip6PortB, tcpFlagACK, 100, 1)[virtioNetHdrLen:]
 	tcp6TooShort := tcp6[:59]
 	ip6InvalidProtocol := make([]byte, len(tcp6))
 	copy(ip6InvalidProtocol, tcp6)
 	ip6InvalidProtocol[6] = unix.IPPROTO_GRE
 
-	udp4 := udp4Packet(ip4PortA, ip4PortB, 100)[virtioNetHdrLen:]
+	udp4 := udpPacket(ip4PortA, ip4PortB, 100)[virtioNetHdrLen:]
 	udp4TooShort := udp4[:27]
 
-	udp6 := udp6Packet(ip6PortA, ip6PortB, 100)[virtioNetHdrLen:]
+	udp6 := udpPacket(ip6PortA, ip6PortB, 100)[virtioNetHdrLen:]
 	udp6TooShort := udp6[:47]
 
 	tests := []struct {
@@ -652,9 +546,9 @@ func Test_packetIsGROCandidate(t *testing.T) {
 }
 
 func Test_udpPacketsCanCoalesce(t *testing.T) {
-	udp4a := udp4Packet(ip4PortA, ip4PortB, 100)
-	udp4b := udp4Packet(ip4PortA, ip4PortB, 100)
-	udp4c := udp4Packet(ip4PortA, ip4PortB, 110)
+	udp4a := udpPacket(ip4PortA, ip4PortB, 100)
+	udp4b := udpPacket(ip4PortA, ip4PortB, 100)
+	udp4c := udpPacket(ip4PortA, ip4PortB, 110)
 
 	type args struct {
 		pkt        []byte
@@ -753,9 +647,9 @@ func Test_udpPacketsCanCoalesce(t *testing.T) {
 
 func Test_handleGRO_invalidItemCsumClearsVirtioNetHdr(t *testing.T) {
 	pkts := [][]byte{
-		flipTCP4Checksum(tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 1)),
-		tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 101),
-		tcp4Packet(ip4PortA, ip4PortB, header.TCPFlagAck, 100, 201),
+		flipTCP4Checksum(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 1)),
+		tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 101),
+		tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 100, 201),
 	}
 	// Poison the virtioNetHdr region of pkts[0] so a missing clear() is detectable.
 	for i := 0; i < virtioNetHdrLen; i++ {

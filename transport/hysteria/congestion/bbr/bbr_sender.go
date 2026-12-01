@@ -17,7 +17,7 @@ import (
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/common"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion/common"
 )
 
 // BbrSender implements BBR congestion control algorithm.  BBR aims to estimate

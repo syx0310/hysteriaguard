@@ -20,11 +20,11 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/qlogwriter"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
-	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 const (
@@ -62,9 +62,7 @@ type Options struct {
 	EventBuffer   int
 	Clock         func() time.Time
 	Rand          io.Reader
-	// QUICTracer must return a trace that declares qlog.EventSchema support.
-	// Reno observation ignores incompatible traces instead of sending them
-	// QUIC recovery events from a schema they don't implement.
+	// QUICTracer overrides file tracing when supplied.
 	QUICTracer      func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace
 	Logger          *slog.Logger
 	ReprobeInterval time.Duration
@@ -621,11 +619,7 @@ func (m *Manager) Start(parent context.Context, device transport.DeviceConfig) e
 		if err != nil {
 			return err
 		}
-		if err := pool.SetReceiveBufferBudget(maximumAggregateSessionInboundQueueBytes); err != nil {
-			return fmt.Errorf("configure receive buffer budget: %w", err)
-		}
 		m.receivePool = pool
-		m.metrics.bindReceivePool(pool)
 	} else if pool.MaxPacketSize() != device.MaxInnerPacketSize {
 		return fmt.Errorf("%w: MaxInnerPacketSize changed across manager runs", ErrInvalidManagerConfig)
 	}
@@ -688,7 +682,7 @@ func (m *Manager) sessionLimits(spec *runtimeConfig, device transport.DeviceConf
 		maxPacket = session.AbsoluteMaxPacketBytes
 	}
 	limits.MaxPacketBytes = maxPacket
-	limits.MaxDatagramBytes = maxPacket + 16 // Context ID, FEC header, and pinned-fork probe margin.
+	limits.MaxDatagramBytes = maxPacket + 16 // Context ID, FEC header, and probe margin.
 	if limits.MaxDatagramBytes > session.AbsoluteMaxDatagramBytes {
 		limits.MaxDatagramBytes = session.AbsoluteMaxDatagramBytes
 	}

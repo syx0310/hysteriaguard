@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/transporttest"
-	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/tuntest"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/transporttest"
+	"github.com/syx0310/hysteriaguard/tun"
+	"github.com/syx0310/hysteriaguard/tun/tuntest"
 )
 
 type rawTestTUN struct {

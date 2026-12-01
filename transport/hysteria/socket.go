@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net"
 
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 var ErrSocketOptionUnsupported = errors.New("hysteriaguard socket option is unsupported on this platform")

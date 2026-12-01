@@ -13,7 +13,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
-	"golang.zx2c4.com/wireguard/conn"
 )
 
 const tcpFlagsOffset = 13
@@ -73,11 +72,11 @@ type tcpGROTable struct {
 
 func newTCPGROTable() *tcpGROTable {
 	t := &tcpGROTable{
-		itemsByFlow: make(map[tcpFlowKey][]tcpGROItem, conn.IdealBatchSize),
-		itemsPool:   make([][]tcpGROItem, conn.IdealBatchSize),
+		itemsByFlow: make(map[tcpFlowKey][]tcpGROItem, IdealBatchSize),
+		itemsPool:   make([][]tcpGROItem, IdealBatchSize),
 	}
 	for i := range t.itemsPool {
-		t.itemsPool[i] = make([]tcpGROItem, 0, conn.IdealBatchSize)
+		t.itemsPool[i] = make([]tcpGROItem, 0, IdealBatchSize)
 	}
 	return t
 }
@@ -181,11 +180,11 @@ type udpGROTable struct {
 
 func newUDPGROTable() *udpGROTable {
 	u := &udpGROTable{
-		itemsByFlow: make(map[udpFlowKey][]udpGROItem, conn.IdealBatchSize),
-		itemsPool:   make([][]udpGROItem, conn.IdealBatchSize),
+		itemsByFlow: make(map[udpFlowKey][]udpGROItem, IdealBatchSize),
+		itemsPool:   make([][]udpGROItem, IdealBatchSize),
 	}
 	for i := range u.itemsPool {
-		u.itemsPool[i] = make([]udpGROItem, 0, conn.IdealBatchSize)
+		u.itemsPool[i] = make([]udpGROItem, 0, IdealBatchSize)
 	}
 	return u
 }

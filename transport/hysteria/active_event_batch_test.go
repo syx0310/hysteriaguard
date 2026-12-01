@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 func newActiveEventBatchFixture(t testing.TB, batchSize int, eventBuffer int) (*activeSession, *transport.PacketQueue, context.CancelFunc) {

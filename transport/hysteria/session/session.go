@@ -13,30 +13,23 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/fec"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/fec"
 )
 
 const requestCanceledCode = quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
-
-const (
-	nativeDatagramBatchSize = 32
-	// This retains a typical 32 x ~1200-byte batch while bounding the
-	// theoretical backing storage across 4096 sessions to 256 MiB.
-	nativeBatchRetainedWireBytes = 64 << 10
-)
 
 // probeContextID is deliberately not exported or registered. Peers discard
 // these datagrams instead of forwarding their padding as IP packets.
 const probeContextID byte = 1
 
 const (
-	// The fork derives DatagramTooLargeError from outer MTU minus these 37
+	// quic-go estimates the packet payload from the outer MTU minus these 37
 	// bytes: one short-header type byte, a maximum 20-byte CID, and a 16-byte
 	// authentication tag.
-	forkShortHeaderEstimateOverhead = 37
+	shortHeaderEstimateOverhead = 37
 	// That estimate omits a maximum four-byte packet number and the three-byte
-	// DATAGRAM frame header used at normal path MTUs. Until the fork exposes a
+	// DATAGRAM frame header used at normal path MTUs. Until quic-go exposes a
 	// packer-confirmed payload limit, keep this margin so a successful probe
 	// can't sit at the known silent-drop boundary.
 	probePackerSafetyMargin = 7
@@ -54,20 +47,6 @@ type sessionStream interface {
 	StreamID() quic.StreamID
 	SendDatagram([]byte) error
 	ReceiveDatagram(context.Context) ([]byte, error)
-}
-
-// nativeBatchDatagramStream is implemented by the pinned QUIC fork. Keeping it
-// optional lets Session retain compatibility with the upstream single-message
-// interface. Implementations must honor ctx and copy accepted send payloads
-// before the call returns.
-type nativeBatchDatagramStream interface {
-	SendDatagramsBatch(context.Context, [][]byte) (int, error)
-	ReceiveDatagramsBatch(context.Context, [][]byte) (int, error)
-}
-
-type nativeBatchWireBuffer struct {
-	data     []byte
-	payloads [nativeDatagramBatchSize][]byte
 }
 
 // StreamInfo is stable transport information used by congestion and PMTU
@@ -109,10 +88,7 @@ type Session struct {
 	recvDatagram    chan struct{}
 	sendCapsule     chan struct{}
 	recvCapsule     chan struct{}
-	wireBuffers     sync.Pool
-	batchBuffers    sync.Pool
-	recvBatches     sync.Pool
-	ownedBatch      [nativeDatagramBatchSize]http3.OwnedDatagram
+	sendBuffer      []byte // framing scratch protected by sendDatagram
 	receiveCounters connectIPReceiveCounters
 	fecReceive      atomic.Pointer[fecReceiveConfig]
 	fecPending      [][]byte
@@ -155,16 +131,6 @@ func newSession(conn *quic.Conn, stream sessionStream, limits Limits, peerID con
 		recvCapsule:  make(chan struct{}, 1),
 		done:         make(chan struct{}),
 		onClose:      onClose,
-	}
-	s.wireBuffers.New = func() any {
-		buffer := make([]byte, 0, limits.MaxDatagramBytes)
-		return &buffer
-	}
-	s.batchBuffers.New = func() any {
-		return &nativeBatchWireBuffer{}
-	}
-	s.recvBatches.New = func() any {
-		return new([nativeDatagramBatchSize][]byte)
 	}
 	s.sendDatagram <- struct{}{}
 	s.recvDatagram <- struct{}{}
@@ -240,311 +206,75 @@ func (s *Session) SendPacket(ctx context.Context, packet []byte) error {
 // SendExtensionDatagrams sends pre-framed RFC 9484 CONNECT-IP extension
 // datagrams (each already beginning with its Context ID varint, e.g. FEC data,
 // parity, or feedback) over the HTTP/3 datagram stream.
-func (s *Session) SendExtensionDatagrams(ctx context.Context, datagrams [][]byte) (sent int, resultErr error) {
-	if ctx == nil {
-		return 0, fmt.Errorf("send extension datagrams: nil context")
-	}
-	if len(datagrams) == 0 {
-		return 0, nil
-	}
-	batchStream, nativeBatch := s.stream.(nativeBatchDatagramStream)
-	if err := s.acquire(ctx, s.sendDatagram); err != nil {
-		if nativeBatch {
-			if cause := context.Cause(ctx); cause != nil {
-				return 0, cause
-			}
-		}
-		return 0, err
-	}
-	defer s.release(s.sendDatagram)
-	if err := s.checkOpen(); err != nil {
-		return 0, err
-	}
-	if nativeBatch {
-		for chunkStart := 0; chunkStart < len(datagrams); {
-			chunkEnd := min(chunkStart+nativeDatagramBatchSize, len(datagrams))
-			validEnd := chunkStart
-			var validationErr error
-			for ; validEnd < chunkEnd; validEnd++ {
-				dg := datagrams[validEnd]
-				if len(dg) == 0 {
-					validationErr = outboundPacketValidationError(validEnd, fmt.Errorf("%w: empty extension datagram", connectip.ErrMalformed))
-					break
-				}
-				if len(dg) > s.limits.MaxDatagramBytes {
-					err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(dg), s.limits.MaxDatagramBytes)
-					validationErr = outboundPacketValidationError(validEnd, err)
-					break
-				}
-			}
-			validCount := validEnd - chunkStart
-			if validCount == 0 {
-				if cause := context.Cause(ctx); cause != nil {
-					s.finish(cause)
-					return sent, cause
-				}
-				if s.closed.Load() {
-					return sent, s.checkOpen()
-				}
-				return sent, validationErr
-			}
-			accepted, err := batchStream.SendDatagramsBatch(ctx, datagrams[chunkStart:validEnd])
-			if accepted < 0 || accepted > validCount {
-				return sent, fmt.Errorf("send extension datagrams: native batch accepted %d of %d", accepted, validCount)
-			}
-			sent += accepted
-			if cause := context.Cause(ctx); cause != nil {
-				s.finish(cause)
-				return sent, cause
-			}
-			if s.closed.Load() {
-				return sent, s.checkOpen()
-			}
-			if err != nil {
-				return sent, fmt.Errorf("send extension datagram %d: %w", sent, err)
-			}
-			if accepted != validCount {
-				return sent, fmt.Errorf("send extension datagram %d: %w", sent, io.ErrShortWrite)
-			}
-			if validationErr != nil {
-				return sent, validationErr
-			}
-			chunkStart = validEnd
-		}
-		return sent, nil
-	}
-	var stopCancellation func() bool
-	if ctx.Done() != nil {
-		stopCancellation = context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
-		defer func() {
-			if !stopCancellation() {
-				s.finish(ctx.Err())
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				s.finish(ctxErr)
-				resultErr = ctxErr
-			} else if s.closed.Load() {
-				resultErr = s.checkOpen()
-			}
-		}()
-	}
-	for index, dg := range datagrams {
-		if len(dg) == 0 {
-			return index, outboundPacketValidationError(index, fmt.Errorf("%w: empty extension datagram", connectip.ErrMalformed))
-		}
-		if len(dg) > s.limits.MaxDatagramBytes {
-			err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(dg), s.limits.MaxDatagramBytes)
-			return index, outboundPacketValidationError(index, err)
-		}
-		if err := s.stream.SendDatagram(dg); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				s.finish(ctxErr)
-				return sent, ctxErr
-			}
-			if s.closed.Load() {
-				return sent, s.checkOpen()
-			}
-			return index, fmt.Errorf("send extension datagram %d: %w", index, err)
-		}
-		sent = index + 1
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			s.finish(ctxErr)
-			return sent, ctxErr
-		}
-		if s.closed.Load() {
-			return sent, s.checkOpen()
-		}
-	}
-	return sent, nil
+func (s *Session) SendExtensionDatagrams(ctx context.Context, datagrams [][]byte) (int, error) {
+	return s.sendDatagrams(ctx, datagrams, false)
 }
 
 // SendPackets validates and submits packets in order while acquiring the
 // datagram send gate only once. The returned count is the number of packets
 // accepted by the underlying HTTP/3 stream before the first error.
-func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (sent int, resultErr error) {
+func (s *Session) SendPackets(ctx context.Context, packets [][]byte) (int, error) {
+	return s.sendDatagrams(ctx, packets, true)
+}
+
+func (s *Session) sendDatagrams(ctx context.Context, payloads [][]byte, frameIP bool) (sent int, resultErr error) {
 	if ctx == nil {
-		return 0, fmt.Errorf("send packets: nil context")
+		return 0, fmt.Errorf("send datagrams: nil context")
 	}
-	if len(packets) == 0 {
+	if len(payloads) == 0 {
 		return 0, nil
 	}
-	batchStream, nativeBatch := s.stream.(nativeBatchDatagramStream)
 	if err := s.acquire(ctx, s.sendDatagram); err != nil {
-		if nativeBatch {
-			if cause := context.Cause(ctx); cause != nil {
-				return 0, cause
-			}
-		}
 		return 0, err
 	}
 	defer s.release(s.sendDatagram)
-	if err := s.checkOpen(); err != nil {
-		return 0, err
-	}
-	if nativeBatch {
-		return s.sendPacketsNativeLocked(ctx, batchStream, packets)
-	}
-	buffer := s.wireBuffers.Get().(*[]byte)
-	wire := (*buffer)[:0]
-	defer func() {
-		*buffer = wire[:0]
-		s.wireBuffers.Put(buffer)
-	}()
-	var stopCancellation func() bool
 	if ctx.Done() != nil {
-		stopCancellation = context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
+		// A full QUIC send queue can block. Closing the connection releases it.
+		stop := context.AfterFunc(ctx, func() { s.finish(context.Cause(ctx)) })
 		defer func() {
-			if !stopCancellation() {
-				// sync.Once waits for an already-running finish callback.
-				s.finish(ctx.Err())
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				s.finish(ctxErr)
-				resultErr = ctxErr
-			} else if s.closed.Load() {
-				resultErr = s.checkOpen()
+			if !stop() || ctx.Err() != nil {
+				resultErr = context.Cause(ctx)
+				s.finish(resultErr)
 			}
 		}()
 	}
-	for index, packet := range packets {
-		if _, err := connectip.ParseIPPacket(packet, connectip.IPParseLimits{
-			MaxPacketBytes:      s.limits.MaxPacketBytes,
-			MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
-		}); err != nil {
-			return index, outboundPacketValidationError(index, err)
-		}
-		var err error
-		wire, err = connectip.AppendIPDatagram(wire[:0], packet, s.limits.MaxPacketBytes)
-		if err != nil {
-			return index, outboundPacketValidationError(index, err)
-		}
-		if len(wire) > s.limits.MaxDatagramBytes {
-			err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(wire), s.limits.MaxDatagramBytes)
-			return index, outboundPacketValidationError(index, err)
-		}
-		if err := s.stream.SendDatagram(wire); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				s.finish(ctxErr)
-				return sent, ctxErr
-			}
-			if s.closed.Load() {
-				return sent, s.checkOpen()
-			}
-			return index, fmt.Errorf("send packet %d: %w", index, err)
-		}
-		sent = index + 1
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			s.finish(ctxErr)
-			return sent, ctxErr
-		}
-		if s.closed.Load() {
-			return sent, s.checkOpen()
-		}
-	}
-	return sent, nil
-}
-
-func (s *Session) sendPacketsNativeLocked(ctx context.Context, stream nativeBatchDatagramStream, packets [][]byte) (int, error) {
-	sent := 0
-	buffer := s.batchBuffers.Get().(*nativeBatchWireBuffer)
-	defer s.releaseNativeBatchWireBuffer(buffer)
 
 	parseLimits := connectip.IPParseLimits{
 		MaxPacketBytes:      s.limits.MaxPacketBytes,
 		MaxExtensionHeaders: s.limits.MaxIPv6ExtensionHeaders,
 	}
-	for chunkStart := 0; chunkStart < len(packets); {
-		chunkEnd := chunkStart + nativeDatagramBatchSize
-		if chunkEnd > len(packets) {
-			chunkEnd = len(packets)
+	for index, payload := range payloads {
+		if err := s.checkOpen(); err != nil {
+			return index, err
 		}
-
-		validEnd := chunkStart
-		totalWireBytes := 0
-		var validationErr error
-		for ; validEnd < chunkEnd; validEnd++ {
-			packet := packets[validEnd]
-			if _, err := connectip.ParseIPPacket(packet, parseLimits); err != nil {
-				validationErr = outboundPacketValidationError(validEnd, err)
-				break
-			}
-			wireBytes := len(packet) + 1 // Context ID 0 is a canonical one-byte varint.
-			if wireBytes > s.limits.MaxDatagramBytes {
-				err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, wireBytes, s.limits.MaxDatagramBytes)
-				validationErr = outboundPacketValidationError(validEnd, err)
-				break
-			}
-			totalWireBytes += wireBytes
+		if ctx.Err() != nil {
+			return index, context.Cause(ctx)
 		}
-		validCount := validEnd - chunkStart
-		if validCount == 0 {
-			if cause := context.Cause(ctx); cause != nil {
-				s.finish(cause)
-				return sent, cause
+		if frameIP {
+			if _, err := connectip.ParseIPPacket(payload, parseLimits); err != nil {
+				return index, outboundPacketValidationError(index, err)
 			}
+			wire, err := connectip.AppendIPDatagram(s.sendBuffer[:0], payload, s.limits.MaxPacketBytes)
+			if err != nil {
+				return index, outboundPacketValidationError(index, err)
+			}
+			s.sendBuffer = wire
+			payload = wire
+		} else if len(payload) == 0 {
+			return index, outboundPacketValidationError(index, fmt.Errorf("%w: empty extension datagram", connectip.ErrMalformed))
+		}
+		if len(payload) > s.limits.MaxDatagramBytes {
+			err := fmt.Errorf("%w: datagram is %d bytes, limit is %d", connectip.ErrLimitExceeded, len(payload), s.limits.MaxDatagramBytes)
+			return index, outboundPacketValidationError(index, err)
+		}
+		if err := s.stream.SendDatagram(payload); err != nil {
 			if s.closed.Load() {
-				return sent, s.checkOpen()
+				return index, s.checkOpen()
 			}
-			return sent, validationErr
+			return index, fmt.Errorf("send datagram %d: %w", index, err)
 		}
-
-		if cap(buffer.data) < totalWireBytes {
-			buffer.data = make([]byte, 0, totalWireBytes)
-		} else {
-			buffer.data = buffer.data[:0]
-		}
-		for batchIndex, packet := range packets[chunkStart:validEnd] {
-			wireStart := len(buffer.data)
-			buffer.data = append(buffer.data, byte(connectip.IPContextID))
-			buffer.data = append(buffer.data, packet...)
-			wireEnd := len(buffer.data)
-			buffer.payloads[batchIndex] = buffer.data[wireStart:wireEnd:wireEnd]
-		}
-
-		accepted, err := stream.SendDatagramsBatch(ctx, buffer.payloads[:validCount])
-		for index := range validCount {
-			buffer.payloads[index] = nil
-		}
-		if accepted < 0 || accepted > validCount {
-			return sent, fmt.Errorf("send packets: native batch accepted %d of %d packets", accepted, validCount)
-		}
-		sent += accepted
-		if cause := context.Cause(ctx); cause != nil {
-			s.finish(cause)
-			return sent, cause
-		}
-		if s.closed.Load() {
-			return sent, s.checkOpen()
-		}
-		if err != nil {
-			return sent, fmt.Errorf("send packet %d: %w", sent, err)
-		}
-		if accepted != validCount {
-			return sent, fmt.Errorf("send packet %d: %w", sent, io.ErrShortWrite)
-		}
-		if validationErr != nil {
-			return sent, validationErr
-		}
-		chunkStart = validEnd
 	}
-	return sent, nil
-}
-
-func (s *Session) releaseNativeBatchWireBuffer(buffer *nativeBatchWireBuffer) {
-	resetNativeBatchWireBuffer(buffer)
-	s.batchBuffers.Put(buffer)
-}
-
-func resetNativeBatchWireBuffer(buffer *nativeBatchWireBuffer) {
-	for index := range buffer.payloads {
-		buffer.payloads[index] = nil
-	}
-	if cap(buffer.data) <= nativeBatchRetainedWireBytes {
-		buffer.data = buffer.data[:0]
-	} else {
-		// A legal jumbo batch can approach 2 MiB. Don't retain it per session.
-		buffer.data = nil
-	}
+	return len(payloads), s.checkOpen()
 }
 
 func outboundPacketValidationError(index int, err error) error {
@@ -576,7 +306,7 @@ func (s *Session) ProbeDatagram(ctx context.Context, totalPayloadBytes int) erro
 // adds its fixed one-byte probe Context ID and a packer safety margin, and
 // HTTP/3 adds the Quarter Stream ID. The safety padding makes a nil return prove
 // that an ordinary Context ID 0 packet of innerBytes has enough room even if
-// the probe itself reaches the fork's known silent-drop boundary.
+// the probe itself reaches the packer's size boundary.
 func (s *Session) ProbeInnerPacketSize(ctx context.Context, innerBytes int) error {
 	if ctx == nil {
 		return fmt.Errorf("probe inner packet size: nil context")
@@ -639,21 +369,20 @@ func (s *Session) TransportInnerCeiling(sizeError *quic.DatagramTooLargeError) i
 	return ceiling - 1 - probePackerSafetyMargin
 }
 
-// ProbeOuterPacketCeiling converts the fork's conservative QUIC DATAGRAM
-// payload estimate back to its current outer packet-size estimate. This relies
-// on the pinned fork's 37-byte formula and is not a delivery acknowledgement.
-// Congestion controllers consume this outer estimate, not an inner size.
+// ProbeOuterPacketCeiling adds back quic-go's short-header estimate. SendDatagram
+// reports the smaller of that payload limit and the peer's DATAGRAM frame
+// limit, so a peer-imposed cap can yield an estimate below the path MTU.
 func (s *Session) ProbeOuterPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
 	if sizeError == nil || sizeError.MaxDatagramPayloadSize <= 0 {
 		return 0
 	}
-	return int(sizeError.MaxDatagramPayloadSize) + forkShortHeaderEstimateOverhead
+	return int(sizeError.MaxDatagramPayloadSize) + shortHeaderEstimateOverhead
 }
 
-// CurrentDatagramSizeError asks the pinned fork for its current QUIC DATAGRAM
+// CurrentDatagramSizeError asks the QUIC transport for its current QUIC DATAGRAM
 // payload estimate without coupling the query to the configured inner-packet
 // allocation bound. The deliberately oversized static buffer is never queued
-// by the pinned fork; a nil error is treated as an incompatible fork behavior.
+// by the QUIC transport; a nil error is treated as an invalid estimate.
 func (s *Session) CurrentDatagramSizeError() (*quic.DatagramTooLargeError, error) {
 	if err := s.checkOpen(); err != nil {
 		return nil, err
@@ -674,7 +403,7 @@ func (s *Session) CurrentDatagramSizeError() (*quic.DatagramTooLargeError, error
 
 // ProbeInnerPacketCeiling returns the largest innerBytes value implied by a
 // QUIC DATAGRAM size error, after removing Quarter Stream ID, probe Context ID,
-// and the fork packer's omitted packet-number and DATAGRAM-frame overhead.
+// and quic-go's omitted packet-number and DATAGRAM-frame overhead.
 func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
 	ceiling := s.ProbePayloadCeiling(sizeError)
 	if ceiling <= 1+probePackerSafetyMargin {
@@ -691,7 +420,7 @@ func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError)
 }
 
 func (s *Session) ReceivePacket(ctx context.Context) ([]byte, error) {
-	packet, err := s.receivePacket(ctx)
+	packet, err := s.ReceivePacketBorrowed(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -702,15 +431,14 @@ func (s *Session) ReceivePacket(ctx context.Context) ([]byte, error) {
 // additional copy. The caller must copy or consume it before making another
 // receive call and must not retain or modify it.
 func (s *Session) ReceivePacketBorrowed(ctx context.Context) ([]byte, error) {
-	return s.receivePacket(ctx)
+	var packets [1][]byte
+	_, err := s.ReceivePacketsBorrowedBatch(ctx, packets[:])
+	return packets[0], err
 }
 
-// ReceivePacketsBorrowedBatch waits for at least one known CONNECT-IP packet
-// and returns up to 32 currently queued packets. Returned packet buffers are
-// owned by the transport and must be consumed or copied before another receive
-// call. Unknown Context IDs are discarded and compacted out of dst. Streams
-// without the optional native interface return one packet without performing
-// an additional potentially blocking receive.
+// ReceivePacketsBorrowedBatch waits for a deliverable packet. A single FEC
+// datagram can also produce recovered packets. Consume or copy the returned
+// buffers before the next receive call.
 func (s *Session) ReceivePacketsBorrowedBatch(ctx context.Context, dst [][]byte) (int, error) {
 	if ctx == nil {
 		return 0, fmt.Errorf("receive packets: nil context")
@@ -718,120 +446,10 @@ func (s *Session) ReceivePacketsBorrowedBatch(ctx context.Context, dst [][]byte)
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	batchStream, nativeBatch := s.stream.(nativeBatchDatagramStream)
 	if err := s.acquire(ctx, s.recvDatagram); err != nil {
-		if nativeBatch {
-			if cause := context.Cause(ctx); cause != nil {
-				return 0, cause
-			}
-		}
 		return 0, err
 	}
 	defer s.release(s.recvDatagram)
-	if err := s.checkOpen(); err != nil {
-		return 0, err
-	}
-	if len(s.fecPending) > 0 {
-		n := copy(dst, s.fecPending)
-		clear(s.fecPending[:n])
-		s.fecPending = s.fecPending[n:]
-		if len(s.fecPending) == 0 {
-			s.fecPending = nil
-		}
-		return n, nil
-	}
-	if !nativeBatch {
-		return s.receivePacketsFallbackLocked(ctx, dst)
-	}
-
-	batchLimit := len(dst)
-	if batchLimit > nativeDatagramBatchSize {
-		batchLimit = nativeDatagramBatchSize
-	}
-	wire := s.recvBatches.Get().(*[nativeDatagramBatchSize][]byte)
-	defer func() {
-		for index := range wire {
-			wire[index] = nil
-		}
-		s.recvBatches.Put(wire)
-	}()
-	for {
-		for index := range wire[:batchLimit] {
-			wire[index] = nil
-		}
-		received, receiveErr := batchStream.ReceiveDatagramsBatch(ctx, wire[:batchLimit])
-		if received < 0 || received > batchLimit {
-			return 0, fmt.Errorf("receive packets: native batch returned %d of %d packets", received, batchLimit)
-		}
-		fecCfg := s.fecReceive.Load()
-		accepted := 0
-		for wireIndex, datagram := range wire[:received] {
-			if fecCfg == nil {
-				packet, disposition, err := s.classifyReceivedDatagram(datagram)
-				switch disposition {
-				case receiveDatagramFatal:
-					s.finish(fmt.Errorf("receive packet %d: %w", wireIndex, err))
-					return accepted, s.checkOpen()
-				case receiveDatagramUnknown, receiveDatagramMalformed:
-					continue
-				case receiveDatagramValid:
-					dst[accepted] = packet
-					accepted++
-				}
-				continue
-			}
-			packet, fecPackets, disposition, err := s.classifyReceivedDatagramFEC(datagram, fecCfg)
-			switch disposition {
-			case receiveDatagramFatal:
-				for _, pkt := range fecPackets {
-					if accepted < len(dst) {
-						dst[accepted] = pkt
-						accepted++
-					} else {
-						s.fecPending = append(s.fecPending, pkt)
-					}
-				}
-				s.finish(fmt.Errorf("receive packet %d: %w", wireIndex, err))
-				return accepted, s.checkOpen()
-			case receiveDatagramUnknown, receiveDatagramMalformed, receiveDatagramConsumed:
-				continue
-			case receiveDatagramValid:
-				if accepted < len(dst) {
-					dst[accepted] = packet
-					accepted++
-				} else {
-					s.fecPending = append(s.fecPending, append([]byte(nil), packet...))
-				}
-			case receiveDatagramFECPackets:
-				for _, pkt := range fecPackets {
-					if accepted < len(dst) {
-						dst[accepted] = pkt
-						accepted++
-					} else {
-						s.fecPending = append(s.fecPending, pkt)
-					}
-				}
-			}
-		}
-		if accepted > 0 {
-			if receiveErr != nil {
-				return accepted, fmt.Errorf("receive packets: %w", receiveErr)
-			}
-			return accepted, nil
-		}
-		if receiveErr != nil {
-			if s.closed.Load() {
-				return 0, s.checkOpen()
-			}
-			return 0, fmt.Errorf("receive packets: %w", receiveErr)
-		}
-		if received == 0 {
-			return 0, fmt.Errorf("receive packets: %w", io.ErrNoProgress)
-		}
-	}
-}
-
-func (s *Session) receivePacketsFallbackLocked(ctx context.Context, dst [][]byte) (int, error) {
 	for {
 		if err := s.checkOpen(); err != nil {
 			return 0, err
@@ -847,6 +465,12 @@ func (s *Session) receivePacketsFallbackLocked(ctx context.Context, dst [][]byte
 		}
 		wire, err := s.stream.ReceiveDatagram(ctx)
 		if err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return 0, cause
+			}
+			if s.closed.Load() {
+				return 0, s.checkOpen()
+			}
 			return 0, fmt.Errorf("receive packet: %w", err)
 		}
 		fecCfg := s.fecReceive.Load()
@@ -868,7 +492,7 @@ func (s *Session) receivePacketsFallbackLocked(ctx context.Context, dst [][]byte
 		switch disposition {
 		case receiveDatagramFatal:
 			s.finish(fmt.Errorf("receive packet: %w", err))
-			return 0, s.checkOpen()
+			return copy(dst, fecPackets), s.checkOpen()
 		case receiveDatagramUnknown, receiveDatagramMalformed, receiveDatagramConsumed:
 			continue
 		case receiveDatagramValid:
@@ -877,66 +501,10 @@ func (s *Session) receivePacketsFallbackLocked(ctx context.Context, dst [][]byte
 		case receiveDatagramFECPackets:
 			n := copy(dst, fecPackets)
 			if n < len(fecPackets) {
-				s.fecPending = append(s.fecPending, fecPackets[n:]...)
+				clear(fecPackets[:n])
+				s.fecPending = fecPackets[n:]
 			}
 			return n, nil
-		}
-	}
-}
-
-func (s *Session) receivePacket(ctx context.Context) ([]byte, error) {
-	if ctx == nil {
-		return nil, fmt.Errorf("receive packet: nil context")
-	}
-	if err := s.acquire(ctx, s.recvDatagram); err != nil {
-		return nil, err
-	}
-	defer s.release(s.recvDatagram)
-	for {
-		if err := s.checkOpen(); err != nil {
-			return nil, err
-		}
-		if len(s.fecPending) > 0 {
-			pkt := s.fecPending[0]
-			s.fecPending[0] = nil
-			s.fecPending = s.fecPending[1:]
-			if len(s.fecPending) == 0 {
-				s.fecPending = nil
-			}
-			return pkt, nil
-		}
-		wire, err := s.stream.ReceiveDatagram(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("receive packet: %w", err)
-		}
-		fecCfg := s.fecReceive.Load()
-		if fecCfg == nil {
-			packet, disposition, err := s.classifyReceivedDatagram(wire)
-			switch disposition {
-			case receiveDatagramFatal:
-				s.finish(fmt.Errorf("receive packet: %w", err))
-				return nil, s.checkOpen()
-			case receiveDatagramUnknown, receiveDatagramMalformed:
-				continue
-			case receiveDatagramValid:
-				return packet, nil
-			}
-			continue
-		}
-		packet, fecPackets, disposition, err := s.classifyReceivedDatagramFEC(wire, fecCfg)
-		switch disposition {
-		case receiveDatagramFatal:
-			s.finish(fmt.Errorf("receive packet: %w", err))
-			return nil, s.checkOpen()
-		case receiveDatagramUnknown, receiveDatagramMalformed, receiveDatagramConsumed:
-			continue
-		case receiveDatagramValid:
-			return packet, nil
-		case receiveDatagramFECPackets:
-			if len(fecPackets) > 1 {
-				s.fecPending = append(s.fecPending, fecPackets[1:]...)
-			}
-			return fecPackets[0], nil
 		}
 	}
 }
@@ -952,7 +520,7 @@ func (s *Session) SendCapsule(ctx context.Context, capsule connectip.Capsule) er
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
-	stop := context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
+	stop := context.AfterFunc(ctx, func() { s.finish(context.Cause(ctx)) })
 	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := s.stream.SetWriteDeadline(deadline); err != nil {
@@ -974,11 +542,11 @@ func (s *Session) ReceiveCapsule(ctx context.Context) (connectip.Capsule, error)
 	}
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, context.Cause(ctx)
 	case <-s.recvCapsule:
 	}
 	defer s.release(s.recvCapsule)
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	select {
@@ -993,7 +561,7 @@ func (s *Session) ReceiveCapsule(ctx context.Context) (connectip.Capsule, error)
 	case capsule := <-s.capsules:
 		return capsule, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, context.Cause(ctx)
 	case <-s.done:
 		// A decoded capsule is queued before a following FIN is observed.
 		select {
@@ -1061,8 +629,8 @@ func (s *Session) sendDatagramPayload(ctx context.Context, payload []byte) error
 	return s.sendDatagramPayloadLocked(ctx, payload)
 }
 
-// The pinned fork copies payload before SendDatagram returns. A cancellation
-// closes the session from a separate goroutine so a full fork queue cannot
+// The QUIC transport copies payload before SendDatagram returns. A cancellation
+// closes the session from a separate goroutine so a full queue cannot
 // leave the synchronous call blocked.
 func (s *Session) sendDatagramPayloadLocked(ctx context.Context, payload []byte) error {
 	if ctx.Done() == nil {
@@ -1072,13 +640,13 @@ func (s *Session) sendDatagramPayloadLocked(ctx context.Context, payload []byte)
 		}
 		return err
 	}
-	stopCancellation := context.AfterFunc(ctx, func() { s.finish(ctx.Err()) })
+	stopCancellation := context.AfterFunc(ctx, func() { s.finish(context.Cause(ctx)) })
 	err := s.stream.SendDatagram(payload)
 	if !stopCancellation() {
 		// sync.Once waits for an already-running finish callback to complete.
-		s.finish(ctx.Err())
+		s.finish(context.Cause(ctx))
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if ctxErr := context.Cause(ctx); ctxErr != nil {
 		s.finish(ctxErr)
 		return ctxErr
 	}
@@ -1128,11 +696,11 @@ func (s *Session) checkOpen() error {
 func (s *Session) acquire(ctx context.Context, gate chan struct{}) error {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	case <-s.done:
 		return s.checkOpen()
 	case <-gate:
-		if err := ctx.Err(); err != nil {
+		if err := context.Cause(ctx); err != nil {
 			gate <- struct{}{}
 			return err
 		}

@@ -8,8 +8,8 @@ import (
 	quiccongestion "github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/bbr"
-	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/brutal"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion/bbr"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion/brutal"
 )
 
 func TestSelectServer(t *testing.T) {

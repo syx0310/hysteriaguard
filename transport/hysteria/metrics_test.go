@@ -9,9 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	quic "github.com/apernet/quic-go"
-
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 func newMetricQueue(t *testing.T, packets, packetBytes int) *transport.PacketQueue {
@@ -38,19 +36,6 @@ func bindMetricQueue(t *testing.T, gauge *packetQueueGauge, packets, packetBytes
 
 func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	metrics := NewMetrics()
-	pool, err := transport.NewPacketPool(1280)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.SetReceiveBufferBudget(4 * pool.MaxReceiveAccountedSize()); err != nil {
-		t.Fatal(err)
-	}
-	metrics.bindReceivePool(pool)
-	lease, err := pool.AcquireReceiveBuffer(1200)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release()
 	firstID := transport.PeerID{2}
 	secondID := transport.PeerID{1}
 	first := metrics.peer(firstID)
@@ -60,21 +45,12 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	first.outerTXBytes.Add(400)
 	first.outerRXPackets.Add(5)
 	first.outerRXBytes.Add(500)
-	first.udpSendCalls.Add(8)
-	first.udpGSOSends.Add(9)
-	first.udpGSOSegments.Add(10)
-	first.udpGSOPayloadBytes.Add(11)
-	first.udpGSOSegmentSizeBytes.Add(12)
-	first.receiveOwnedAdoptions.Add(13)
-	first.receiveOwnedRejects.Add(14)
-	first.receiveFallbackCopies.Add(15)
-	first.receiveFallbackCopyBytes.Add(16)
-	first.datagramGauges.bind().publishTransport(quic.ConnectionStats{GSOEnabled: true})
 	bindMetricQueue(t, &first.txQueue, 6, 100)
 	bindMetricQueue(t, &first.rxQueue, 7, 100)
 	first.innerMTU.Store(1280)
 	first.cwndBytes.Store(42_000)
 	first.active.Store(true)
+	first.gsoEnabled.Store(true)
 	metrics.peer(secondID).sessionFailures.Add(2)
 	metrics.authFailures.Add(4)
 	metrics.authLimited.Add(5)
@@ -82,10 +58,6 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	snapshot := metrics.Snapshot()
 	if snapshot.AuthFailures != 4 || snapshot.AuthLimited != 5 || len(snapshot.Peers) != 2 {
 		t.Fatalf("snapshot = %+v", snapshot)
-	}
-	if snapshot.ReceiveBufferPool.Acquired != 1 || snapshot.ReceiveBufferPool.LiveBytes != lease.AccountedSize() ||
-		snapshot.ReceiveBufferPool.RetainedBytes > snapshot.ReceiveBufferPool.BudgetBytes {
-		t.Fatalf("receive buffer pool snapshot = %+v", snapshot.ReceiveBufferPool)
 	}
 	if snapshot.Peers[0].PeerID != secondID || snapshot.Peers[1].PeerID != firstID {
 		t.Fatalf("peer snapshots are not sorted: %+v", snapshot.Peers)
@@ -95,12 +67,7 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		snapshot.Peers[1].OuterRXPackets != 5 || snapshot.Peers[1].OuterRXBytes != 500 ||
 		snapshot.Peers[1].TxQueuePackets != 6 || snapshot.Peers[1].TxQueueBytes != 600 ||
 		snapshot.Peers[1].RxQueuePackets != 7 || snapshot.Peers[1].RxQueueBytes != 700 ||
-		snapshot.Peers[1].CWNDBytes != 42_000 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active ||
-		!snapshot.Peers[1].GSOEnabled || snapshot.Peers[1].UDPSendCalls != 8 ||
-		snapshot.Peers[1].UDPGSOSends != 9 || snapshot.Peers[1].UDPGSOSegments != 10 ||
-		snapshot.Peers[1].UDPGSOPayloadBytes != 11 || snapshot.Peers[1].UDPGSOSegmentSizeBytes != 12 ||
-		snapshot.Peers[1].ReceiveOwnedAdoptions != 13 || snapshot.Peers[1].ReceiveOwnedRejects != 14 ||
-		snapshot.Peers[1].ReceiveFallbackCopies != 15 || snapshot.Peers[1].ReceiveFallbackCopyBytes != 16 {
+		snapshot.Peers[1].CWNDBytes != 42_000 || snapshot.Peers[1].InnerMTU != 1280 || !snapshot.Peers[1].Active || !snapshot.Peers[1].GSOEnabled {
 		t.Fatalf("first peer snapshot = %+v", snapshot.Peers[1])
 	}
 
@@ -112,20 +79,9 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	for _, expected := range []string{
 		"hysteriaguard_auth_failures_total 4\n",
 		"hysteriaguard_auth_limited_total 5\n",
-		"hysteriaguard_receive_buffer_acquired_total 1\n",
-		"hysteriaguard_receive_buffer_live_bytes 1296\n",
 		"hysteriaguard_peer_tx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 3\n",
 		"hysteriaguard_peer_outer_tx_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 400\n",
 		"hysteriaguard_peer_outer_rx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 5\n",
-		"hysteriaguard_peer_udp_send_calls_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 8\n",
-		"hysteriaguard_peer_udp_gso_sends_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 9\n",
-		"hysteriaguard_peer_udp_gso_segments_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 10\n",
-		"hysteriaguard_peer_udp_gso_payload_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 11\n",
-		"hysteriaguard_peer_udp_gso_segment_size_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 12\n",
-		"hysteriaguard_peer_receive_owned_adoptions_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 13\n",
-		"hysteriaguard_peer_receive_owned_rejects_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 14\n",
-		"hysteriaguard_peer_receive_fallback_copies_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 15\n",
-		"hysteriaguard_peer_receive_fallback_copy_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 16\n",
 		"hysteriaguard_peer_tx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 6\n",
 		"hysteriaguard_peer_rx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 7\n",
 		"hysteriaguard_peer_cwnd_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 42000\n",
@@ -186,7 +142,7 @@ func TestMetricsHardBoundAndRetirement(t *testing.T) {
 	firstMetrics.cwndBytes.Store(300)
 	firstMetrics.innerMTU.Store(1280)
 	firstMetrics.active.Store(true)
-	firstMetrics.datagramGauges.bind().publishTransport(quic.ConnectionStats{GSOEnabled: true})
+	firstMetrics.gsoEnabled.Store(true)
 	metrics.peer(second).txPackets.Add(2)
 	overflow := metrics.peer(third)
 	overflow.txPackets.Add(4)

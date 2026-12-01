@@ -19,11 +19,11 @@ import (
 
 	quic "github.com/apernet/quic-go"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/congestion"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 type managerTestResolver struct {
@@ -271,7 +271,7 @@ func TestManagerCatalogActivationAndReusableLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if manager.run.pool != firstPool || manager.receivePool != firstPool {
-		t.Fatal("manager restart multiplied the process receive pool budget")
+		t.Fatal("manager restart replaced the receive packet pool")
 	}
 	secondReleased := make(chan struct{})
 	second := managerTrackedPacket(t, 256, func() { close(secondReleased) })
@@ -650,8 +650,8 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := transport.PacketHeadroom + 1280 + transport.PacketReceiveFramingBytes; exact != want {
-		t.Fatalf("minimum configured queue with private framing = %d, want %d", exact, want)
+	if want := 1280; exact != want {
+		t.Fatalf("minimum configured queue = %d, want %d", exact, want)
 	}
 
 	manySpec := *manager.spec
@@ -665,8 +665,8 @@ func TestSessionInboundQueueHasCatalogAggregateBound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if many != transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes {
-		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.PacketHeadroom+transport.MaxInnerPacketSize+transport.PacketReceiveFramingBytes)
+	if many != transport.MaxInnerPacketSize {
+		t.Fatalf("maximum catalog per-session queue = %d, want %d", many, transport.MaxInnerPacketSize)
 	}
 	if many*config.MaxPeers > maximumAggregateSessionInboundQueueBytes {
 		t.Fatal("derived queues exceed aggregate payload bound")
@@ -874,60 +874,24 @@ func TestSessionCapsuleStateHasCatalogAggregateBound(t *testing.T) {
 
 func TestQUICSessionMetricTrackerPublishesMonotonicDeltas(t *testing.T) {
 	metrics := new(PeerMetrics)
-	binding := metrics.datagramGauges.bind()
 	var tracker quicSessionMetricTracker
 	first := quic.ConnectionStats{
 		BytesSent: 100, PacketsSent: 10, BytesReceived: 200, PacketsReceived: 20,
-		BytesLost: 30, PacketsLost: 3, GSOEnabled: true,
-		UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7, UDPGSOPayloadBytes: 7000, UDPGSOSegmentSizeBytes: 2400,
+		BytesLost: 30, PacketsLost: 3,
 	}
-	tracker.observeTransport(first, metrics, binding)
+	tracker.observeTransport(first, metrics)
 	tracker.observeLoss(first.PacketsLost, first.BytesLost, metrics)
 	second := quic.ConnectionStats{
 		BytesSent: 90, PacketsSent: 11, BytesReceived: 210, PacketsReceived: 19,
 		BytesLost: 25, PacketsLost: 4,
-		UDPSendCalls: 4, UDPGSOSends: 3, UDPGSOSegments: 9, UDPGSOPayloadBytes: 9000, UDPGSOSegmentSizeBytes: 3600,
 	}
-	tracker.observeTransport(second, metrics, binding)
+	tracker.observeTransport(second, metrics)
 	tracker.observeLoss(second.PacketsLost, second.BytesLost, metrics)
 	snapshot := metrics.snapshot(transport.PeerID{})
 	if snapshot.OuterTXBytes != 100 || snapshot.OuterTXPackets != 11 ||
 		snapshot.OuterRXBytes != 210 || snapshot.OuterRXPackets != 20 ||
-		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 || snapshot.GSOEnabled ||
-		snapshot.UDPSendCalls != 5 || snapshot.UDPGSOSends != 3 || snapshot.UDPGSOSegments != 9 ||
-		snapshot.UDPGSOPayloadBytes != 9000 || snapshot.UDPGSOSegmentSizeBytes != 3600 {
+		snapshot.BytesLost != 30 || snapshot.PacketsLost != 4 {
 		t.Fatalf("online session counters regressed: tracker=%+v snapshot=%+v", tracker, snapshot)
-	}
-}
-
-func TestQUICSessionMetricTrackerBindsTransportGaugesByGeneration(t *testing.T) {
-	metrics := new(PeerMetrics)
-	oldBinding := metrics.datagramGauges.bind()
-	var oldTracker quicSessionMetricTracker
-	oldTracker.observeTransport(quic.ConnectionStats{
-		GSOEnabled: true, UDPSendCalls: 5, UDPGSOSends: 2, UDPGSOSegments: 7,
-	}, metrics, oldBinding)
-
-	newBinding := metrics.datagramGauges.bind()
-	var newTracker quicSessionMetricTracker
-	newTracker.observeTransport(quic.ConnectionStats{
-		GSOEnabled: true, UDPSendCalls: 1, UDPGSOSends: 1, UDPGSOSegments: 2,
-	}, metrics, newBinding)
-
-	// An old session's final sample contributes only its remaining counter
-	// deltas. Its gauge update and clear cannot affect the replacement binding.
-	oldTracker.observeTransport(quic.ConnectionStats{
-		UDPSendCalls: 6, UDPGSOSends: 4, UDPGSOSegments: 10,
-	}, metrics, oldBinding)
-	metrics.datagramGauges.clear(oldBinding)
-	snapshot := metrics.snapshot(transport.PeerID{})
-	if !snapshot.GSOEnabled || snapshot.UDPSendCalls != 7 || snapshot.UDPGSOSends != 5 || snapshot.UDPGSOSegments != 12 {
-		t.Fatalf("replacement transport metrics = %+v", snapshot)
-	}
-
-	metrics.datagramGauges.clear(newBinding)
-	if snapshot := metrics.snapshot(transport.PeerID{}); snapshot.GSOEnabled {
-		t.Fatalf("retired transport gauge remained active: %+v", snapshot)
 	}
 }
 

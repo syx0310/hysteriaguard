@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/netip"
 	"reflect"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,7 +15,8 @@ import (
 
 	quic "github.com/apernet/quic-go"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/fec"
 )
 
 func TestLimits(t *testing.T) {
@@ -182,7 +182,7 @@ func TestSessionPacketValidationAndOwnership(t *testing.T) {
 	if got, err := session.ReceivePacket(context.Background()); err != nil || !reflect.DeepEqual(got, original) {
 		t.Fatalf("packet after malformed drop = (%x, %v), want %x", got, err, original)
 	}
-	stats := session.DatagramStats().CONNECTIP
+	stats := session.DatagramStats()
 	if stats.MalformedPacketDrops != 1 || stats.MalformedPacketDropBytes != 1 || stats.UnknownContextDrops != 1 || stats.UnknownContextDropBytes != uint64(len("ignored")) {
 		t.Fatalf("CONNECT-IP receive stats = %+v", stats)
 	}
@@ -192,6 +192,30 @@ func TestSessionPacketValidationAndOwnership(t *testing.T) {
 		t.Fatalf("oversized datagram error = %v", err)
 	}
 	_ = session.Close()
+}
+
+// Filling the first gap releases all three shards at once. A caller with
+// a one-packet destination must receive the remainder on subsequent reads.
+func TestSessionDrainsReorderedFECGroupAcrossReceives(t *testing.T) {
+	stream := newFakeStream()
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now()
+	s.EnableFECReceive(fec.NewDecoder(), func() time.Time { return now }, nil, nil, nil)
+	packets := [][]byte{testIPv4Packet([]byte{1}), testIPv4Packet([]byte{2}), testIPv4Packet([]byte{3})}
+	for _, index := range []int{1, 2, 0} {
+		stream.received <- fec.MarshalDataDatagram(nil, 42, 0, uint8(index), packets[index])
+	}
+	ctx := testContext(t)
+	for index, want := range packets {
+		got, err := s.ReceivePacket(ctx)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("packet %d = %x, %v; want %x", index, got, err, want)
+		}
+	}
 }
 
 func TestSessionSendPacketsStopsAtFirstError(t *testing.T) {
@@ -237,270 +261,6 @@ func TestSessionSendPacketsStopsAtFirstError(t *testing.T) {
 	}
 }
 
-func TestSessionSendPacketsNativeBatchChunksAndCopies(t *testing.T) {
-	limits := DefaultLimits()
-	limits.MaxPacketBytes = 128
-	limits.MaxDatagramBytes = 129
-	stream := newNativeBatchFakeStream()
-	var calls [][][]byte
-	stream.sendBatch = func(_ context.Context, payloads [][]byte) (int, error) {
-		call := make([][]byte, len(payloads))
-		for index, payload := range payloads {
-			if cap(payload) != len(payload) {
-				t.Fatalf("payload %d has writable capacity beyond its boundary", index)
-			}
-			call[index] = append([]byte(nil), payload...)
-		}
-		calls = append(calls, call)
-		return len(payloads), nil
-	}
-	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	session.start()
-	t.Cleanup(func() { _ = session.Close() })
-
-	packets := make([][]byte, nativeDatagramBatchSize+3)
-	want := make([][]byte, len(packets))
-	for index := range packets {
-		packets[index] = testIPv4Packet([]byte{byte(index)})
-		want[index] = append([]byte(nil), packets[index]...)
-	}
-	sent, err := session.SendPackets(context.Background(), packets)
-	if err != nil || sent != len(packets) {
-		t.Fatalf("SendPackets = (%d, %v), want (%d, nil)", sent, err, len(packets))
-	}
-	if len(calls) != 2 || len(calls[0]) != nativeDatagramBatchSize || len(calls[1]) != 3 {
-		t.Fatalf("native batch call sizes = %d/%d/%d", len(calls), len(calls[0]), len(calls[1]))
-	}
-	for index := range packets {
-		packets[index][0] = 0
-		callIndex := index / nativeDatagramBatchSize
-		batchIndex := index % nativeDatagramBatchSize
-		wire := calls[callIndex][batchIndex]
-		if len(wire) == 0 || wire[0] != byte(connectip.IPContextID) || !reflect.DeepEqual(wire[1:], want[index]) {
-			t.Fatalf("wire packet %d = %x, want Context ID 0 and %x", index, wire, want[index])
-		}
-	}
-}
-
-func TestNativeBatchWireBufferRetentionBoundary(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		capacity   int
-		wantRetain bool
-	}{
-		{name: "retain exact boundary", capacity: nativeBatchRetainedWireBytes, wantRetain: true},
-		{name: "drop above boundary", capacity: nativeBatchRetainedWireBytes + 1, wantRetain: false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			buffer := &nativeBatchWireBuffer{data: make([]byte, 1, test.capacity)}
-			backing := &buffer.data[:cap(buffer.data)][0]
-			for index := range buffer.payloads {
-				buffer.payloads[index] = buffer.data[:1]
-			}
-
-			resetNativeBatchWireBuffer(buffer)
-			for index, payload := range buffer.payloads {
-				if payload != nil {
-					t.Fatalf("payload header %d retains the old backing", index)
-				}
-			}
-			if test.wantRetain {
-				if len(buffer.data) != 0 || cap(buffer.data) != test.capacity {
-					t.Fatalf("retained data = len %d cap %d, want len 0 cap %d", len(buffer.data), cap(buffer.data), test.capacity)
-				}
-				if &buffer.data[:cap(buffer.data)][0] != backing {
-					t.Fatal("boundary-sized backing was not reused")
-				}
-			} else if buffer.data != nil {
-				t.Fatalf("oversized backing retained with capacity %d", cap(buffer.data))
-			}
-		})
-	}
-}
-
-func TestReleaseNativeBatchWireBuffer(t *testing.T) {
-	session := &Session{}
-	buffer := &nativeBatchWireBuffer{data: make([]byte, 1, nativeBatchRetainedWireBytes+1)}
-	buffer.payloads[0] = buffer.data
-	session.releaseNativeBatchWireBuffer(buffer)
-}
-
-func TestSessionSendPacketsNativeSubmitsValidPrefix(t *testing.T) {
-	limits := DefaultLimits()
-	limits.MaxPacketBytes = 128
-	limits.MaxDatagramBytes = 129
-	stream := newNativeBatchFakeStream()
-	var received [][]byte
-	stream.sendBatch = func(_ context.Context, payloads [][]byte) (int, error) {
-		for _, payload := range payloads {
-			received = append(received, append([]byte(nil), payload...))
-		}
-		return len(payloads), nil
-	}
-	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
-
-	first := testIPv4Packet([]byte{1})
-	second := testIPv4Packet([]byte{2})
-	sent, err := session.SendPackets(context.Background(), [][]byte{first, second, {0x45}, first})
-	if sent != 2 || !errors.Is(err, ErrPacketValidation) || !errors.Is(err, connectip.ErrMalformed) {
-		t.Fatalf("SendPackets = (%d, %v), want valid prefix and malformed error", sent, err)
-	}
-	if len(received) != 2 || !reflect.DeepEqual(received[0][1:], first) || !reflect.DeepEqual(received[1][1:], second) {
-		t.Fatalf("submitted prefix = %x", received)
-	}
-}
-
-func TestSessionSendPacketsNativePartialErrorIndex(t *testing.T) {
-	stream := newNativeBatchFakeStream()
-	tooLarge := &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
-	stream.sendBatch = func(context.Context, [][]byte) (int, error) { return 1, tooLarge }
-	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
-
-	packet := testIPv4Packet(nil)
-	sent, err := session.SendPackets(context.Background(), [][]byte{packet, packet, packet})
-	var gotTooLarge *quic.DatagramTooLargeError
-	if sent != 1 || !errors.As(err, &gotTooLarge) || gotTooLarge != tooLarge {
-		t.Fatalf("SendPackets = (%d, %v), want one accepted and original size error", sent, err)
-	}
-	if !strings.Contains(err.Error(), "send packet 1:") {
-		t.Fatalf("partial error lacks failed packet index: %v", err)
-	}
-
-	stream.sendBatch = func(context.Context, [][]byte) (int, error) { return 1, nil }
-	sent, err = session.SendPackets(context.Background(), [][]byte{packet, packet, packet})
-	if sent != 1 || !errors.Is(err, io.ErrShortWrite) || !strings.Contains(err.Error(), "send packet 1:") {
-		t.Fatalf("short native SendPackets = (%d, %v), want indexed short write", sent, err)
-	}
-}
-
-func TestSessionSendPacketsNativeTerminalCloseOverridesLocalBatchErrors(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		packets  func([]byte) [][]byte
-		result   func(int) (int, error)
-		wantSent int
-	}{
-		{
-			name: "validation after accepted prefix",
-			packets: func(packet []byte) [][]byte {
-				return [][]byte{packet, packet, {0x45}}
-			},
-			result:   func(count int) (int, error) { return count, nil },
-			wantSent: 2,
-		},
-		{
-			name:     "short write",
-			packets:  func(packet []byte) [][]byte { return [][]byte{packet, packet} },
-			result:   func(int) (int, error) { return 1, nil },
-			wantSent: 1,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			stream := newNativeBatchFakeStream()
-			var session *Session
-			terminalCause := errors.New("transport closed during batch")
-			stream.sendBatch = func(_ context.Context, payloads [][]byte) (int, error) {
-				session.finish(terminalCause)
-				return test.result(len(payloads))
-			}
-			var err error
-			session, err = newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			packet := testIPv4Packet(nil)
-			sent, err := session.SendPackets(context.Background(), test.packets(packet))
-			if sent != test.wantSent {
-				t.Fatalf("accepted count = %d, want %d", sent, test.wantSent)
-			}
-			if !errors.Is(err, ErrClosed) || !errors.Is(err, terminalCause) {
-				t.Fatalf("SendPackets error = %v, want terminal close cause", err)
-			}
-			_ = session.Close()
-		})
-	}
-}
-
-func TestSessionSendPacketsNativeCancellationCause(t *testing.T) {
-	stream := newNativeBatchFakeStream()
-	started := make(chan struct{})
-	stream.sendBatch = func(ctx context.Context, _ [][]byte) (int, error) {
-		close(started)
-		<-ctx.Done()
-		return 0, context.Cause(ctx)
-	}
-	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	session.start()
-	cause := errors.New("batch canceled by caller")
-	ctx, cancel := context.WithCancelCause(context.Background())
-	result := make(chan error, 1)
-	go func() {
-		_, err := session.SendPackets(ctx, [][]byte{testIPv4Packet(nil)})
-		result <- err
-	}()
-	waitDone(t, started)
-	cancel(cause)
-	select {
-	case err := <-result:
-		if !errors.Is(err, cause) {
-			t.Fatalf("SendPackets error = %v, want custom cause", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("canceled native batch send remained blocked")
-	}
-	waitDone(t, session.Done())
-	if !errors.Is(session.Err(), cause) {
-		t.Fatalf("terminal error = %v, want custom cause", session.Err())
-	}
-	_ = session.Close()
-}
-
-func TestSessionCloseUnblocksNativeBatchSend(t *testing.T) {
-	stream := newNativeBatchFakeStream()
-	started := make(chan struct{})
-	stream.sendBatch = func(context.Context, [][]byte) (int, error) {
-		close(started)
-		<-stream.Context().Done()
-		return 0, io.ErrClosedPipe
-	}
-	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	session.start()
-	result := make(chan error, 1)
-	go func() {
-		_, err := session.SendPackets(context.Background(), [][]byte{testIPv4Packet(nil)})
-		result <- err
-	}()
-	waitDone(t, started)
-	if err := session.Close(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-result:
-		if !errors.Is(err, ErrClosed) {
-			t.Fatalf("blocked native sender error = %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("native batch sender remained blocked after Close")
-	}
-}
-
 func TestSessionReceivePacketBorrowedAvoidsCopy(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128
@@ -529,51 +289,11 @@ func TestSessionReceivePacketBorrowedAvoidsCopy(t *testing.T) {
 	}
 }
 
-func TestSessionReceivePacketsBorrowedBatchCompactsKnownContexts(t *testing.T) {
-	limits := DefaultLimits()
-	limits.MaxPacketBytes = 128
-	limits.MaxDatagramBytes = 129
-	stream := newNativeBatchFakeStream()
-	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
-
-	first := testIPv4Packet([]byte{1})
-	second := testIPv4Packet([]byte{2})
-	unknown, err := connectip.AppendDatagram(nil, 7, []byte("ignored"), limits.MaxPacketBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstWire, err := connectip.AppendIPDatagram(nil, first, limits.MaxPacketBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	secondWire, err := connectip.AppendIPDatagram(nil, second, limits.MaxPacketBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stream.received <- unknown
-	stream.received <- firstWire
-	stream.received <- unknown
-	stream.received <- secondWire
-	dst := make([][]byte, 4)
-	received, err := session.ReceivePacketsBorrowedBatch(context.Background(), dst)
-	if err != nil || received != 2 || !reflect.DeepEqual(dst[0], first) || !reflect.DeepEqual(dst[1], second) {
-		t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v, %x), want two compacted packets", received, err, dst[:received])
-	}
-	firstWire[1] ^= 0x0f
-	if dst[0][0] != firstWire[1] {
-		t.Fatal("borrowed batch unexpectedly copied the transport buffer")
-	}
-}
-
 func TestSessionReceivePacketsBorrowedBatchDropsMalformedAndKeepsValidOrder(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128
 	limits.MaxDatagramBytes = 129
-	stream := newNativeBatchFakeStream()
+	stream := newFakeStream()
 	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -593,18 +313,49 @@ func TestSessionReceivePacketsBorrowedBatchDropsMalformedAndKeepsValidOrder(t *t
 	stream.received <- malformedWire
 	stream.received <- validWire
 	dst := make([][]byte, 3)
-	received, err := session.ReceivePacketsBorrowedBatch(context.Background(), dst)
-	if received != 2 || err != nil || !reflect.DeepEqual(dst[0], valid) || !reflect.DeepEqual(dst[1], valid) {
-		t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v, %x), want two valid packets", received, err, dst[:received])
+	for range 2 {
+		received, err := session.ReceivePacketsBorrowedBatch(context.Background(), dst)
+		if received != 1 || err != nil || !reflect.DeepEqual(dst[0], valid) {
+			t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v, %x), want next valid packet", received, err, dst[:received])
+		}
 	}
-	stats := session.DatagramStats().CONNECTIP
+	stats := session.DatagramStats()
 	if stats.MalformedPacketDrops != 1 || stats.MalformedPacketDropBytes != 1 {
 		t.Fatalf("CONNECT-IP malformed stats = %+v", stats)
 	}
 }
 
+func TestSessionMalformedPacketAbuseResetsAfterValidPacket(t *testing.T) {
+	stream := newFakeStream()
+	stream.received = make(chan []byte, 2*maxConsecutiveMalformedIPPackets)
+	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	packet := testIPv4Packet(nil)
+	for range maxConsecutiveMalformedIPPackets - 1 {
+		stream.received <- []byte{0, 0x45}
+	}
+	stream.received <- append([]byte{0}, packet...)
+	for range maxConsecutiveMalformedIPPackets {
+		stream.received <- []byte{0, 0x45}
+	}
+	if got, err := session.ReceivePacket(t.Context()); !reflect.DeepEqual(got, packet) || err != nil {
+		t.Fatalf("valid packet below abuse threshold = (%x, %v)", got, err)
+	}
+	if _, err := session.ReceivePacket(t.Context()); !errors.Is(err, connectip.ErrMalformed) {
+		t.Fatalf("abuse threshold error = %v", err)
+	}
+	wantDrops := uint64(2*maxConsecutiveMalformedIPPackets - 1)
+	stats := session.DatagramStats()
+	if stats.MalformedPacketDrops != wantDrops || stats.MalformedPacketDropBytes != wantDrops || stats.MalformedPacketAbuseCloses != 1 {
+		t.Fatalf("malformed datagram stats = %+v", stats)
+	}
+}
+
 func TestSessionReceivePacketsBorrowedBatchTreatsContextEnvelopeAsFatal(t *testing.T) {
-	stream := newNativeBatchFakeStream()
+	stream := newFakeStream()
 	stream.received <- []byte{0x40}
 	session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
 	if err != nil {
@@ -615,50 +366,13 @@ func TestSessionReceivePacketsBorrowedBatchTreatsContextEnvelopeAsFatal(t *testi
 	if received, err := session.ReceivePacketsBorrowedBatch(context.Background(), make([][]byte, 1)); received != 0 || !errors.Is(err, connectip.ErrMalformed) {
 		t.Fatalf("fatal Context envelope = (%d, %v)", received, err)
 	}
-	stats := session.DatagramStats().CONNECTIP
+	stats := session.DatagramStats()
 	if stats.ProtocolViolationCloses != 1 || stats.MalformedPacketDrops != 0 {
 		t.Fatalf("CONNECT-IP fatal envelope stats = %+v", stats)
 	}
 }
 
-func TestSessionReceivePacketsBorrowedBatchSkipsUnknownOnlyBatch(t *testing.T) {
-	limits := DefaultLimits()
-	limits.MaxPacketBytes = 128
-	limits.MaxDatagramBytes = 129
-	stream := newNativeBatchFakeStream()
-	unknown, err := connectip.AppendDatagram(nil, 7, []byte("ignored"), limits.MaxPacketBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	packet := testIPv4Packet([]byte{1})
-	valid, err := connectip.AppendIPDatagram(nil, packet, limits.MaxPacketBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	stream.receiveBatch = func(_ context.Context, dst [][]byte) (int, error) {
-		calls++
-		if calls == 1 {
-			dst[0] = unknown
-			return 1, nil
-		}
-		dst[0] = valid
-		return 1, nil
-	}
-	session, err := newSession(nil, stream, limits, connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
-
-	dst := make([][]byte, 4)
-	received, err := session.ReceivePacketsBorrowedBatch(context.Background(), dst)
-	if err != nil || received != 1 || calls != 2 || !reflect.DeepEqual(dst[0], packet) {
-		t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v), calls = %d", received, err, calls)
-	}
-}
-
-func TestSessionReceivePacketsBorrowedBatchFallback(t *testing.T) {
+func TestSessionReceivePacketsBorrowedBatchReturnsFirstPacket(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128
 	limits.MaxDatagramBytes = 129
@@ -674,20 +388,16 @@ func TestSessionReceivePacketsBorrowedBatchFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	stream.received <- wire
-	dst := make([][]byte, nativeDatagramBatchSize)
+	dst := make([][]byte, 4)
 	received, err := session.ReceivePacketsBorrowedBatch(context.Background(), dst)
 	if err != nil || received != 1 || !reflect.DeepEqual(dst[0], packet) {
-		t.Fatalf("fallback ReceivePacketsBorrowedBatch = (%d, %v)", received, err)
+		t.Fatalf("ReceivePacketsBorrowedBatch = (%d, %v)", received, err)
 	}
 }
 
 func TestSessionReceivePacketsBorrowedBatchCancellationCauseAndClose(t *testing.T) {
 	t.Run("custom cancellation cause", func(t *testing.T) {
-		stream := newNativeBatchFakeStream()
-		stream.receiveBatch = func(ctx context.Context, _ [][]byte) (int, error) {
-			<-ctx.Done()
-			return 0, context.Cause(ctx)
-		}
+		stream := newFakeStream()
 		session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -702,13 +412,8 @@ func TestSessionReceivePacketsBorrowedBatchCancellationCauseAndClose(t *testing.
 	})
 
 	t.Run("session close", func(t *testing.T) {
-		stream := newNativeBatchFakeStream()
-		started := make(chan struct{})
-		stream.receiveBatch = func(context.Context, [][]byte) (int, error) {
-			close(started)
-			<-stream.Context().Done()
-			return 0, io.EOF
-		}
+		stream := newFakeStream()
+		stream.receiveStarted = make(chan struct{})
 		session, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -719,7 +424,7 @@ func TestSessionReceivePacketsBorrowedBatchCancellationCauseAndClose(t *testing.
 			_, err := session.ReceivePacketsBorrowedBatch(context.Background(), make([][]byte, 1))
 			result <- err
 		}()
-		waitDone(t, started)
+		waitDone(t, stream.receiveStarted)
 		_ = session.Close()
 		select {
 		case err := <-result:
@@ -727,7 +432,7 @@ func TestSessionReceivePacketsBorrowedBatchCancellationCauseAndClose(t *testing.
 				t.Fatalf("receive after close error = %v", err)
 			}
 		case <-time.After(time.Second):
-			t.Fatal("native batch receive remained blocked after Close")
+			t.Fatal("receive remained blocked after Close")
 		}
 	})
 }
@@ -1086,25 +791,20 @@ func TestSessionCloseUnblocksCapsuleRead(t *testing.T) {
 }
 
 type fakeStream struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	received      chan []byte
-	sent          chan []byte
-	sendErr       error
-	writeErr      error
-	capsuleReader *io.PipeReader
-	capsuleWriter *io.PipeWriter
-	blockSend     bool
-	streamID      quic.StreamID
-	sendStarted   chan struct{}
-	sendFinished  chan struct{}
-	closeCalls    atomic.Int32
-}
-
-type nativeBatchFakeStream struct {
-	*fakeStream
-	sendBatch    func(context.Context, [][]byte) (int, error)
-	receiveBatch func(context.Context, [][]byte) (int, error)
+	ctx            context.Context
+	cancel         context.CancelFunc
+	received       chan []byte
+	receiveStarted chan struct{}
+	sent           chan []byte
+	sendErr        error
+	writeErr       error
+	capsuleReader  *io.PipeReader
+	capsuleWriter  *io.PipeWriter
+	blockSend      bool
+	streamID       quic.StreamID
+	sendStarted    chan struct{}
+	sendFinished   chan struct{}
+	closeCalls     atomic.Int32
 }
 
 type statusRecorder struct {
@@ -1128,50 +828,6 @@ func newBlockingFakeStream() *fakeStream {
 	stream.sendStarted = make(chan struct{})
 	stream.sendFinished = make(chan struct{})
 	return stream
-}
-
-func newNativeBatchFakeStream() *nativeBatchFakeStream {
-	return &nativeBatchFakeStream{fakeStream: newFakeStream()}
-}
-
-func (s *nativeBatchFakeStream) SendDatagramsBatch(ctx context.Context, payloads [][]byte) (int, error) {
-	if s.sendBatch != nil {
-		return s.sendBatch(ctx, payloads)
-	}
-	for index, payload := range payloads {
-		if cause := context.Cause(ctx); cause != nil {
-			return index, cause
-		}
-		if err := s.SendDatagram(payload); err != nil {
-			return index, err
-		}
-	}
-	return len(payloads), nil
-}
-
-func (s *nativeBatchFakeStream) ReceiveDatagramsBatch(ctx context.Context, dst [][]byte) (int, error) {
-	if s.receiveBatch != nil {
-		return s.receiveBatch(ctx, dst)
-	}
-	if len(dst) == 0 {
-		return 0, nil
-	}
-	first, err := s.ReceiveDatagram(ctx)
-	if err != nil {
-		return 0, err
-	}
-	dst[0] = first
-	count := 1
-	for count < len(dst) {
-		select {
-		case datagram := <-s.received:
-			dst[count] = datagram
-			count++
-		default:
-			return count, nil
-		}
-	}
-	return count, nil
 }
 
 func (s *fakeStream) Read(data []byte) (int, error) { return s.capsuleReader.Read(data) }
@@ -1208,6 +864,9 @@ func (s *fakeStream) SendDatagram(data []byte) error {
 	return nil
 }
 func (s *fakeStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	if s.receiveStarted != nil {
+		close(s.receiveStarted)
+	}
 	select {
 	case data := <-s.received:
 		return data, nil

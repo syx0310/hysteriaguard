@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/transporttest"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/transporttest"
 )
 
 func TestRawDevicePacketBatchPreservesValidOrderAndAccountsOnce(t *testing.T) {

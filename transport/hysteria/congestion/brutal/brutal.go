@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/common"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion/common"
 
 	"github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"

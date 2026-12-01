@@ -5,7 +5,7 @@ package main
 import (
 	"os"
 
-	"golang.zx2c4.com/wireguard/daemon"
+	"github.com/syx0310/hysteriaguard/daemon"
 )
 
 func main() {

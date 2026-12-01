@@ -15,10 +15,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/icmp"
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/icmp"
+	"github.com/syx0310/hysteriaguard/tun"
 )
 
 const (

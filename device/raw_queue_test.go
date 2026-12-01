@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 func TestRawInboundQueueAccountsFullPoolBackingForTinyPackets(t *testing.T) {

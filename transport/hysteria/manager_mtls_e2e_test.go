@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
 )
 
 type managerMTLSIdentity struct {

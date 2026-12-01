@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/transport/hysteria"
+	"github.com/syx0310/hysteriaguard/device"
+	"github.com/syx0310/hysteriaguard/transport/hysteria"
 )
 
 type testRawMetricsSource struct {

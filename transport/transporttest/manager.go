@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 type Options struct {

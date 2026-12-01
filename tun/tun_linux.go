@@ -18,10 +18,12 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/syx0310/hysteriaguard/rwcancel"
 	"golang.org/x/sys/unix"
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/rwcancel"
 )
+
+// IdealBatchSize is the preferred number of packets per TUN offload batch.
+const IdealBatchSize = 128
 
 const (
 	cloneDevicePath = "/dev/net/tun"
@@ -535,7 +537,7 @@ func (tun *NativeTun) initFromFlags(name string) error {
 				return
 			}
 			tun.vnetHdr = true
-			tun.batchSize = conn.IdealBatchSize
+			tun.batchSize = IdealBatchSize
 			// tunUDPOffloads were added in Linux v6.2. We do not return an
 			// error if they are unsupported at runtime.
 			tun.udpGSO = unix.IoctlSetInt(int(fd), unix.TUNSETOFFLOAD, tunTCPOffloads|tunUDPOffloads) == nil
@@ -591,7 +593,7 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		statusListenersShutdown: make(chan struct{}),
 		tcpGROTable:             newTCPGROTable(),
 		udpGROTable:             newUDPGROTable(),
-		toWrite:                 make([]int, 0, conn.IdealBatchSize),
+		toWrite:                 make([]int, 0, IdealBatchSize),
 	}
 
 	name, err := tun.Name()
@@ -658,7 +660,7 @@ func CreateUnmonitoredTUNFromFD(fd int) (Device, string, error) {
 		errors:      make(chan error, 5),
 		tcpGROTable: newTCPGROTable(),
 		udpGROTable: newUDPGROTable(),
-		toWrite:     make([]int, 0, conn.IdealBatchSize),
+		toWrite:     make([]int, 0, IdealBatchSize),
 	}
 	name, err := tun.Name()
 	if err != nil {

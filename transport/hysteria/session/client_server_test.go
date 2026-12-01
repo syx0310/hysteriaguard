@@ -11,6 +11,8 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"reflect"
@@ -22,7 +24,7 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 const testAuthority = "localhost"
@@ -99,19 +101,6 @@ func TestConnectIPEndToEnd(t *testing.T) {
 			t.Fatalf("server to client packet = %x, want %x", got, packet)
 		}
 	}
-	clientDatagrams := clientSession.DatagramStats()
-	serverDatagrams := serverSession.DatagramStats()
-	if clientDatagrams.QUIC.SendSubmitted < uint64(len(packets)) ||
-		clientDatagrams.QUIC.ReceiveAccepted < uint64(len(packets)) ||
-		clientDatagrams.HTTP3.ReceiveAccepted < uint64(len(packets)) {
-		t.Fatalf("client datagram stats = %+v", clientDatagrams)
-	}
-	if serverDatagrams.QUIC.SendSubmitted < uint64(len(packets)) ||
-		serverDatagrams.QUIC.ReceiveAccepted < uint64(len(packets)) ||
-		serverDatagrams.HTTP3.ReceiveAccepted < uint64(len(packets)) {
-		t.Fatalf("server datagram stats = %+v", serverDatagrams)
-	}
-
 	clientCapsule := &connectip.AddressRequest{Addresses: []connectip.Address{{
 		RequestID: 7,
 		Prefix:    netip.MustParsePrefix("192.0.2.0/24"),
@@ -694,13 +683,18 @@ func TestOpenSessionCancellationAbortsRequestStream(t *testing.T) {
 func TestFailedAuthenticationUsesMasqueradeWithout233(t *testing.T) {
 	var calls atomic.Int32
 	headers := make(chan http.Header, 1)
-	masquerade := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		calls.Add(1)
 		headers <- request.Header.Clone()
 		w.WriteHeader(connectip.SuccessStatus)
 		_, _ = w.Write([]byte("not a CONNECT-IP success"))
-	})
-	stack := newTestStack(t, DefaultLimits(), testAuthenticator, masquerade)
+	}))
+	t.Cleanup(backend.Close)
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack := newTestStack(t, DefaultLimits(), testAuthenticator, httputil.NewSingleHostReverseProxy(target))
 	client := stack.dialClient(t)
 	markers, err := connectip.NewSessionMarkerSet(64)
 	if err != nil {

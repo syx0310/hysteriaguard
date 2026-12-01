@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/fec"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/fec"
 )
 
 const maxConsecutiveMalformedIPPackets = 32
@@ -198,7 +198,8 @@ func (s *Session) recordProtocolViolationClose() {
 	s.receiveCounters.protocolViolationCloses.Add(1)
 }
 
-func (s *Session) connectIPDatagramStats() CONNECTIPDatagramStats {
+// DatagramStats snapshots authenticated CONNECT-IP receive counters.
+func (s *Session) DatagramStats() CONNECTIPDatagramStats {
 	if s == nil {
 		return CONNECTIPDatagramStats{}
 	}

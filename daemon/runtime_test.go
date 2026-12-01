@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria"
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/device"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria"
+	"github.com/syx0310/hysteriaguard/tun"
 )
 
 func TestRuntimeReloadRemovesAndReaddsCompleteCatalog(t *testing.T) {

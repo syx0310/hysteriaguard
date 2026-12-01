@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 func TestIPv4FragmentationNeeded(t *testing.T) {

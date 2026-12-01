@@ -12,7 +12,7 @@ const (
 	// Target unrecovered group probability <= 0.1% (~0.02% residual inner loss)
 	// so inner TCP CUBIC stays at full pipe utilization even at 10-15%+ link loss.
 	targetGroupFailureProb = 0.001
-	bypassLossThreshold    = 0.002 // <0.2% loss bypasses FEC to zero-copy Context ID 0
+	bypassLossThreshold    = 0.002 // <0.2% loss bypasses FEC with Context ID 0
 	bypassCleanWindows     = 16    // sustained zero-loss windows before returning to bypass
 	decreaseLossWindows    = 4     // consecutive windows with desired < parity before stepping down
 	decreaseCleanGroups    = 24

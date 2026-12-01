@@ -27,10 +27,10 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/pmtu"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
 )
 
 type managerLoopbackStack struct {
@@ -158,17 +158,17 @@ func TestManagerTokenQUICEndToEndMalformedPacketIsolationAndProtocolReconnect(t 
 	}
 }
 
-func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
+func TestManagerCompleteL3PacketsOverQUICDatagrams(t *testing.T) {
 	stack := newManagerLoopbackStack(t)
 	stack.start(t)
 	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
 	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
 
 	clientBefore := managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveOwnedDirectActive
+		return snapshot.Active
 	})
 	serverBefore := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveOwnedDirectActive
+		return snapshot.Active
 	})
 
 	clientIPv6 := netip.MustParseAddr("2001:db8:10::2").As16()
@@ -189,7 +189,7 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 		}
 	}
 	for index := range released {
-		managerAwaitSignal(t, released[index], fmt.Sprintf("owned packet %d serialization release", index))
+		managerAwaitSignal(t, released[index], fmt.Sprintf("packet %d send release", index))
 	}
 
 	var received [][]byte
@@ -199,7 +199,7 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 		})
 		for _, packet := range managerEventPackets(event) {
 			if packet.Headroom() != transport.PacketHeadroom {
-				t.Fatalf("receive-owned L3 headroom = %d, want %d", packet.Headroom(), transport.PacketHeadroom)
+				t.Fatalf("received L3 headroom = %d, want %d", packet.Headroom(), transport.PacketHeadroom)
 			}
 			received = append(received, append([]byte(nil), packet.Bytes()...))
 		}
@@ -209,58 +209,27 @@ func TestManagerCompleteL3MatrixUsesOwnedDirectQUICFastPath(t *testing.T) {
 		t.Fatalf("received L3 matrix = %x, want %x", received, packets)
 	}
 
+	wantCount := uint64(len(packets))
+	var wantBytes uint64
+	for _, packet := range packets {
+		wantBytes += uint64(len(packet))
+	}
 	clientAfter := managerWaitPeerMetrics(t, stack.client.Metrics(), stack.serverPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.QUICDatagram.OwnedSubmitted >= clientBefore.QUICDatagram.OwnedSubmitted+uint64(len(packets)) &&
-			snapshot.QUICDatagram.OwnedSerializationReleases >= clientBefore.QUICDatagram.OwnedSerializationReleases+uint64(len(packets))
+		return snapshot.TxPackets >= clientBefore.TxPackets+wantCount && snapshot.TxBytes >= clientBefore.TxBytes+wantBytes
 	})
-	if clientAfter.QUICDatagram.SendCopiedBytes != clientBefore.QUICDatagram.SendCopiedBytes ||
-		clientAfter.QUICDatagram.SendCopyAllocations != clientBefore.QUICDatagram.SendCopyAllocations ||
-		clientAfter.QUICDatagram.OwnedAbandonmentReleases != clientBefore.QUICDatagram.OwnedAbandonmentReleases {
-		t.Fatalf("client fast-path counters changed unexpectedly: before=%+v after=%+v", clientBefore.QUICDatagram, clientAfter.QUICDatagram)
-	}
 	serverAfter := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.HTTP3Datagram.ReceiveOwnedDirectActive &&
-			snapshot.HTTP3Datagram.ReceiveOwnedDirectDatagrams >= serverBefore.HTTP3Datagram.ReceiveOwnedDirectDatagrams+uint64(len(packets)) &&
-			snapshot.ReceiveOwnedAdoptions >= serverBefore.ReceiveOwnedAdoptions+uint64(len(packets))
+		return snapshot.RxPackets >= serverBefore.RxPackets+wantCount && snapshot.RxBytes >= serverBefore.RxBytes+wantBytes
 	})
-	if serverAfter.HTTP3Datagram.ReceiveQueueOverflowDrops != serverBefore.HTTP3Datagram.ReceiveQueueOverflowDrops ||
-		serverAfter.HTTP3Datagram.ReceiveDirectClosedDrops != serverBefore.HTTP3Datagram.ReceiveDirectClosedDrops ||
-		serverAfter.ReceiveFallbackCopies != serverBefore.ReceiveFallbackCopies ||
-		serverAfter.QUICDatagram.ReceiveAllocatorFallbacks != serverBefore.QUICDatagram.ReceiveAllocatorFallbacks ||
-		serverAfter.QUICDatagram.ReceiveLegacyCopyAllocations != serverBefore.QUICDatagram.ReceiveLegacyCopyAllocations ||
-		serverAfter.HTTP3Datagram.ReceiveLegacyCopyAllocations != serverBefore.HTTP3Datagram.ReceiveLegacyCopyAllocations {
-		t.Fatalf("server direct-path drops changed unexpectedly: before=%+v after=%+v", serverBefore.HTTP3Datagram, serverAfter.HTTP3Datagram)
-	}
-	if err := stack.client.Stop(); err != nil {
-		t.Fatal(err)
-	}
-	if err := stack.server.Stop(); err != nil {
-		t.Fatal(err)
-	}
-	for role, snapshot := range map[string]PeerMetricsSnapshot{
-		"client": managerPeerSnapshot(t, stack.client.Metrics(), stack.serverPeerID),
-		"server": managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID),
-	} {
-		if snapshot.QUICDatagram.ReceiveAllocatorAcquired != snapshot.QUICDatagram.ReceiveAllocatorReleased ||
-			snapshot.QUICDatagram.ReceiveAllocatorOutstanding != 0 {
-			t.Fatalf("%s receive allocator teardown = acquired %d released %d outstanding %d", role,
-				snapshot.QUICDatagram.ReceiveAllocatorAcquired,
-				snapshot.QUICDatagram.ReceiveAllocatorReleased,
-				snapshot.QUICDatagram.ReceiveAllocatorOutstanding,
-			)
-		}
+	if clientAfter.TxBytes-clientBefore.TxBytes != wantBytes || serverAfter.RxBytes-serverBefore.RxBytes != wantBytes {
+		t.Fatalf("sent and received byte counts = %d, %d, want %d", clientAfter.TxBytes-clientBefore.TxBytes, serverAfter.RxBytes-serverBefore.RxBytes, wantBytes)
 	}
 }
 
-func TestManagerAllocatorMetricsIncludeEventReleasedAfterStop(t *testing.T) {
+func TestManagerReceivedPacketSurvivesStopUntilReleased(t *testing.T) {
 	stack := newManagerLoopbackStack(t)
 	stack.start(t)
 	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
 	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
-	baseline := managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.Active && snapshot.HTTP3Datagram.ReceiveOwnedDirectActive
-	})
-
 	packetBytes := managerIPv4PacketProtocol(
 		[4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, connectip.IPProtocolICMP,
 		[]byte{8, 0, 0, 0, 0, 1, 0, 1},
@@ -273,27 +242,20 @@ func TestManagerAllocatorMetricsIncludeEventReleasedAfterStop(t *testing.T) {
 		return event.PeerID == stack.clientPeerID && managerEventIsPacket(event)
 	})
 	defer event.Release()
-	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.ReceiveOwnedAdoptions > baseline.ReceiveOwnedAdoptions &&
-			snapshot.QUICDatagram.ReceiveAllocatorAcquired > baseline.QUICDatagram.ReceiveAllocatorAcquired &&
-			snapshot.QUICDatagram.ReceiveAllocatorOutstanding > 0
-	})
-
 	if err := stack.client.Stop(); err != nil {
 		t.Fatal(err)
 	}
 	if err := stack.server.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	stopped := managerPeerSnapshot(t, stack.server.Metrics(), stack.clientPeerID)
-	if stopped.QUICDatagram.ReceiveAllocatorOutstanding == 0 {
-		t.Fatal("retired session hid the event-owned receive lease")
+	received := managerSingleEventPacket(t, event)
+	if !bytes.Equal(received.Bytes(), packetBytes) {
+		t.Fatalf("packet after stop = %x, want %x", received.Bytes(), packetBytes)
 	}
 	event.Release()
-	managerWaitPeerMetrics(t, stack.server.Metrics(), stack.clientPeerID, func(snapshot PeerMetricsSnapshot) bool {
-		return snapshot.QUICDatagram.ReceiveAllocatorAcquired == snapshot.QUICDatagram.ReceiveAllocatorReleased &&
-			snapshot.QUICDatagram.ReceiveAllocatorOutstanding == 0
-	})
+	if !received.Released() {
+		t.Fatal("event release left the packet live")
+	}
 }
 
 func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
@@ -308,7 +270,7 @@ func TestManagerRenoCongestionWindowObservedEndToEnd(t *testing.T) {
 		if active.controller != nil {
 			t.Fatalf("%s installed %T, want quic-go default Reno", role, active.controller)
 		}
-		if window, observed := active.observation.congestionWindow(); !observed || window <= 0 {
+		if window, observed := active.currentCongestionWindow(); !observed || window <= 0 {
 			t.Fatalf("%s Reno CWND = %d, observed=%v", role, window, observed)
 		}
 	}

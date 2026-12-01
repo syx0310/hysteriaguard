@@ -52,7 +52,7 @@ func NewEncoder(maxData int, controller *Controller) *Encoder {
 func (e *Encoder) Controller() *Controller { return e.controller }
 
 // Active reports whether FEC protection is currently enabled (parity > 0).
-// When false, callers should use the zero-copy Context ID 0 fast path.
+// When false, callers should use the standard Context ID 0 path.
 func (e *Encoder) Active() bool {
 	return e.controller.CurrentParity() > 0
 }

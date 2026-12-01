@@ -7,8 +7,8 @@ import (
 	"net/netip"
 	"testing"
 
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 func rawPeerID(value byte) (id transport.PeerID) {

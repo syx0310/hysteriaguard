@@ -18,12 +18,6 @@ const (
 	// this region is never transmitted, but transports may overwrite its tail
 	// with their own framing before serializing the packet.
 	PacketHeadroom = 16
-	// PacketReceiveFramingBytes covers an HTTP/3 Quarter Stream ID, CONNECT-IP
-	// Context ID, and optional extension framing (such as RS FEC headers).
-	// Receive pools retain this tail capacity so a maximum-MTU inner packet can
-	// still be copied once at the QUIC parser and then rebased to PacketHeadroom
-	// without a memmove.
-	PacketReceiveFramingBytes = 20
 
 	// MaxInnerPacketSize is the largest non-jumbogram IP packet accepted by the
 	// transport boundary.

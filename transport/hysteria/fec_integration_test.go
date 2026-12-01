@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 func TestFECNegotiatedAndFullMTUPacketsProtected(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 // AuthenticateFunc maps trusted connection and request credentials to a
@@ -323,10 +323,16 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		s.serveMasquerade(w, request)
 		return
 	}
+	// quic-go gives handlers an origin-form URL. Use the TLS connection's
+	// scheme when the request URL contains only the path.
+	scheme := request.URL.Scheme
+	if scheme == "" && request.TLS != nil {
+		scheme = "https"
+	}
 	authRequest, err := connectip.ParseRequestMetadata(connectip.RequestMetadata{
 		Method:    request.Method,
 		Protocol:  request.Proto,
-		Scheme:    request.URL.Scheme,
+		Scheme:    scheme,
 		Path:      request.URL.Path,
 		Authority: request.Host,
 		Header:    request.Header,
@@ -446,7 +452,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	w.WriteHeader(connectip.SuccessStatus)
-	stream := streamer.HTTPStream()
+	stream, err := streamer.HTTPStream()
+	if err != nil {
+		_ = state.conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeInternalError), "CONNECT-IP stream takeover failed")
+		return
+	}
 	session, err := newSession(state.conn, stream, s.limits, authentication.PeerID, authRequest, authResponse, func(closed *Session) {
 		state.release(closed)
 		s.removeSession(closed)

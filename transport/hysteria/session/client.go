@@ -13,7 +13,7 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
 // ClientConfig controls creation of one QUIC and HTTP/3 connection. Transport

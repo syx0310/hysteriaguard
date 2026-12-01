@@ -32,7 +32,7 @@ func TestQUICConfigUsesStandardDatagramNegotiation(t *testing.T) {
 		t.Fatalf("MaxDatagramFrameSize = %d", cfg.MaxDatagramFrameSize)
 	}
 	if cfg.InitialPacketSize != 0 {
-		t.Fatalf("InitialPacketSize overrides the fork default: %d", cfg.InitialPacketSize)
+		t.Fatalf("InitialPacketSize overrides the upstream default: %d", cfg.InitialPacketSize)
 	}
 	if cfg.OmitMaxDatagramFrameSize {
 		t.Fatal("max_datagram_frame_size must be advertised")
@@ -72,8 +72,8 @@ func TestQUICDatagramLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.CloseWithError(0, "test complete") })
-	if initialPacketSize := client.Config().InitialPacketSize; initialPacketSize != 1280 {
-		t.Fatalf("normalized InitialPacketSize = %d, want fork default 1280", initialPacketSize)
+	if initialPacketSize := client.InitialPacketSize(); initialPacketSize != 1280 {
+		t.Fatalf("effective initial packet size = %d, want loopback default 1280", initialPacketSize)
 	}
 
 	var server *quic.Conn

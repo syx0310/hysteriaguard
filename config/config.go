@@ -24,8 +24,8 @@ import (
 
 	toml "github.com/pelletier/go-toml/v2"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 const (

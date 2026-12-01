@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"golang.zx2c4.com/wireguard/transport/hysteria/congestion/brutal"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion/brutal"
 )
 
 const (

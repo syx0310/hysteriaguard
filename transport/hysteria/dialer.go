@@ -17,10 +17,10 @@ import (
 
 	quic "github.com/apernet/quic-go"
 
-	"golang.zx2c4.com/wireguard/config"
-	"golang.zx2c4.com/wireguard/transport"
-	"golang.zx2c4.com/wireguard/transport/hysteria/connectip"
-	"golang.zx2c4.com/wireguard/transport/hysteria/session"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 const maxResolvedEndpointAddresses = 64
@@ -208,16 +208,12 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 	if !ok {
 		return false, errors.New("dial peer TLS configuration is unavailable")
 	}
-	observeDefaultReno := peerMayUseDefaultReno(spec)
 	handshakeContext, cancelHandshake := context.WithTimeout(ctx, run.spec.transport.HandshakeTimeout())
-	if observeDefaultReno {
-		handshakeContext = withConnectionObservation(handshakeContext)
-	}
 	client, err := session.DialClient(
 		handshakeContext,
 		quicTransport,
 		net.UDPAddrFromAddrPort(remote),
-		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run, observeDefaultReno), Limits: run.limits},
+		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run), Limits: run.limits},
 	)
 	if err != nil {
 		cancelHandshake()
