@@ -61,3 +61,13 @@ AllowedIPs = 10.80.0.0/16
 # TLSCert = /etc/hysteriaguard/client-cert.pem
 # TLSKey = /etc/hysteriaguard/client-key.pem
 # AllowedIPs = 10.80.0.0/16
+
+# Point-to-point BGP / DN42 peer with Table = off (no AllowedIPs routes added).
+# Either assign a /31 via Address, or omit Address and add a peer route in PostUp.
+# [Interface]
+# Table = off
+# PostUp = /sbin/ip addr add dev %i 172.16.19.254/32 peer 172.16.73.254/32
+# [Peer]
+# Endpoint = vpn.example.org:4433
+# Token = env:HG_PEER_TOKEN
+# AllowedIPs = 0.0.0.0/0, ::/0
