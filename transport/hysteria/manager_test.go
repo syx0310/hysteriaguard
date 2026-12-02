@@ -320,8 +320,8 @@ func TestManagerRequiresExactCatalogQueueMapping(t *testing.T) {
 		t.Fatalf("UpdatePeer preserving incarnation: %v", err)
 	}
 	_, _, after, _ := peer.queue.Stats()
-	if before != want || after != before {
-		t.Fatalf("failed UpdatePeer changed queue limit from %d to %d", before, after)
+	if peer.queueBudget.Limit() != want || after != before {
+		t.Fatalf("failed UpdatePeer changed queue limit: budget=%d (want %d), bulk %d -> %d", peer.queueBudget.Limit(), want, before, after)
 	}
 }
 
@@ -671,7 +671,7 @@ func TestQueueGaugeOldGenerationCannotClearReplacement(t *testing.T) {
 func TestManagerQueueGaugeRebindsAfterPeerReAdd(t *testing.T) {
 	manager, peerID, _ := managerBatchFixture(t, false)
 	oldPeer := manager.peers[peerID]
-	_, _, queueBytes, _ := oldPeer.queue.Stats()
+	queueBytes := oldPeer.queueBudget.Limit()
 	if result := oldPeer.queue.Enqueue(transport.NewPacketCopy(make([]byte, 32))); !result.Accepted {
 		t.Fatalf("old generation enqueue = %+v", result)
 	}
@@ -1329,6 +1329,78 @@ func BenchmarkManagerSendAdmission(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestPeerTXQueueBudgetIncludesPriorityLane(t *testing.T) {
+	resolved, peerID := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{Resolver: managerTestResolver{err: errors.New("offline")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = manager.Close() }()
+
+	queueBytes := resolved.Peers()[0].QueueBytes()
+	if err := manager.AddPeer(peerID, transport.PeerConfig{TxQueueBytes: queueBytes, Incarnation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(context.Background(), transport.DeviceConfig{MaxInnerPacketSize: 1400, TUNBatchSize: 64, RunGeneration: 1}); err != nil {
+		t.Fatal(err)
+	}
+	identity := managerCurrentSendIdentity(manager, peerID)
+	peer := manager.peers[peerID]
+
+	// Saturate bulk lane with ordinary UDP packets (port 5000 -> bulk).
+	bulkPayload := make([]byte, 1200)
+	bulkPayload[0] = 0x45
+	bulkPayload[2] = byte(len(bulkPayload) >> 8)
+	bulkPayload[3] = byte(len(bulkPayload))
+	bulkPayload[9] = 17
+	bulkPayload[20], bulkPayload[21] = 0x13, 0x88
+	bulkPayload[22], bulkPayload[23] = 0x13, 0x88
+
+	bulkAccepted := 0
+	for range 4000 {
+		res := manager.Send(peerID, identity, managerPacketFromBytes(t, bulkPayload, nil))
+		if res.Accepted() {
+			bulkAccepted++
+		} else {
+			break
+		}
+	}
+	if bulkAccepted == 0 {
+		t.Fatal("expected bulk packets to be accepted")
+	}
+
+	// Even when bulk is completely saturated, priority traffic (ICMP) still
+	// has dedicated headroom, AND combined bulk + priority never exceeds TxQueueBytes.
+	icmpPayload := make([]byte, 64)
+	icmpPayload[0] = 0x45
+	icmpPayload[3] = 64
+	icmpPayload[9] = 1 // ICMP -> priority lane
+	prioAccepted := 0
+	for range 20000 {
+		res := manager.Send(peerID, identity, managerPacketFromBytes(t, icmpPayload, nil))
+		if res.Accepted() {
+			prioAccepted++
+		} else {
+			break
+		}
+	}
+	if prioAccepted == 0 {
+		t.Fatal("priority lane had no reserved headroom under bulk saturation")
+	}
+	bulkSnap := peer.queue.Snapshot()
+	prioSnap := peer.priorityQueue.Snapshot()
+	combined := bulkSnap.Bytes + prioSnap.Bytes
+	if combined > queueBytes {
+		t.Fatalf("combined bulk (%d) + priority (%d) = %d exceeds TxQueueBytes (%d)", bulkSnap.Bytes, prioSnap.Bytes, combined, queueBytes)
+	}
+	if got := peer.queueBudget.Used(); got != combined {
+		t.Fatalf("queueBudget.Used() = %d, want %d", got, combined)
+	}
+	if snap := managerPeerSnapshot(t, manager.Metrics(), peerID); snap.TxQueueBytes != int64(combined) {
+		t.Fatalf("metric TxQueueBytes = %d, want %d", snap.TxQueueBytes, combined)
 	}
 }
 

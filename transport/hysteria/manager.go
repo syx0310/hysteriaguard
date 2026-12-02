@@ -140,6 +140,7 @@ func (r *managerRun) beginStop() {
 
 type managedPeer struct {
 	id            transport.PeerID
+	queueBudget   *transport.QueueBudget
 	queue         *transport.PacketQueue
 	priorityQueue *transport.PacketQueue
 	sendWake      chan struct{}
@@ -801,6 +802,19 @@ func (m *Manager) stopLocked() transport.PacketReleaseCallbacks {
 	return callbacks
 }
 
+// peerTXQueueLimits splits a peer's total TX queue budget across its bulk and
+// priority lanes while both lanes share one QueueBudget ceiling of total bytes.
+// When total is at least 512 KiB, bulk is capped below total so control traffic
+// (TCP SYN/ACK, DNS, ICMP) always retains dedicated headroom under saturation.
+func peerTXQueueLimits(total int) (bulkMax, priorityMax int) {
+	priorityMax = min(total, 1<<20)
+	if total >= 512<<10 {
+		reserve := min(total/8, 256<<10)
+		return total - reserve, priorityMax
+	}
+	return total, priorityMax
+}
+
 func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) error {
 	if peerConfig.Incarnation == 0 {
 		return ErrPeerIncarnationMismatch
@@ -809,12 +823,16 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 	if queueLimit <= 0 || queueLimit > config.MaxQueueBytes {
 		return transport.ErrInvalidQueueLimit
 	}
-	queue, err := transport.NewPacketQueue(queueLimit)
+	queueBudget, err := transport.NewQueueBudget(queueLimit)
 	if err != nil {
 		return err
 	}
-	priorityLimit := min(queueLimit, 1<<20)
-	priorityQueue, err := transport.NewPacketQueue(priorityLimit)
+	bulkLimit, priorityLimit := peerTXQueueLimits(queueLimit)
+	queue, err := transport.NewPacketQueueWithBudget(bulkLimit, queueBudget)
+	if err != nil {
+		return err
+	}
+	priorityQueue, err := transport.NewPacketQueueWithBudget(priorityLimit, queueBudget)
 	if err != nil {
 		queue.Close()
 		return err
@@ -861,6 +879,7 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 	peerMetrics := m.metrics.peer(id)
 	peer := &managedPeer{
 		id:                 id,
+		queueBudget:        queueBudget,
 		queue:              queue,
 		priorityQueue:      priorityQueue,
 		sendWake:           make(chan struct{}, 1),
@@ -936,14 +955,21 @@ func (m *Manager) UpdatePeer(id transport.PeerID, peerConfig transport.PeerConfi
 	fingerprint := m.spec.resolved.Fingerprint()
 	m.mu.Unlock()
 
-	result, releases, err := peer.queue.SetMaxBytesDeferred(queueLimit)
+	bulkLimit, priorityLimit := peerTXQueueLimits(queueLimit)
+	if peer.queueBudget != nil {
+		if err := peer.queueBudget.SetLimit(queueLimit); err != nil {
+			m.opMu.Unlock()
+			return err
+		}
+	}
+	result, releases, err := peer.queue.SetMaxBytesDeferred(bulkLimit)
 	if err != nil {
 		m.opMu.Unlock()
 		return err
 	}
 	callbacks := releases.ReleaseDeferred()
 	if peer.priorityQueue != nil {
-		prioResult, prioReleases, prioErr := peer.priorityQueue.SetMaxBytesDeferred(min(queueLimit, 1<<20))
+		prioResult, prioReleases, prioErr := peer.priorityQueue.SetMaxBytesDeferred(priorityLimit)
 		if prioErr == nil {
 			callbacks.Append(prioReleases.ReleaseDeferred())
 			m.recordTXQueueDrops(peer.metrics, prioResult)

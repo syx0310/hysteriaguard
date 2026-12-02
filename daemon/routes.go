@@ -44,10 +44,11 @@ type CommandOutputRunner interface {
 }
 
 type OSRouteManager struct {
-	GOOS   string
-	Runner CommandRunner
-	Output CommandOutputRunner
-	Logger *slog.Logger
+	GOOS     string
+	Runner   CommandRunner
+	Output   CommandOutputRunner
+	LookPath func(string) (string, error)
+	Logger   *slog.Logger
 
 	// Entries are in installation order. A route discovered by a query is
 	// never owned and must survive both rollback and shutdown.
@@ -57,6 +58,23 @@ type OSRouteManager struct {
 	// config reloads. Keep it in sync even when the last default is removed.
 	markOverridden bool
 	socketMark     uint32
+}
+
+func (m *OSRouteManager) lookPath(file string) (string, error) {
+	if m.LookPath != nil {
+		return m.LookPath(file)
+	}
+	return exec.LookPath(file)
+}
+
+func (m *OSRouteManager) firewallBackend() string {
+	if _, err := m.lookPath("nft"); err == nil {
+		return "nft"
+	}
+	if _, err := m.lookPath("iptables"); err == nil {
+		return "iptables"
+	}
+	return ""
 }
 
 func (m *OSRouteManager) platform() string {
@@ -110,12 +128,15 @@ const (
 	prefixRoute entryKind = iota
 	markRule
 	suppressRule
+	connmarkFirewall
 )
 
 type routeEntry struct {
 	kind        entryKind
 	prefix      netip.Prefix
 	name, table string
+	backend     string // "nft" or "iptables" for connmarkFirewall
+	localV4     string // sorted unique local IPv4 addresses separated by ","
 }
 
 func (e routeEntry) family() string {
@@ -123,6 +144,101 @@ func (e routeEntry) family() string {
 		return "-4"
 	}
 	return "-6"
+}
+
+func localIPv4CSV(addrs []netip.Prefix) string {
+	var v4 []netip.Addr
+	for _, a := range addrs {
+		if a.IsValid() && a.Addr().Is4() {
+			v4 = append(v4, a.Addr())
+		}
+	}
+	if len(v4) == 0 {
+		return ""
+	}
+	slices.SortFunc(v4, netip.Addr.Compare)
+	v4 = slices.Compact(v4)
+	parts := make([]string, len(v4))
+	for i, addr := range v4 {
+		parts[i] = addr.String()
+	}
+	return strings.Join(parts, ",")
+}
+
+func connmarkTableName(name string) string {
+	var b strings.Builder
+	b.WriteString("hg-route-")
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func (e routeEntry) commands(goos string, add bool) []InterfaceCommand {
+	if e.kind == connmarkFirewall {
+		tableName := connmarkTableName(e.name)
+		if e.backend == "nft" {
+			if !add {
+				return []InterfaceCommand{{"nft", []string{"delete", "table", "ip", tableName}}}
+			}
+			rules := []string{
+				fmt.Sprintf("add table ip %s", tableName),
+				fmt.Sprintf("flush table ip %s", tableName),
+			}
+			if e.localV4 != "" {
+				rules = append(rules, fmt.Sprintf("add chain ip %s preraw { type filter hook prerouting priority raw; policy accept; }", tableName))
+				for addr := range strings.SplitSeq(e.localV4, ",") {
+					rules = append(rules, fmt.Sprintf("add rule ip %s preraw iifname != %q ip daddr %s fib saddr type != local drop", tableName, e.name, addr))
+				}
+			}
+			rules = append(rules,
+				fmt.Sprintf("add chain ip %s premangle { type filter hook prerouting priority mangle; policy accept; }", tableName),
+				fmt.Sprintf("add chain ip %s postmangle { type filter hook postrouting priority mangle; policy accept; }", tableName),
+				fmt.Sprintf("add rule ip %s postmangle meta l4proto udp meta mark %s ct mark set mark", tableName, e.table),
+				fmt.Sprintf("add rule ip %s premangle meta l4proto udp ct mark %s meta mark set ct mark", tableName, e.table),
+			)
+			return []InterfaceCommand{{"nft", []string{strings.Join(rules, "; ")}}}
+		}
+		op := "-A"
+		if !add {
+			op = "-D"
+		}
+		var cmds []InterfaceCommand
+		if e.localV4 != "" {
+			for addr := range strings.SplitSeq(e.localV4, ",") {
+				cmds = append(cmds, InterfaceCommand{"iptables", []string{
+					"-w", "-t", "raw", op, "PREROUTING",
+					"!", "-i", e.name, "-d", addr,
+					"-m", "addrtype", "!", "--src-type", "LOCAL",
+					"-j", "DROP",
+					"-m", "comment", "--comment", tableName,
+				}})
+			}
+		}
+		cmds = append(cmds,
+			InterfaceCommand{"iptables", []string{
+				"-w", "-t", "mangle", op, "POSTROUTING",
+				"-p", "udp", "-m", "mark", "--mark", e.table,
+				"-j", "CONNMARK", "--save-mark",
+				"-m", "comment", "--comment", tableName,
+			}},
+			InterfaceCommand{"iptables", []string{
+				"-w", "-t", "mangle", op, "PREROUTING",
+				"-p", "udp", "-m", "connmark", "--mark", e.table,
+				"-j", "CONNMARK", "--restore-mark",
+				"-m", "comment", "--comment", tableName,
+			}},
+		)
+		if !add {
+			slices.Reverse(cmds)
+		}
+		return cmds
+	}
+	return []InterfaceCommand{e.command(goos, add)}
 }
 
 func (e routeEntry) command(goos string, add bool) InterfaceCommand {
@@ -181,9 +297,29 @@ func (m *OSRouteManager) query(ctx context.Context, binary string, args ...strin
 }
 
 func (m *OSRouteManager) change(ctx context.Context, entry routeEntry, add bool) error {
-	cmd := entry.command(m.platform(), add)
-	if err := m.run(ctx, cmd.Binary, cmd.Args...); err != nil {
-		return fmt.Errorf("%s %s: %w", cmd.Binary, strings.Join(cmd.Args, " "), err)
+	cmds := entry.commands(m.platform(), add)
+	if !add {
+		var result error
+		for _, cmd := range cmds {
+			if err := m.run(ctx, cmd.Binary, cmd.Args...); err != nil {
+				result = errors.Join(result, fmt.Errorf("%s %s: %w", cmd.Binary, strings.Join(cmd.Args, " "), err))
+			}
+		}
+		return result
+	}
+	for i, cmd := range cmds {
+		if err := m.run(ctx, cmd.Binary, cmd.Args...); err != nil {
+			result := fmt.Errorf("%s %s: %w", cmd.Binary, strings.Join(cmd.Args, " "), err)
+			if i > 0 {
+				delCmds := entry.commands(m.platform(), false)
+				for j := len(delCmds) - i; j < len(delCmds); j++ {
+					if undoErr := m.run(context.Background(), delCmds[j].Binary, delCmds[j].Args...); undoErr != nil {
+						result = errors.Join(result, wrapRollbackError(fmt.Errorf("%s %s: %w", delCmds[j].Binary, strings.Join(delCmds[j].Args, " "), undoErr)))
+					}
+				}
+			}
+			return result
+		}
 	}
 	return nil
 }
@@ -278,6 +414,26 @@ func (m *OSRouteManager) Apply(ctx context.Context, name string, c *config.Resol
 			e.kind = markRule
 			entries = append(entries, e)
 			e.kind = suppressRule
+			entries = append(entries, e)
+			if m.platform() == "linux" && p.Addr().Is4() {
+				if backend := m.firewallBackend(); backend != "" {
+					entries = append(entries, routeEntry{
+						kind:    connmarkFirewall,
+						prefix:  p,
+						name:    name,
+						table:   e.table,
+						backend: backend,
+						localV4: localIPv4CSV(addrs),
+					})
+				} else {
+					logger := m.Logger
+					if logger == nil {
+						logger = slog.Default()
+					}
+					logger.Warn("neither nft nor iptables found; skipping IPv4 CONNMARK rules for strict rp_filter")
+				}
+			}
+			continue
 		case m.platform() != "linux" && slices.ContainsFunc(addrs, func(a netip.Prefix) bool {
 			return a.Bits() <= p.Bits() && a.Contains(p.Addr())
 		}):
@@ -328,7 +484,7 @@ func (m *OSRouteManager) reconcile(ctx context.Context, wanted []routeEntry, pro
 		if owned[e] {
 			continue
 		}
-		if probe && m.platform() == "linux" && e.table == "" {
+		if probe && m.platform() == "linux" && e.kind == prefixRoute && e.table == "" {
 			out, err := m.query(ctx, "ip", e.family(), "route", "show", "dev", e.name, "match", e.prefix.String())
 			if err != nil {
 				return fmt.Errorf("query matching route for %s: %w", e.prefix, err)

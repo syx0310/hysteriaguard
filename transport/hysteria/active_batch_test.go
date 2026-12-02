@@ -640,6 +640,61 @@ func TestActiveSessionNotCurrentRestoresWithoutSending(t *testing.T) {
 	active.peer.queue.Close()
 }
 
+func TestDormantWakeupShieldsFirstBulkPacketFromStaleDrop(t *testing.T) {
+	sender := &activeBatchSender{ceiling: 1400}
+	active, cancel := newActiveBatchFixture(t, sender, 1400, 64<<10)
+	defer cancel()
+
+	// Enable the priority+CoDel path in sendPackets by wiring priorityQueue/sendWake
+	// and a non-nil session placeholder (only a.session != nil is checked before CoDel).
+	prio, err := transport.NewPacketQueue(16 << 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prio.Close()
+	active.peer.priorityQueue = prio
+	active.peer.sendWake = make(chan struct{}, 1)
+	active.session = new(session.Session)
+
+	t0 := time.Unix(1000, 0)
+	ready := t0.Add(650 * time.Millisecond)
+	now := ready.Add(5 * time.Millisecond)
+	active.readyAt = ready
+	active.manager.options.Clock = func() time.Time { return now }
+
+	// Packet 1: queued 650ms before readyAt (within connect-wait window) -> must PASS.
+	// Packet 2: queued 6s before readyAt (exceeds 5s connect-wait window) -> must DROP.
+	var rel [2]atomic.Int32
+	p1 := activeBatchPacket(t, 1, 100, &rel[0])
+	p1.SetEnqueuedAt(t0)
+	p2 := activeBatchPacket(t, 2, 100, &rel[1])
+	p2.SetEnqueuedAt(ready.Add(-6 * time.Second))
+	active.peer.queue.Enqueue(p1)
+	active.peer.queue.Enqueue(p2)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		active.sendPackets()
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for active.peer.queue.Snapshot().Packets != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	active.peer.queue.Close()
+
+	calls := sender.snapshotCalls()
+	if len(calls) != 1 || len(calls[0].identities) != 1 || calls[0].identities[0] != 1 {
+		t.Fatalf("sent calls = %+v, want only packet 1", calls)
+	}
+	if got := active.peer.metrics.staleDrops.Load(); got != 1 {
+		t.Fatalf("staleDrops = %d, want 1 (only ancient 4s packet)", got)
+	}
+	requireActiveBatchReleaseCounts(t, rel[:])
+}
+
 type benchmarkActiveBatchSender struct {
 	calls atomic.Uint64
 }

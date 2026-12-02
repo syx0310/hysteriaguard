@@ -218,6 +218,43 @@ func TestSessionDrainsReorderedFECGroupAcrossReceives(t *testing.T) {
 	}
 }
 
+// When shard 0 is lost and traffic goes silent after shard 1 arrives, the
+// receive loop must actively wake on the FEC decoder's 25ms hold deadline and
+// deliver shard 1 without waiting for another datagram.
+func TestSessionFlushesHeldFECShardOnSilence(t *testing.T) {
+	stream := newFakeStream()
+	s, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	var feedbackSent atomic.Int32
+	s.EnableFECReceive(fec.NewDecoder(), time.Now, nil, func([]byte) {
+		feedbackSent.Add(1)
+	}, nil)
+
+	want := testIPv4Packet([]byte("tail-after-missing-shard-0"))
+	stream.received <- fec.MarshalDataDatagram(nil, 77, 0, 1, want)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	got, err := s.ReceivePacket(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ReceivePacket after silent FEC hold = %v (elapsed %s)", err, elapsed)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("received %x, want %x", got, want)
+	}
+	if elapsed < 15*time.Millisecond || elapsed > 150*time.Millisecond {
+		t.Fatalf("silent FEC flush elapsed = %s, want ~25ms", elapsed)
+	}
+	if feedbackSent.Load() != 1 {
+		t.Fatalf("feedbackSent = %d, want 1", feedbackSent.Load())
+	}
+}
+
 func TestSessionSendPacketsStopsAtFirstError(t *testing.T) {
 	limits := DefaultLimits()
 	limits.MaxPacketBytes = 128

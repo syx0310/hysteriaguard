@@ -121,6 +121,88 @@ func (r PacketReleases) ReleaseDeferred() PacketReleaseCallbacks {
 
 func (r PacketReleases) Len() int { return len(r.packets) }
 
+// QueueBudget enforces an aggregate byte ceiling across multiple PacketQueues
+// (such as a peer's bulk and priority TX lanes). Lock ordering is strictly
+// PacketQueue.mu -> QueueBudget.mu.
+type QueueBudget struct {
+	mu    sync.Mutex
+	used  int
+	limit int
+}
+
+func NewQueueBudget(limit int) (*QueueBudget, error) {
+	if limit <= 0 {
+		return nil, ErrInvalidQueueLimit
+	}
+	return &QueueBudget{limit: limit}, nil
+}
+
+func (b *QueueBudget) Limit() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	limit := b.limit
+	b.mu.Unlock()
+	return limit
+}
+
+func (b *QueueBudget) Used() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	used := b.used
+	b.mu.Unlock()
+	return used
+}
+
+func (b *QueueBudget) SetLimit(limit int) error {
+	if b == nil {
+		return nil
+	}
+	if limit <= 0 {
+		return ErrInvalidQueueLimit
+	}
+	b.mu.Lock()
+	b.limit = limit
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *QueueBudget) tryReserve(n int) bool {
+	if b == nil || n == 0 {
+		return true
+	}
+	b.mu.Lock()
+	if n > b.limit-b.used {
+		b.mu.Unlock()
+		return false
+	}
+	b.used += n
+	b.mu.Unlock()
+	return true
+}
+
+func (b *QueueBudget) release(n int) {
+	if b == nil || n == 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	b.mu.Unlock()
+}
+
+func (b *QueueBudget) overLimit() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	over := b.used - b.limit
+	b.mu.Unlock()
+	return over
+}
+
 // PacketQueue is a single-consumer FIFO bounded by payload backing storage and
 // packet count. Pool packets are charged at their full reusable payload
 // capacity rather than their visible payload length. The ring grows lazily up
@@ -135,6 +217,7 @@ type PacketQueue struct {
 	count    int
 	bytes    int
 	maxBytes int
+	budget   *QueueBudget
 	closed   bool
 	notify   chan struct{}
 
@@ -142,12 +225,17 @@ type PacketQueue struct {
 }
 
 func NewPacketQueue(maxBytes int) (*PacketQueue, error) {
+	return NewPacketQueueWithBudget(maxBytes, nil)
+}
+
+func NewPacketQueueWithBudget(maxBytes int, budget *QueueBudget) (*PacketQueue, error) {
 	if maxBytes <= 0 {
 		return nil, ErrInvalidQueueLimit
 	}
 	return &PacketQueue{
 		items:    make([]*Packet, initialPacketQueueCapacity),
 		maxBytes: maxBytes,
+		budget:   budget,
 		notify:   make(chan struct{}, 1),
 	}, nil
 }
@@ -243,7 +331,9 @@ func (q *PacketQueue) popFrontLocked() *Packet {
 	q.items[q.head] = nil
 	q.head = (q.head + 1) % len(q.items)
 	q.count--
-	q.bytes -= packet.AccountedSize()
+	cost := packet.AccountedSize()
+	q.bytes -= cost
+	q.budget.release(cost)
 	if q.count == 0 {
 		q.drainSignal()
 	}
@@ -258,7 +348,9 @@ func (q *PacketQueue) popBackLocked() *Packet {
 	packet := q.items[index]
 	q.items[index] = nil
 	q.count--
-	q.bytes -= packet.AccountedSize()
+	cost := packet.AccountedSize()
+	q.bytes -= cost
+	q.budget.release(cost)
 	if q.count == 0 {
 		q.head = 0
 		q.drainSignal()
@@ -266,8 +358,22 @@ func (q *PacketQueue) popBackLocked() *Packet {
 	return packet
 }
 
+func (q *PacketQueue) exceedsMaxLocked(packetCost int) bool {
+	if packetCost > q.maxBytes {
+		return true
+	}
+	return q.budget != nil && packetCost > q.budget.Limit()
+}
+
 func (q *PacketQueue) canFitLocked(packetCost int) bool {
 	return q.count < MaxQueuedPackets && packetCost <= q.maxBytes-q.bytes
+}
+
+func (q *PacketQueue) reserveFitLocked(packetCost int) bool {
+	if !q.canFitLocked(packetCost) {
+		return false
+	}
+	return q.budget.tryReserve(packetCost)
 }
 
 func (q *PacketQueue) Enqueue(packet *Packet) EnqueueResult {
@@ -301,7 +407,7 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 		}, PacketReleases{packets: []*Packet{packet}}
 	}
 	packetCost := packet.AccountedSize()
-	if packetCost > q.maxBytes {
+	if q.exceedsMaxLocked(packetCost) {
 		q.mu.Unlock()
 		return EnqueueResult{
 			Reason:         QueueDropPacketTooLarge,
@@ -310,7 +416,7 @@ func (q *PacketQueue) EnqueueDeferred(packet *Packet) (EnqueueResult, PacketRele
 		}, PacketReleases{packets: []*Packet{packet}}
 	}
 
-	if !q.canFitLocked(packetCost) {
+	if !q.reserveFitLocked(packetCost) {
 		q.mu.Unlock()
 		return EnqueueResult{
 			Reason:         QueueDropTail,
@@ -364,12 +470,12 @@ func (q *PacketQueue) EnqueueBatchDeferred(packets []*Packet) (BatchEnqueueResul
 			continue
 		}
 		packetCost := packet.AccountedSize()
-		if packetCost > q.maxBytes {
+		if q.exceedsMaxLocked(packetCost) {
 			result.addDrop(QueueDropPacketTooLarge, 1, packet.Len())
 			dropped = append(dropped, packet)
 			continue
 		}
-		if !q.canFitLocked(packetCost) {
+		if !q.reserveFitLocked(packetCost) {
 			queueFull = true
 			result.addDrop(QueueDropTail, 1, packet.Len())
 			dropped = append(dropped, packet)
@@ -418,7 +524,7 @@ func (q *PacketQueue) PrependBatchDeferred(packets []*Packet) (BatchEnqueueResul
 			dropped = append(dropped, packet)
 			continue
 		}
-		if packet.AccountedSize() > q.maxBytes {
+		if q.exceedsMaxLocked(packet.AccountedSize()) {
 			result.addDrop(QueueDropPacketTooLarge, 1, packet.Len())
 			dropped = append(dropped, packet)
 			continue
@@ -431,15 +537,26 @@ func (q *PacketQueue) PrependBatchDeferred(packets []*Packet) (BatchEnqueueResul
 		validBytes += int64(packet.AccountedSize())
 	}
 	retained := len(valid)
-	overCapacity := func() bool {
-		return q.count+retained > MaxQueuedPackets || int64(q.bytes)+validBytes > int64(q.maxBytes)
+	reserved := false
+	fits := func() bool {
+		if q.count+retained > MaxQueuedPackets || int64(q.bytes)+validBytes > int64(q.maxBytes) {
+			return false
+		}
+		if validBytes == 0 || q.budget == nil {
+			return true
+		}
+		if q.budget.tryReserve(int(validBytes)) {
+			reserved = true
+			return true
+		}
+		return false
 	}
-	for q.count != 0 && overCapacity() {
+	for q.count != 0 && !fits() {
 		packet := q.popBackLocked()
 		result.addDrop(QueueDropTail, 1, packet.Len())
 		dropped = append(dropped, packet)
 	}
-	for retained != 0 && overCapacity() {
+	for retained != 0 && !reserved && !fits() {
 		retained--
 		packet := valid[retained]
 		validBytes -= int64(packet.AccountedSize())
@@ -544,7 +661,7 @@ func (q *PacketQueue) SetMaxBytesDeferred(maxBytes int) (EnqueueResult, PacketRe
 	q.maxBytes = maxBytes
 	var dropped []*Packet
 	var droppedBytes int
-	for q.bytes > q.maxBytes {
+	for q.count != 0 && (q.bytes > q.maxBytes || q.budget.overLimit() > 0) {
 		tail := q.popBackLocked()
 		droppedBytes += tail.Len()
 		dropped = append(dropped, tail)

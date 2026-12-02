@@ -3,7 +3,9 @@
 package fec
 
 import (
+	"cmp"
 	"container/heap"
+	"slices"
 	"time"
 )
 
@@ -362,56 +364,104 @@ func (d *Decoder) finishGroup(now time.Time, g *rxGroup, missing, recovered uint
 	}
 }
 
+func (d *Decoder) groupDeadline(g *rxGroup) time.Time {
+	wait := decoderGroupTTL
+	if int32(d.latestGroupID-g.groupID) >= 2 && decoderReorderingWait < wait {
+		wait = decoderReorderingWait
+	}
+	if g.dataCount > g.nextDeliver && decoderHoldMaxWait < wait {
+		wait = decoderHoldMaxWait
+	}
+	return g.created.Add(wait)
+}
+
+// NextDeadline reports the earliest time at which any open group will expire
+// or release held shards even if no further datagrams arrive.
+func (d *Decoder) NextDeadline() (time.Time, bool) {
+	if len(d.expiry) == 0 {
+		return time.Time{}, false
+	}
+	earliest := d.groupDeadline(d.expiry[0])
+	for _, g := range d.expiry[1:] {
+		if deadline := d.groupDeadline(g); deadline.Before(earliest) {
+			earliest = deadline
+		}
+	}
+	return earliest, true
+}
+
+// FlushExpired expires open groups whose hold, reordering, or TTL deadline has
+// elapsed at now and returns their undelivered shards and loss feedback.
+func (d *Decoder) FlushExpired(now time.Time) DecodeResult {
+	var res DecodeResult
+	d.maybeExpire(now, &res)
+	return res
+}
+
+func (d *Decoder) expireGroup(now time.Time, g *rxGroup, res *DecodeResult) {
+	d.flushAllUndelivered(g, res)
+	var fb Feedback
+	var missing uint8
+	if g.k > 0 {
+		missing = uint8(max(0, g.k-g.dataCount))
+		fb = Feedback{
+			GroupID:   g.groupID,
+			Epoch:     g.epoch,
+			Total:     uint8(g.k),
+			Missing:   missing,
+			Recovered: 0,
+		}
+	} else {
+		missing = 1
+		fb = Feedback{
+			GroupID:   g.groupID,
+			Epoch:     g.epoch,
+			Total:     0,
+			Missing:   1,
+			Recovered: 0,
+		}
+	}
+	res.Feedback = append(res.Feedback, fb)
+	d.removeOpenGroup(g)
+	d.recordCompleted(&doneGroup{
+		groupID:   g.groupID,
+		epoch:     g.epoch,
+		finalized: now,
+		k:         uint8(g.k),
+		delivered: g.delivered,
+		rebuilt:   g.rebuilt,
+		missing:   missing,
+		recovered: 0,
+	})
+}
+
 func (d *Decoder) maybeExpire(now time.Time, res *DecodeResult) {
 	// Fast-expire open groups that have fallen behind latestGroupID AND waited
 	// past the reordering window, or exceeded the bounded hold time. Always flush
 	// any held shards in ascending order and record completed dedup state.
-	for len(d.expiry) > 0 {
-		g := d.expiry[0]
-		behind := int32(d.latestGroupID - g.groupID)
-		age := now.Sub(g.created)
-		hasHeld := g.dataCount > g.nextDeliver
-		expired := age > decoderGroupTTL ||
-			(behind >= 2 && age > decoderReorderingWait) ||
-			(hasHeld && age > decoderHoldMaxWait)
-		if expired {
-			d.flushAllUndelivered(g, res)
-			var fb Feedback
-			var missing uint8
-			if g.k > 0 {
-				missing = uint8(max(0, g.k-g.dataCount))
-				fb = Feedback{
-					GroupID:   g.groupID,
-					Epoch:     g.epoch,
-					Total:     uint8(g.k),
-					Missing:   missing,
-					Recovered: 0,
-				}
-			} else {
-				missing = 1
-				fb = Feedback{
-					GroupID:   g.groupID,
-					Epoch:     g.epoch,
-					Total:     0,
-					Missing:   1,
-					Recovered: 0,
-				}
+	// expiry is a min-heap ordered by created time and no wait window is shorter
+	// than decoderReorderingWait, so skip scanning while the oldest group is young.
+	if len(d.expiry) > 0 && now.Sub(d.expiry[0].created) >= decoderReorderingWait {
+		var expired []*rxGroup
+		for _, g := range d.expiry {
+			if !now.Before(d.groupDeadline(g)) {
+				expired = append(expired, g)
 			}
-			res.Feedback = append(res.Feedback, fb)
-			d.removeOpenGroup(g)
-			d.recordCompleted(&doneGroup{
-				groupID:   g.groupID,
-				epoch:     g.epoch,
-				finalized: now,
-				k:         uint8(g.k),
-				delivered: g.delivered,
-				rebuilt:   g.rebuilt,
-				missing:   missing,
-				recovered: 0,
-			})
-			continue
 		}
-		break
+		if len(expired) > 1 {
+			slices.SortFunc(expired, func(a, b *rxGroup) int {
+				if !a.created.Equal(b.created) {
+					if a.created.Before(b.created) {
+						return -1
+					}
+					return 1
+				}
+				return cmp.Compare(a.groupID, b.groupID)
+			})
+		}
+		for _, g := range expired {
+			d.expireGroup(now, g, res)
+		}
 	}
 	// Periodically prune old completed deduplication records.
 	if d.lastSweep.IsZero() || now.Sub(d.lastSweep) > 250*time.Millisecond {

@@ -912,6 +912,74 @@ func TestPacketQueueBatchBoundsPacketCount(t *testing.T) {
 	}
 }
 
+func TestPacketQueueSharedBudget(t *testing.T) {
+	budget, err := NewQueueBudget(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bulk, err := NewPacketQueueWithBudget(80, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prio, err := NewPacketQueueWithBudget(60, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bulk.Close()
+	defer prio.Close()
+
+	// Fill bulk to its 80-byte lane cap; 20 bytes remain reserved in shared budget.
+	if res := bulk.Enqueue(NewPacketCopy(make([]byte, 80))); !res.Accepted {
+		t.Fatalf("bulk enqueue 80 = %+v", res)
+	}
+	if res := bulk.Enqueue(NewPacketCopy(make([]byte, 1))); res.Accepted || res.Reason != QueueDropTail {
+		t.Fatalf("bulk overflow = %+v", res)
+	}
+	// Priority lane can use the reserved 20 bytes, but cannot push combined total > 100.
+	if res := prio.Enqueue(NewPacketCopy(make([]byte, 20))); !res.Accepted {
+		t.Fatalf("prio enqueue 20 = %+v", res)
+	}
+	if res := prio.Enqueue(NewPacketCopy(make([]byte, 1))); res.Accepted || res.Reason != QueueDropTail {
+		t.Fatalf("combined budget overflow = %+v", res)
+	}
+	if got := budget.Used(); got != 100 {
+		t.Fatalf("budget.Used() = %d, want 100", got)
+	}
+
+	// Dequeue bulk packet and prepend two packets (one must drop on shared budget).
+	p, ok := bulk.TryDequeue()
+	if !ok {
+		t.Fatal("expected bulk packet")
+	}
+	if got := budget.Used(); got != 20 {
+		t.Fatalf("budget.Used() after dequeue = %d, want 20", got)
+	}
+	prepRes, prepRel := bulk.PrependBatchDeferred([]*Packet{p, NewPacketCopy(make([]byte, 10))})
+	prepRel.Release()
+	if prepRes.AcceptedPackets != 1 || prepRes.Tail.Packets != 1 || budget.Used() != 100 {
+		t.Fatalf("prepend with shared budget = %+v, used=%d", prepRes, budget.Used())
+	}
+
+	// Shrinking shared budget trims bulk first, then priority if needed.
+	if err := budget.SetLimit(50); err != nil {
+		t.Fatal(err)
+	}
+	trimBulk, err := bulk.SetMaxBytes(40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trimBulk.DroppedPackets != 1 || budget.Used() != 20 {
+		t.Fatalf("trim bulk = %+v, used=%d", trimBulk, budget.Used())
+	}
+	if _, err := prio.SetMaxBytes(50); err != nil {
+		t.Fatal(err)
+	}
+	prio.Drain()
+	if budget.Used() != 0 {
+		t.Fatalf("budget.Used() after drain = %d, want 0", budget.Used())
+	}
+}
+
 func TestPacketQueueDequeueBatchWaitsAndStops(t *testing.T) {
 	queue, err := NewPacketQueue(16)
 	if err != nil {

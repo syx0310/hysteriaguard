@@ -469,17 +469,53 @@ func (s *Session) ReceivePacketsBorrowedBatch(ctx context.Context, dst [][]byte)
 			}
 			return n, nil
 		}
-		wire, err := s.stream.ReceiveDatagram(ctx)
+		fecCfg := s.fecReceive.Load()
+		recvCtx := ctx
+		var cancelWait context.CancelFunc
+		var fecDeadline time.Time
+		if fecCfg != nil && fecCfg.decoder != nil {
+			if deadline, ok := fecCfg.decoder.NextDeadline(); ok {
+				now := fecCfg.now()
+				if !now.Before(deadline) {
+					if n, done, flushErr := s.flushFECExpired(fecCfg, now, dst); done {
+						return n, flushErr
+					}
+					continue
+				}
+				fecDeadline = deadline
+				wait := deadline.Sub(now)
+				if wait < time.Millisecond {
+					wait = time.Millisecond
+				}
+				recvCtx, cancelWait = context.WithTimeout(ctx, wait)
+			}
+		}
+		wire, err := s.stream.ReceiveDatagram(recvCtx)
+		if cancelWait != nil {
+			cancelWait()
+		}
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil {
 				return 0, cause
+			}
+			if cancelWait != nil && errors.Is(err, context.DeadlineExceeded) {
+				flushNow := fecCfg.now()
+				if flushNow.Before(fecDeadline) {
+					flushNow = fecDeadline
+				}
+				if n, done, flushErr := s.flushFECExpired(fecCfg, flushNow, dst); done {
+					return n, flushErr
+				}
+				continue
 			}
 			if s.closed.Load() {
 				return 0, s.checkOpen()
 			}
 			return 0, fmt.Errorf("receive packet: %w", err)
 		}
-		fecCfg := s.fecReceive.Load()
+		if fecCfg == nil {
+			fecCfg = s.fecReceive.Load()
+		}
 		if fecCfg == nil {
 			packet, disposition, err := s.classifyReceivedDatagram(wire)
 			switch disposition {
@@ -579,8 +615,37 @@ func (s *Session) ReceiveCapsule(ctx context.Context) (connectip.Capsule, error)
 	}
 }
 
+func (s *Session) flushFECExpired(cfg *fecReceiveConfig, now time.Time, dst [][]byte) (int, bool, error) {
+	if cfg == nil || cfg.decoder == nil {
+		return 0, false, nil
+	}
+	res := cfg.decoder.FlushExpired(now)
+	fecPackets, disposition, err := s.finalizeFECDecodeResult(res, cfg)
+	switch disposition {
+	case receiveDatagramFatal:
+		s.finish(fmt.Errorf("receive packet: %w", err))
+		return copy(dst, fecPackets), true, s.checkOpen()
+	case receiveDatagramFECPackets:
+		n := copy(dst, fecPackets)
+		if n < len(fecPackets) {
+			clear(fecPackets[:n])
+			s.fecPending = fecPackets[n:]
+		}
+		return n, true, nil
+	default:
+		return 0, false, nil
+	}
+}
+
 func (s *Session) Close() error {
-	s.finish(ErrClosed)
+	return s.CloseWithError(ErrClosed)
+}
+
+func (s *Session) CloseWithError(err error) error {
+	if err == nil {
+		err = ErrClosed
+	}
+	s.finish(err)
 	// A blocked SendDatagram owns this token until closing the stream wakes it.
 	// Taking it here preserves Close's guarantee that no sender is left behind.
 	<-s.sendDatagram

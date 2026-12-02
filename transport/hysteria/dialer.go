@@ -20,6 +20,7 @@ import (
 	"github.com/syx0310/hysteriaguard/config"
 	"github.com/syx0310/hysteriaguard/transport"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
@@ -102,7 +103,7 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 			return
 		}
 		wasActive, err := m.dialPeerOnce(attemptCtx, run, peer, spec)
-		if wasActive {
+		if wasActive && !errors.Is(err, pmtu.ErrMinimumMTUUnavailable) {
 			backoff = minimumBackoff
 		}
 		var idleErr *quic.IdleTimeoutError

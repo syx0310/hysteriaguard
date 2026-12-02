@@ -24,7 +24,13 @@ type routeRecorder struct {
 
 func testRoutes(goos string) (*OSRouteManager, *routeRecorder) {
 	rec := &routeRecorder{output: map[string]string{}, fail: map[string]error{}}
-	return &OSRouteManager{GOOS: goos, Runner: rec, Output: rec}, rec
+	lookPath := func(name string) (string, error) {
+		if name == "nft" {
+			return "/usr/sbin/nft", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	return &OSRouteManager{GOOS: goos, Runner: rec, Output: rec, LookPath: lookPath}, rec
 }
 
 func (rec *routeRecorder) Output(ctx context.Context, binary string, args ...string) ([]byte, error) {
@@ -158,12 +164,14 @@ func TestLinuxDualStackDefaultRoutes(t *testing.T) {
 	if !slices.Equal(marks, []uint32{51824}) {
 		t.Fatalf("socket marks = %v", marks)
 	}
+	nftAdd := `nft add table ip hg-route-tun0; flush table ip hg-route-tun0; add chain ip hg-route-tun0 preraw { type filter hook prerouting priority raw; policy accept; }; add rule ip hg-route-tun0 preraw iifname != "tun0" ip daddr 172.16.0.0 fib saddr type != local drop; add chain ip hg-route-tun0 premangle { type filter hook prerouting priority mangle; policy accept; }; add chain ip hg-route-tun0 postmangle { type filter hook postrouting priority mangle; policy accept; }; add rule ip hg-route-tun0 postmangle meta l4proto udp meta mark 51824 ct mark set mark; add rule ip hg-route-tun0 premangle meta l4proto udp ct mark 51824 meta mark set ct mark`
 	rec.expect(t, "ip -4 -N rule show", "ip -6 -N rule show",
 		"ip -4 route show table 51822", "ip -4 route show table 51823", "ip -6 route show table 51823",
 		"ip -4 route show table 51824", "ip -6 route show table 51824",
 		"ip -4 route add 0.0.0.0/0 dev tun0 table 51824",
 		"ip -4 rule add not fwmark 51824 table 51824", "ip -4 rule add table main suppress_prefixlength 0",
 		"sysctl -n net.ipv4.conf.all.src_valid_mark", "sysctl -q -w net.ipv4.conf.all.src_valid_mark=1",
+		nftAdd,
 		"ip -6 route add ::/0 dev tun0 table 51824", "ip -6 rule add not fwmark 51824 table 51824", "ip -6 rule add table main suppress_prefixlength 0")
 	if _, err := m.Apply(t.Context(), "tun0", c, setMark); err != nil {
 		t.Fatal(err)
@@ -173,10 +181,12 @@ func TestLinuxDualStackDefaultRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.expect(t, "ip -6 rule del table main suppress_prefixlength 0", "ip -6 rule del not fwmark 51824 table 51824", "ip -6 route del ::/0 dev tun0 table 51824",
+		"nft delete table ip hg-route-tun0",
 		"ip -4 rule del table main suppress_prefixlength 0", "ip -4 rule del not fwmark 51824 table 51824", "ip -4 route del 0.0.0.0/0 dev tun0 table 51824")
 }
 
 func TestExplicitMarkAndBestEffortSysctl(t *testing.T) {
+	nftAdd := `nft add table ip hg-route-tun0; flush table ip hg-route-tun0; add chain ip hg-route-tun0 preraw { type filter hook prerouting priority raw; policy accept; }; add rule ip hg-route-tun0 preraw iifname != "tun0" ip daddr 172.16.0.0 fib saddr type != local drop; add chain ip hg-route-tun0 premangle { type filter hook prerouting priority mangle; policy accept; }; add chain ip hg-route-tun0 postmangle { type filter hook postrouting priority mangle; policy accept; }; add rule ip hg-route-tun0 postmangle meta l4proto udp meta mark 126 ct mark set mark; add rule ip hg-route-tun0 premangle meta l4proto udp ct mark 126 meta mark set ct mark`
 	for _, tc := range []struct{ value, fail string }{
 		{"1", ""}, {"", "sysctl -n net.ipv4.conf.all.src_valid_mark"}, {"0", "sysctl -q -w net.ipv4.conf.all.src_valid_mark=1"},
 	} {
@@ -193,6 +203,7 @@ func TestExplicitMarkAndBestEffortSysctl(t *testing.T) {
 		if tc.value == "0" {
 			want = append(want, tc.fail)
 		}
+		want = append(want, nftAdd)
 		rec.expect(t, want...)
 		if strings.Contains(log.String(), "WARN") != (tc.fail != "") {
 			t.Fatalf("warnings: %q", log.String())
@@ -358,4 +369,79 @@ func TestRouteReloadAfterCoveringPrefixRemoved(t *testing.T) {
 	delete(rec.output, query)
 	apply(child)
 	rec.expect(t, "ip -4 route del 10.0.0.0/8 dev tun0", query, "ip -4 route add 10.1.0.0/16 dev tun0")
+}
+
+func TestLinuxIPv4ConnmarkIPTablesFallbackAndRollback(t *testing.T) {
+	m, rec := testRoutes("linux")
+	m.LookPath = func(name string) (string, error) {
+		if name == "iptables" {
+			return "/usr/sbin/iptables", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "1"
+	c := routeConfig(t, "auto", 51820, "0.0.0.0/0")
+	if _, err := m.Apply(t.Context(), "tun0", c, nil); err != nil {
+		t.Fatal(err)
+	}
+	rawAdd := "iptables -w -t raw -A PREROUTING ! -i tun0 -d 172.16.0.0 -m addrtype ! --src-type LOCAL -j DROP -m comment --comment hg-route-tun0"
+	postAdd := "iptables -w -t mangle -A POSTROUTING -p udp -m mark --mark 51820 -j CONNMARK --save-mark -m comment --comment hg-route-tun0"
+	preAdd := "iptables -w -t mangle -A PREROUTING -p udp -m connmark --mark 51820 -j CONNMARK --restore-mark -m comment --comment hg-route-tun0"
+	rec.expect(t,
+		"ip -4 route add 0.0.0.0/0 dev tun0 table 51820",
+		"ip -4 rule add not fwmark 51820 table 51820",
+		"ip -4 rule add table main suppress_prefixlength 0",
+		"sysctl -n net.ipv4.conf.all.src_valid_mark",
+		rawAdd, postAdd, preAdd,
+	)
+
+	rawDel := strings.Replace(rawAdd, " -A ", " -D ", 1)
+	postDel := strings.Replace(postAdd, " -A ", " -D ", 1)
+	preDel := strings.Replace(preAdd, " -A ", " -D ", 1)
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rec.expect(t,
+		preDel, postDel, rawDel,
+		"ip -4 rule del table main suppress_prefixlength 0",
+		"ip -4 rule del not fwmark 51820 table 51820",
+		"ip -4 route del 0.0.0.0/0 dev tun0 table 51820",
+	)
+
+	// Partial failure on 3rd iptables rule rolls back the first two rules AND ip rules/routes.
+	rec.fail[preAdd] = errors.New("xt_connmark missing")
+	if _, err := m.Apply(t.Context(), "tun0", c, nil); !errors.Is(err, rec.fail[preAdd]) {
+		t.Fatalf("Apply = %v, want injected error", err)
+	}
+	rec.expect(t,
+		"ip -4 route add 0.0.0.0/0 dev tun0 table 51820",
+		"ip -4 rule add not fwmark 51820 table 51820",
+		"ip -4 rule add table main suppress_prefixlength 0",
+		"sysctl -n net.ipv4.conf.all.src_valid_mark",
+		rawAdd, postAdd, preAdd,
+		postDel, rawDel,
+		"ip -4 rule del table main suppress_prefixlength 0",
+		"ip -4 rule del not fwmark 51820 table 51820",
+		"ip -4 route del 0.0.0.0/0 dev tun0 table 51820",
+	)
+}
+
+func TestLinuxIPv4ConnmarkMissingToolsWarns(t *testing.T) {
+	m, rec := testRoutes("linux")
+	m.LookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	var log bytes.Buffer
+	m.Logger = slog.New(slog.NewTextHandler(&log, nil))
+	rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "1"
+	if _, err := m.Apply(t.Context(), "tun0", routeConfig(t, "auto", 51820, "0.0.0.0/0"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "WARN") || !strings.Contains(log.String(), "CONNMARK") {
+		t.Fatalf("expected CONNMARK missing-tools warning, got %q", log.String())
+	}
+	rec.expect(t,
+		"ip -4 route add 0.0.0.0/0 dev tun0 table 51820",
+		"ip -4 rule add not fwmark 51820 table 51820",
+		"ip -4 rule add table main suppress_prefixlength 0",
+		"sysctl -n net.ipv4.conf.all.src_valid_mark",
+	)
 }

@@ -189,6 +189,63 @@ func TestControllerZeroLossBypassAndHighLossRamp(t *testing.T) {
 	}
 }
 
+func TestDecoderNextDeadlineAndFlushExpired(t *testing.T) {
+	dec := NewDecoder()
+	if _, ok := dec.NextDeadline(); ok {
+		t.Fatal("empty decoder reported a deadline")
+	}
+	t0 := time.Unix(100, 0)
+
+	// Group 10 receives shard 0 in-order (no held shards -> 1s TTL deadline).
+	p10 := make([]byte, 40)
+	p10[0] = 0x45
+	p10[3] = 40
+	res, err := dec.HandleData(t0, MarshalDataDatagram(nil, 10, 0, 0, p10)[1:])
+	if err != nil || len(res.Packets) != 1 {
+		t.Fatalf("group 10 shard 0 = (%d pkts, %v)", len(res.Packets), err)
+	}
+
+	// Group 11 misses shard 0 and receives shard 1 at t0+1ms (held -> 25ms deadline).
+	p11 := make([]byte, 40)
+	p11[0] = 0x45
+	p11[3] = 40
+	p11[39] = 0xAB
+	res, err = dec.HandleData(t0.Add(time.Millisecond), MarshalDataDatagram(nil, 11, 0, 1, p11)[1:])
+	if err != nil || len(res.Packets) != 0 {
+		t.Fatalf("group 11 shard 1 should be held initially, got %d pkts, err=%v", len(res.Packets), err)
+	}
+
+	deadline, ok := dec.NextDeadline()
+	wantDeadline := t0.Add(time.Millisecond + decoderHoldMaxWait)
+	if !ok || !deadline.Equal(wantDeadline) {
+		t.Fatalf("NextDeadline = (%v, %v), want (%v, true)", deadline, ok, wantDeadline)
+	}
+
+	// Just before deadline: nothing flushed.
+	if early := dec.FlushExpired(wantDeadline.Add(-time.Millisecond)); len(early.Packets) != 0 {
+		t.Fatalf("flushed %d packets before deadline", len(early.Packets))
+	}
+
+	// At exact deadline: Group 11 flushes even though older Group 10 sits ahead in the heap!
+	flushed := dec.FlushExpired(wantDeadline)
+	if len(flushed.Packets) != 1 || flushed.Packets[0][39] != 0xAB {
+		t.Fatalf("flushed packets = %d, want held shard from group 11", len(flushed.Packets))
+	}
+	if len(flushed.Feedback) != 1 || flushed.Feedback[0].GroupID != 11 {
+		t.Fatalf("flushed feedback = %+v, want group 11 feedback", flushed.Feedback)
+	}
+
+	// Next deadline now advances to Group 10's 1s TTL.
+	nextDeadline, ok := dec.NextDeadline()
+	if !ok || !nextDeadline.Equal(t0.Add(decoderGroupTTL)) {
+		t.Fatalf("next deadline after group 11 flush = (%v, %v), want %v", nextDeadline, ok, t0.Add(decoderGroupTTL))
+	}
+	_ = dec.FlushExpired(nextDeadline)
+	if _, ok := dec.NextDeadline(); ok {
+		t.Fatal("decoder still has deadline after expiring all open groups")
+	}
+}
+
 func BenchmarkRSEncode16x8(b *testing.B) {
 	codec, err := NewCodec(16, 8)
 	if err != nil {

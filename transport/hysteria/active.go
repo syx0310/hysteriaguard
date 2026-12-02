@@ -28,6 +28,11 @@ import (
 const (
 	fecFlushDelay     = 2 * time.Millisecond
 	fecSampleInterval = 40 * time.Millisecond
+	// maxConnectWaitAge bounds how long a bulk packet queued while waiting for
+	// a dormant peer to dial or reconnect is shielded from CoDel stale-expiry.
+	// Congestion sojourn is measured from activeSession.readyAt once the
+	// session can actually transmit.
+	maxConnectWaitAge = 5 * time.Second
 )
 
 var (
@@ -74,33 +79,35 @@ type activeSession struct {
 	spec     config.ResolvedPeer
 	server   bool
 
-	ctx           context.Context
-	cancel        context.CancelFunc
-	done          chan struct{}
-	generation    uint64
-	incarnation   uint64
-	maxInnerMTU   int
-	mtuMu         sync.Mutex // serializes ceiling changes and their public events
-	nextMTUSync   atomic.Int64
-	innerMTU      atomic.Int64
-	rxQueue       *transport.PacketQueue
-	policer       *congestion.Policer
-	capsules      *connectip.CapsuleState
-	allocator     *addressAllocator
-	controller    quiccongestion.CongestionControl
-	reprobe       chan struct{}
-	workers       sync.WaitGroup
-	setupCtx      context.Context
-	fecController *fec.Controller
-	fecEncoder    *fec.Encoder
-	fecFeedbackCh chan []byte
-	fecMaxInner   atomic.Int64
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	done                chan struct{}
+	generation          uint64
+	incarnation         uint64
+	maxInnerMTU         int
+	initialProbeCeiling int
+	readyAt             time.Time
+	terminalErr         atomic.Pointer[error]
+	mtuMu               sync.Mutex // serializes ceiling changes and their public events
+	nextMTUSync         atomic.Int64
+	innerMTU            atomic.Int64
+	rxQueue             *transport.PacketQueue
+	policer             *congestion.Policer
+	capsules            *connectip.CapsuleState
+	allocator           *addressAllocator
+	controller          quiccongestion.CongestionControl
+	reprobe             chan struct{}
+	workers             sync.WaitGroup
+	setupCtx            context.Context
+	fecController       *fec.Controller
+	fecEncoder          *fec.Encoder
+	fecFeedbackCh       chan []byte
+	fecMaxInner         atomic.Int64
 
 	// Only the send worker observes warm-up rejections and sends wake datagrams.
-	lastMTUWake     time.Time
-	lastWarmReject  time.Time
-	warmSince       time.Time
-	lastWarmWarning time.Time
+	lastMTUWake    time.Time
+	lastWarmReject time.Time
+	warmSince      time.Time
 }
 
 func (m *Manager) runDialSession(ctx context.Context, run *managerRun, peer *managedPeer, connected *session.Session) (bool, error) {
@@ -144,7 +151,7 @@ func (m *Manager) runManagedSession(ctx context.Context, run *managerRun, peer *
 	}()
 	prepared, err := m.prepareActiveSession(ctx, run, peer, connected, server)
 	if err != nil {
-		_ = connected.Close()
+		_ = connected.CloseWithError(err)
 		return false, err
 	}
 	if err := m.installActiveSession(prepared); err != nil {
@@ -187,6 +194,10 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	sizeError, err := m.currentDatagramSize(connected)
 	if err != nil {
 		return nil, fmt.Errorf("query QUIC datagram ceiling: %w", err)
+	}
+	initialProbeCeiling := connected.ProbeInnerPacketCeiling(sizeError)
+	if run.spec.transport.DisablePMTUD() && initialProbeCeiling < pmtu.MinimumIPv6InnerMTU {
+		return nil, fmt.Errorf("%w: DisablePMTUD is enabled with QUIC inner ceiling %d bytes", pmtu.ErrMinimumMTUUnavailable, initialProbeCeiling)
 	}
 	outerPacketSize := connected.ProbeOuterPacketCeiling(sizeError)
 	if outerPacketSize < int(quiccongestion.MinInitialPacketSize) || outerPacketSize > int(quiccongestion.MaxPacketBufferSize) {
@@ -265,27 +276,28 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		return nil, err
 	}
 	active := &activeSession{
-		manager:       m,
-		run:           run,
-		peer:          peer,
-		session:       connected,
-		outbound:      connected,
-		inbound:       connected,
-		spec:          spec,
-		server:        server,
-		incarnation:   incarnation,
-		done:          make(chan struct{}),
-		rxQueue:       rxQueue,
-		policer:       policer,
-		capsules:      capsules,
-		allocator:     newAddressAllocator(spec.AssignedToPeer()),
-		controller:    controller,
-		fecController: fecCtrl,
-		fecEncoder:    fecEnc,
-		fecFeedbackCh: fecFeedbackCh,
-		maxInnerMTU:   maximum,
-		reprobe:       make(chan struct{}, 1),
-		setupCtx:      ctx,
+		manager:             m,
+		run:                 run,
+		peer:                peer,
+		session:             connected,
+		outbound:            connected,
+		inbound:             connected,
+		spec:                spec,
+		server:              server,
+		incarnation:         incarnation,
+		done:                make(chan struct{}),
+		rxQueue:             rxQueue,
+		policer:             policer,
+		capsules:            capsules,
+		allocator:           newAddressAllocator(spec.AssignedToPeer()),
+		controller:          controller,
+		fecController:       fecCtrl,
+		fecEncoder:          fecEnc,
+		fecFeedbackCh:       fecFeedbackCh,
+		maxInnerMTU:         maximum,
+		initialProbeCeiling: initialProbeCeiling,
+		reprobe:             make(chan struct{}, 1),
+		setupCtx:            ctx,
 	}
 	active.innerMTU.Store(int64(initialMTU))
 	active.fecMaxInner.Store(int64(fecMaxInner))
@@ -457,17 +469,29 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 		})
 	}
 
+	if m.options.Clock != nil {
+		active.readyAt = m.options.Clock()
+	} else {
+		active.readyAt = time.Now()
+	}
 	active.startWorker(active.sendPackets)
 	active.startWorker(active.receivePackets)
 	active.startWorker(active.dispatchPackets)
 	active.startWorker(active.receiveCapsules)
 	active.startWorker(active.collectQUICStats)
+	if active.initialProbeCeiling < pmtu.MinimumIPv6InnerMTU {
+		active.startWorker(active.verifyMinimumMTU)
+	}
 	select {
 	case <-active.session.Done():
 	case <-active.ctx.Done():
 	}
 	active.cancel()
-	_ = active.session.Close()
+	if term := active.terminalErr.Load(); term != nil {
+		_ = active.session.CloseWithError(*term)
+	} else {
+		_ = active.session.Close()
+	}
 	_, releases := active.rxQueue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	active.workers.Wait()
@@ -476,11 +500,15 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	active.peer.metrics.innerMTU.Store(0)
 	active.peer.metrics.rttNanos.Store(0)
 	closeErr := active.session.Err()
-	// A stream reader can observe the transport closing before its context
-	// carries the cause. QUIC's connection context is final after Close.
-	var idleErr *quic.IdleTimeoutError
-	if errors.As(context.Cause(active.session.QUICConn().Context()), &idleErr) {
-		closeErr = idleErr
+	if term := active.terminalErr.Load(); term != nil {
+		closeErr = *term
+	} else {
+		// A stream reader can observe the transport closing before its context
+		// carries the cause. QUIC's connection context is final after Close.
+		var idleErr *quic.IdleTimeoutError
+		if errors.As(context.Cause(active.session.QUICConn().Context()), &idleErr) {
+			closeErr = idleErr
+		}
 	}
 	m.emitLifecycle(transport.Event{
 		PeerID:        active.peer.id,
@@ -616,7 +644,12 @@ func (a *activeSession) sendPackets() {
 				var staleDropCount, staleDropBytes, ecnCount uint64
 				for i := 0; i < bulkCount; i++ {
 					pkt := packets[i]
-					action := codel.decide(now, pkt.EnqueuedAt(), cachedRTT, pkt.Bytes())
+					enqueuedAt := pkt.EnqueuedAt()
+					if !enqueuedAt.IsZero() && !a.readyAt.IsZero() && enqueuedAt.Before(a.readyAt) &&
+						a.readyAt.Sub(enqueuedAt) <= maxConnectWaitAge {
+						enqueuedAt = a.readyAt
+					}
+					action := codel.decide(now, enqueuedAt, cachedRTT, pkt.Bytes())
 					if action == codelDrop {
 						staleDropCount++
 						staleDropBytes += uint64(pkt.Len())
@@ -1036,6 +1069,117 @@ func (a *activeSession) handleFrameError(sender packetBatchSession, err error, p
 	return true
 }
 
+func (a *activeSession) minMTUProbeParams() (timeout, interval time.Duration) {
+	cfg := pmtu.DefaultConfig()
+	if a.manager != nil && a.manager.options.PMTUConfig != (pmtu.Config{}) {
+		cfg = a.manager.options.PMTUConfig
+	}
+	timeout = cfg.ProbeTimeout
+	if timeout <= 0 {
+		timeout = pmtu.DefaultConfig().ProbeTimeout
+	}
+	interval = cfg.RetryInterval
+	if interval <= 0 {
+		interval = pmtu.DefaultConfig().RetryInterval
+	}
+	return timeout, interval
+}
+
+func (a *activeSession) failMinimumMTU(err error) {
+	if err == nil {
+		return
+	}
+	if !a.terminalErr.CompareAndSwap(nil, &err) {
+		return
+	}
+	if a.manager != nil && a.manager.logger != nil {
+		a.manager.logger.Warn("closing CONNECT-IP session: QUIC path cannot carry minimum IPv6 MTU",
+			"peer_id", encodeTransportPeerID(a.peer.id),
+			"error", err,
+		)
+	}
+	if a.cancel != nil {
+		a.cancel()
+	}
+}
+
+// verifyMinimumMTU advances QUIC DPLPMTUD in the background until the path can
+// carry RFC 9484's mandatory 1280-byte IPv6 minimum packet, or closes the
+// CONNECT-IP request stream with pmtu.ErrMinimumMTUUnavailable on timeout.
+func (a *activeSession) verifyMinimumMTU() {
+	if a.session == nil || a.manager == nil {
+		return
+	}
+	timeout, interval := a.minMTUProbeParams()
+	started := a.manager.options.Clock()
+	deadline := started.Add(timeout)
+
+	checkCeiling := func() (int, bool, bool) {
+		sizeError, err := a.manager.currentDatagramSize(a.session)
+		if err != nil {
+			return 0, false, false
+		}
+		ceiling := a.session.ProbeInnerPacketCeiling(sizeError)
+		return ceiling, ceiling >= pmtu.MinimumIPv6InnerMTU, true
+	}
+
+	if _, ok, alive := checkCeiling(); !alive {
+		return
+	} else if ok {
+		a.syncPathMTU()
+		return
+	}
+
+	wakeInterval := interval
+	if conn := a.session.QUICConn(); conn != nil {
+		if rtt := conn.ConnectionStats().SmoothedRTT; rtt > 0 {
+			if rttWait := 5*rtt + 2*time.Millisecond; rttWait > wakeInterval {
+				wakeInterval = min(rttWait, 250*time.Millisecond)
+			}
+		}
+	}
+	if wakeInterval > timeout/2 && timeout >= 2*time.Millisecond {
+		wakeInterval = timeout / 2
+	}
+	if wakeInterval < time.Millisecond {
+		wakeInterval = time.Millisecond
+	}
+
+	timer := time.NewTimer(wakeInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.session.Done():
+			return
+		case <-timer.C:
+		}
+		ceiling, ok, alive := checkCeiling()
+		if !alive {
+			return
+		}
+		if ok {
+			a.syncPathMTU()
+			return
+		}
+		now := a.manager.options.Clock()
+		if !now.Before(deadline) {
+			a.failMinimumMTU(fmt.Errorf("%w: QUIC path inner ceiling remained %d bytes after %s", pmtu.ErrMinimumMTUUnavailable, ceiling, now.Sub(started).Round(time.Millisecond)))
+			return
+		}
+		_ = a.session.WakePathMTUDiscovery(a.ctx)
+		nextWait := interval
+		if remaining := deadline.Sub(now); remaining < nextWait {
+			nextWait = remaining
+		}
+		if nextWait < time.Millisecond {
+			nextWait = time.Millisecond
+		}
+		timer.Reset(nextWait)
+	}
+}
+
 func (a *activeSession) wakeAfterWarmupRejection(sender packetBatchSession, ceiling int) {
 	now := a.manager.options.Clock()
 	if a.lastWarmReject.IsZero() || now.Sub(a.lastWarmReject) > 2*time.Second {
@@ -1046,9 +1190,9 @@ func (a *activeSession) wakeAfterWarmupRejection(sender packetBatchSession, ceil
 		a.lastMTUWake = now
 		_ = sender.WakePathMTUDiscovery(a.ctx)
 	}
-	if now.Sub(a.warmSince) > 10*time.Second && (a.lastWarmWarning.IsZero() || now.Sub(a.lastWarmWarning) >= 30*time.Second) {
-		a.lastWarmWarning = now
-		a.manager.logger.Warn("QUIC path still rejects minimum-sized inner packets", "peer_id", encodeTransportPeerID(a.peer.id), "inner_ceiling", ceiling)
+	timeout, _ := a.minMTUProbeParams()
+	if now.Sub(a.warmSince) > timeout {
+		a.failMinimumMTU(fmt.Errorf("%w: QUIC path inner ceiling remained %d bytes", pmtu.ErrMinimumMTUUnavailable, ceiling))
 	}
 }
 

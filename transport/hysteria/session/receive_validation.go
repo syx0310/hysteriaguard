@@ -21,6 +21,13 @@ type fecReceiveConfig struct {
 	onRecovered    func(int)
 }
 
+func (c *fecReceiveConfig) now() time.Time {
+	if c != nil && c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
+}
+
 type receiveDatagramDisposition uint8
 
 const (
@@ -117,10 +124,7 @@ func (s *Session) classifyReceivedDatagramFEC(wire []byte, cfg *fecReceiveConfig
 		}
 		return nil, nil, receiveDatagramConsumed, nil
 	}
-	now := time.Now()
-	if cfg.clock != nil {
-		now = cfg.clock()
-	}
+	now := cfg.now()
 	var res fec.DecodeResult
 	if datagram.ContextID == fec.ContextIDData {
 		res, err = cfg.decoder.HandleData(now, datagram.Payload)
@@ -131,31 +135,36 @@ func (s *Session) classifyReceivedDatagramFEC(wire []byte, cfg *fecReceiveConfig
 		disp, malErr := s.recordMalformedPacket(len(datagram.Payload), err)
 		return nil, nil, disp, malErr
 	}
-	if res.Recovered > 0 && cfg.onRecovered != nil {
+	valid, disp, valErr := s.finalizeFECDecodeResult(res, cfg)
+	return nil, valid, disp, valErr
+}
+
+func (s *Session) finalizeFECDecodeResult(res fec.DecodeResult, cfg *fecReceiveConfig) ([][]byte, receiveDatagramDisposition, error) {
+	if res.Recovered > 0 && cfg != nil && cfg.onRecovered != nil {
 		cfg.onRecovered(res.Recovered)
 	}
-	if len(res.Feedback) > 0 && cfg.onSendFeedback != nil {
+	if len(res.Feedback) > 0 && cfg != nil && cfg.onSendFeedback != nil {
 		for _, fb := range res.Feedback {
 			cfg.onSendFeedback(fec.MarshalFeedbackDatagram(fb))
 		}
 	}
 	if len(res.Packets) == 0 {
-		return nil, nil, receiveDatagramConsumed, nil
+		return nil, receiveDatagramConsumed, nil
 	}
 	valid := make([][]byte, 0, len(res.Packets))
 	for _, ipPkt := range res.Packets {
 		disp, valErr := s.validateIPPacket(ipPkt)
 		switch disp {
 		case receiveDatagramFatal:
-			return nil, valid, receiveDatagramFatal, valErr
+			return valid, receiveDatagramFatal, valErr
 		case receiveDatagramValid:
 			valid = append(valid, ipPkt)
 		}
 	}
 	if len(valid) == 0 {
-		return nil, nil, receiveDatagramMalformed, nil
+		return nil, receiveDatagramMalformed, nil
 	}
-	return nil, valid, receiveDatagramFECPackets, nil
+	return valid, receiveDatagramFECPackets, nil
 }
 
 func (s *Session) validateIPPacket(packet []byte) (receiveDatagramDisposition, error) {

@@ -379,10 +379,18 @@ func TestManagerSynchronizesPathMTUWithoutProbeDatagrams(t *testing.T) {
 	stack := newManagerLoopbackStack(t)
 	const deviceMTU = 1420
 	var simulatedPayload atomic.Int64
-	simulatedPayload.Store(1200 - 37)
+	// Start at a payload whose inner ceiling already satisfies 1280B IPv6 while
+	// FEC safe ceiling remains below 1280B, so no startup wake datagrams are needed.
+	simulatedPayload.Store(1290)
 	var queries atomic.Int64
 	stack.client.currentDatagramSize = func(s *session.Session) (*quic.DatagramTooLargeError, error) {
 		queries.Add(1)
+		if _, err := s.CurrentDatagramSizeError(); err != nil {
+			return nil, err
+		}
+		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: simulatedPayload.Load()}, nil
+	}
+	stack.server.currentDatagramSize = func(s *session.Session) (*quic.DatagramTooLargeError, error) {
 		if _, err := s.CurrentDatagramSizeError(); err != nil {
 			return nil, err
 		}
@@ -400,7 +408,7 @@ func TestManagerSynchronizesPathMTUWithoutProbeDatagrams(t *testing.T) {
 	up := managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
 	client := managerCurrentActive(t, stack.client, stack.serverPeerID)
 	server := managerCurrentActive(t, stack.server, stack.clientPeerID)
-	if up.InnerMTU != 1280 || client.fecMaxInner.Load() != 1200-37-1-1-7-fec.MaxDatagramOverhead {
+	if up.InnerMTU != 1281 || client.fecMaxInner.Load() != 1290-1-1-7-fec.MaxDatagramOverhead {
 		t.Fatalf("initial inner/FEC MTU = %d/%d", up.InnerMTU, client.fecMaxInner.Load())
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -428,6 +436,138 @@ func TestManagerSynchronizesPathMTUWithoutProbeDatagrams(t *testing.T) {
 		client.peer.metrics.innerMTU.Load() != int64(want) {
 		t.Fatalf("promoted event/FEC/gauge MTU = %d/%d/%d, want %d", changed.InnerMTU, client.fecMaxInner.Load(), client.peer.metrics.innerMTU.Load(), want)
 	}
+}
+
+func TestManagerBackgroundMinimumMTUVerification(t *testing.T) {
+	t.Run("DisablePMTUD fails fast when ceiling below 1280", func(t *testing.T) {
+		packetConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = packetConn.Close() })
+		cert, key, pin := managerServerIdentity(t)
+		port := packetConn.LocalAddr().(*net.UDPAddr).Port
+
+		serverRaw := managerRawLoopbackConfig(t, true, port, cert, key, pin)
+		serverRaw.Interface.DisablePMTUD = true
+		clientRaw := managerRawLoopbackConfig(t, false, port, cert, key, pin)
+		clientRaw.Interface.DisablePMTUD = true
+
+		serverRes := resolveLoopbackRaw(t, serverRaw)
+		clientRes := resolveLoopbackRaw(t, clientRaw)
+		serverPeerID := transport.PeerID(clientRes.Peers()[0].PeerID())
+		clientPeerID := transport.PeerID(serverRes.Peers()[0].PeerID())
+
+		server, err := NewManager(serverRes, Options{
+			ListenPacket: func(context.Context, string, string) (net.PacketConn, error) { return packetConn, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = server.Close() })
+		client, err := NewManager(clientRes, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+
+		if err := server.AddPeer(clientPeerID, transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.AddPeer(serverPeerID, transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}); err != nil {
+			t.Fatal(err)
+		}
+		device := transport.DeviceConfig{MaxInnerPacketSize: 1400, TUNBatchSize: 8, RunGeneration: 1}
+		if err := server.Start(context.Background(), device); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Start(context.Background(), device); err != nil {
+			t.Fatal(err)
+		}
+		snap := managerWaitPeerMetrics(t, client.Metrics(), serverPeerID, func(s PeerMetricsSnapshot) bool {
+			return s.SessionFailures >= 1
+		})
+		if snap.Active || snap.SessionStarts != 0 {
+			t.Fatalf("DisablePMTUD session unexpectedly activated: %+v", snap)
+		}
+	})
+
+	t.Run("stuck below 1280 closes CONNECT-IP stream with ErrMinimumMTUUnavailable", func(t *testing.T) {
+		stack := newManagerLoopbackStack(t)
+		stack.client.currentDatagramSize = func(s *session.Session) (*quic.DatagramTooLargeError, error) {
+			if _, err := s.CurrentDatagramSizeError(); err != nil {
+				return nil, err
+			}
+			// Simulate outer_mtu=1320 (inner ceiling ~1230 < 1280).
+			return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1240}, nil
+		}
+		stack.client.options.PMTUConfig = pmtu.Config{
+			MinimumInnerMTU: pmtu.MinimumIPv6InnerMTU,
+			MaximumInnerMTU: 1400,
+			RetryInterval:   15 * time.Millisecond,
+			ProbeTimeout:    120 * time.Millisecond,
+			MaxAttempts:     64,
+		}
+		device := transport.DeviceConfig{MaxInnerPacketSize: 1400, TUNBatchSize: 8, RunGeneration: 1}
+		for _, manager := range []*Manager{stack.server, stack.client} {
+			if err := manager.Start(context.Background(), device); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// SessionUp still arrives immediately for fast startup...
+		managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+		// ...then background verifier fails-close with ErrMinimumMTUUnavailable.
+		down := managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+			return event.Type == transport.EventSessionDown
+		})
+		if !errors.Is(down.Err, pmtu.ErrMinimumMTUUnavailable) {
+			t.Fatalf("SessionDown.Err = %v, want ErrMinimumMTUUnavailable", down.Err)
+		}
+	})
+
+	t.Run("idle loopback verifies 1280 in background and delivers 1280B IPv6", func(t *testing.T) {
+		stack := newManagerLoopbackStack(t)
+		stack.client.options.PMTUConfig = pmtu.Config{}
+		stack.server.options.PMTUConfig = pmtu.Config{}
+		device := transport.DeviceConfig{MaxInnerPacketSize: 1400, TUNBatchSize: 8, RunGeneration: 1}
+		for _, manager := range []*Manager{stack.server, stack.client} {
+			if err := manager.Start(context.Background(), device); err != nil {
+				t.Fatal(err)
+			}
+		}
+		managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+		managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+
+		// Without sending any traffic or keepalive, background verifier promotes MTU > 1280.
+		changed := managerWaitEvent(t, stack.client, func(event transport.Event) bool {
+			return event.Type == transport.EventPathMTUChanged && event.InnerMTU > pmtu.MinimumIPv6InnerMTU
+		})
+		if changed.InnerMTU <= pmtu.MinimumIPv6InnerMTU {
+			t.Fatalf("promoted InnerMTU = %d", changed.InnerMTU)
+		}
+
+		// Build a 1280-byte IPv6 packet and verify immediate first-packet delivery.
+		pkt := make([]byte, 1280)
+		pkt[0] = 0x60
+		binary.BigEndian.PutUint16(pkt[4:6], uint16(len(pkt)-40))
+		pkt[6] = 17 // UDP
+		pkt[7] = 64
+		copy(pkt[8:24], netip.MustParseAddr("fd00::2").AsSlice())
+		copy(pkt[24:40], netip.MustParseAddr("fd00::1").AsSlice())
+		binary.BigEndian.PutUint16(pkt[40:42], 50000)
+		binary.BigEndian.PutUint16(pkt[42:44], 50001)
+		binary.BigEndian.PutUint16(pkt[44:46], uint16(len(pkt)-40))
+
+		if res := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, pkt, nil)); !res.Accepted() {
+			t.Fatalf("send 1280B IPv6 = %+v", res)
+		}
+		ev := managerWaitEvent(t, stack.server, managerEventIsPacket)
+		got := managerSingleEventPacket(t, ev).Bytes()
+		if !bytes.Equal(got, pkt) {
+			t.Fatalf("1280B IPv6 mismatch: got len %d, want 1280", len(got))
+		}
+		ev.Release()
+	})
 }
 
 func TestManagerConfigurationRejectsMasqueradeURLUserInfo(t *testing.T) {
