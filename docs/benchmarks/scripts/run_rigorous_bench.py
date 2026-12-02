@@ -508,18 +508,41 @@ class NetnsRig:
         self.procs = []
 
     def __enter__(self):
-        for ns in (self.ns_c, self.ns_r, self.ns_s):
-            sh(["ip", "netns", "add", ns])
-            sh(netns_cmd(ns, ["ip", "link", "set", "lo", "up"]))
+        self._created_host_veths = []
+        vid = f"{os.getpid() % 0x10000:04x}{time.monotonic_ns() & 0xffff:04x}"
+        tmp_c, tmp_rc = f"vc_{vid}", f"vrc_{vid}"
+        tmp_rs, tmp_s = f"vrs_{vid}", f"vs_{vid}"
+        try:
+            for ns in (self.ns_c, self.ns_r, self.ns_s):
+                sh(["ip", "netns", "add", ns])
+                sh(netns_cmd(ns, ["ip", "link", "set", "lo", "up"]))
 
-        for stale in ("veth_c", "veth_rs"):
-            sh(["ip", "link", "del", stale], check=False)
-        sh(["ip", "link", "add", "veth_c", "type", "veth", "peer", "name", "veth_rc"])
-        sh(["ip", "link", "add", "veth_rs", "type", "veth", "peer", "name", "veth_s"])
-        sh(["ip", "link", "set", "veth_c", "netns", self.ns_c])
-        sh(["ip", "link", "set", "veth_rc", "netns", self.ns_r])
-        sh(["ip", "link", "set", "veth_rs", "netns", self.ns_r])
-        sh(["ip", "link", "set", "veth_s", "netns", self.ns_s])
+            # Create uniquely named veth pairs in the host namespace so we never
+            # touch or delete pre-existing host interfaces named veth_c/veth_rs,
+            # then move and rename them inside the isolated namespaces.
+            sh(["ip", "link", "add", tmp_c, "type", "veth", "peer", "name", tmp_rc])
+            self._created_host_veths.append(tmp_c)
+            sh(["ip", "link", "add", tmp_rs, "type", "veth", "peer", "name", tmp_s])
+            self._created_host_veths.append(tmp_rs)
+
+            sh(["ip", "link", "set", tmp_c, "netns", self.ns_c])
+            sh(["ip", "link", "set", tmp_rc, "netns", self.ns_r])
+            self._created_host_veths.remove(tmp_c)
+            sh(["ip", "link", "set", tmp_rs, "netns", self.ns_r])
+            sh(["ip", "link", "set", tmp_s, "netns", self.ns_s])
+            self._created_host_veths.remove(tmp_rs)
+
+            sh(netns_cmd(self.ns_c, ["ip", "link", "set", tmp_c, "name", "veth_c"]))
+            sh(netns_cmd(self.ns_r, ["ip", "link", "set", tmp_rc, "name", "veth_rc"]))
+            sh(netns_cmd(self.ns_r, ["ip", "link", "set", tmp_rs, "name", "veth_rs"]))
+            sh(netns_cmd(self.ns_s, ["ip", "link", "set", tmp_s, "name", "veth_s"]))
+        except Exception:
+            for dev in list(self._created_host_veths):
+                sh(["ip", "link", "del", dev], check=False)
+            self._created_host_veths.clear()
+            for ns in (self.ns_c, self.ns_r, self.ns_s):
+                sh(["ip", "netns", "del", ns], check=False)
+            raise
 
         sh(netns_cmd(self.ns_c, ["ip", "addr", "add", "10.99.1.2/24", "dev", "veth_c"]))
         sh(netns_cmd(self.ns_r, ["ip", "addr", "add", "10.99.1.1/24", "dev", "veth_rc"]))
@@ -914,6 +937,67 @@ print(ok)
                 results[f"disable_pmtud_failfast_{mode}"] = {"ok": True}
                 print(f"[PREFLIGHT PASS] disable_pmtud_failfast_{mode}: failed fast without going active", flush=True)
 
+        # Gate 1d: Borderline outer MTU (1352 normal, 1360 Salamander) stays online past 10s ProbeTimeout
+        for mode, sal, outer_mtu in [("normal", "", 1352), ("salamander", BENCH_SALAMANDER, 1360)]:
+            with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig(f"p1d_{mode}", outer_mtu=outer_mtu) as rig:
+                s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, salamander=sal)
+                s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+                s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+                rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], Path(td) / "s.log")
+                assert wait_for_iface(rig.ns_s, "hg0")
+                rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], Path(td) / "c.log")
+                assert wait_for_hg_active(rig.ns_c, 9090, timeout_s=6.0) is not None
+                srv_code = """
+import socket, time
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.settimeout(1.0); s.bind(('fd00:70::1', 55556))
+end = time.monotonic() + 14.0
+got = 0
+while time.monotonic() < end:
+    try:
+        d, a = s.recvfrom(4096)
+        s.sendto(d, a)
+        got += 1
+        if got >= 24:
+            break
+    except socket.timeout:
+        pass
+print(got)
+"""
+                cli_code = """
+import socket, time
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.setsockopt(socket.IPPROTO_IPV6, 62, 1)
+s.settimeout(1.0); s.bind(('fd00:70::2', 55553))
+time.sleep(0.35)
+ok = 0
+for i in range(24):
+    p = f'b{i:02d}-'.encode().ljust(1232, b'B')
+    s.sendto(p, ('fd00:70::1', 55556))
+    try:
+        r, _ = s.recvfrom(4096)
+        if r == p:
+            ok += 1
+    except socket.timeout:
+        pass
+    time.sleep(0.5)
+print(ok)
+"""
+                sp = subprocess.Popen(netns_cmd(rig.ns_s, ["python3", "-c", srv_code]), stdout=subprocess.PIPE, text=True)
+                time.sleep(0.1)
+                c_ok = int(sh(netns_cmd(rig.ns_c, ["python3", "-c", cli_code]), timeout=25).stdout.strip())
+                s_ok = int(sp.communicate(timeout=10)[0].strip())
+                mc = scrape_hg_metrics(rig.ns_c, 9090)
+                ms = scrape_hg_metrics(rig.ns_s, 9091)
+                assert c_ok >= 22 and s_ok >= 22, f"Preflight 1d {mode} outer={outer_mtu} delivery: cli={c_ok} srv={s_ok}"
+                assert mc.get("session_active", 0) == 1 and mc.get("session_failures_total", 1) == 0, f"client metrics={mc}"
+                assert ms.get("session_active", 0) == 1 and ms.get("session_failures_total", 1) == 0, f"server metrics={ms}"
+                results[f"ipv6_1280_borderline_mtu{outer_mtu}_{mode}"] = {
+                    "ok": True, "delivered": f"{c_ok}/24",
+                    "client_failures": mc.get("session_failures_total", 0),
+                }
+                print(f"[PREFLIGHT PASS] ipv6_1280_borderline_mtu{outer_mtu}_{mode}: {c_ok}/24 over 12s, still active, 0 failures", flush=True)
+
         # Gate 2: Linux Full-Tunnel 0.0.0.0/0 under strict rp_filter=1 + clean nft/rule teardown
         with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig("p2_rp", outer_mtu=1500, strict_rp_filter=True) as rig:
             s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, full_tunnel=True)
@@ -969,6 +1053,47 @@ print(ok)
                env=env, cwd=str(self.repo_dir), check=True)
             results["fec_silent_25ms_unit_gate"] = {"ok": True}
             print("[PREFLIGHT PASS] fec_silent_25ms_unit_gate: TestSessionFlushesHeldFECShardOnSilence OK", flush=True)
+
+        # Gate 5: Mid-session outer path MTU downgrade (1500 -> 1380) recovers TCP throughput automatically
+        with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig("p5_pmtu", outer_mtu=1500) as rig:
+            configure_netem(rig.ns_r, "veth_rs", delay_ms=20, rate_mbit=150, limit_pkts=2000)
+            configure_netem(rig.ns_r, "veth_rc", delay_ms=20, rate_mbit=150, limit_pkts=2000)
+            s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1360)
+            s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+            s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+            rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], Path(td) / "s.log")
+            assert wait_for_iface(rig.ns_s, "hg0")
+            rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], Path(td) / "c.log")
+            assert wait_for_hg_active(rig.ns_c, 9090, timeout_s=6.0) is not None
+            time.sleep(0.35)
+            rig.spawn(rig.ns_s, [self.bins["benchtool"], "tcp-server", "-listen", ":5201", "-ctl", ":5202"])
+            time.sleep(0.15)
+            def _drop_outer():
+                time.sleep(5.0)
+                sh(netns_cmd(rig.ns_r, ["ip", "link", "set", "veth_rs", "mtu", "1380"]), check=False)
+                sh(netns_cmd(rig.ns_s, ["ip", "link", "set", "veth_s", "mtu", "1380"]), check=False)
+            thr = threading.Thread(target=_drop_outer, daemon=True)
+            thr.start()
+            sum_json = Path(td) / "pmtu_tcp.json"
+            sh(netns_cmd(rig.ns_c, [
+                self.bins["benchtool"], "tcp-client",
+                "-target", "10.70.0.1:5201", "-ctl", "http://10.70.0.1:5202",
+                "-streams", "1", "-duration", "14", "-connect-timeout", "10s",
+                "-summary-json", str(sum_json),
+            ]), check=True, timeout=35)
+            thr.join(timeout=2.0)
+            tsum = json.loads(sum_json.read_text())
+            mc = scrape_hg_metrics(rig.ns_c, 9090)
+            iv = tsum.get("interval_mbps", [])
+            tail4 = round(sum(iv[-4:]) / max(1, len(iv[-4:])), 2) if iv else 0.0
+            inner_mtu_after = mc.get("inner_mtu_bytes", 1360)
+            assert tsum.get("receiver_stats_ok", False) and tsum.get("receiver_bytes", 0) > 0, f"stats incomplete: {tsum}"
+            assert tail4 >= 10.0 and inner_mtu_after < 1360, f"mid-session PMTU did not recover: tail4={tail4} Mbps inner_mtu={inner_mtu_after} iv={iv}"
+            assert mc.get("session_failures_total", 1) == 0, f"unexpected session failure during PMTU downgrade: {mc}"
+            results["mid_session_pmtu_downgrade_1500_to_1380"] = {
+                "ok": True, "tail4_mbps": tail4, "inner_mtu_after": inner_mtu_after, "interval_mbps": iv,
+            }
+            print(f"[PREFLIGHT PASS] mid_session_pmtu_downgrade_1500_to_1380: recovered to {tail4} Mbps, inner_mtu={int(inner_mtu_after)}B", flush=True)
 
         (self.out_dir / "preflight.json").write_text(json.dumps(results, indent=2) + "\n")
         print("=== ALL PREFLIGHT GATES PASSED ===\n", flush=True)
@@ -1222,6 +1347,39 @@ print(ok)
                 host_cpu_delta = max(0.0, host_cpu_1 - host_cpu_0)
 
                 effective_mtu = 1420 if contender.endswith("-mtu1420") else (1380 if contender.endswith("-mtu1380") else mtu)
+                connected = (tsum.get("connected_streams", 0) == streams)
+                receiver_stats_ok = bool(tsum.get("receiver_stats_ok", tsum.get("receiver_bytes", 0) > 0))
+                stats_complete = receiver_stats_ok and (bytes_acked == 0 or tsum.get("receiver_bytes", 0) > 0)
+                assertion_passed = True
+                assertion_reason = ""
+                if bytes_acked == 0:
+                    assertion_passed = False
+                    assertion_reason = "zero_sender_bytes_acked"
+                elif mid_pmtu_downgrade:
+                    iv = tsum.get("interval_mbps", [])
+                    tail4 = sum(iv[-4:]) / max(1, len(iv[-4:])) if iv else 0.0
+                    trace_mtus = [
+                        t["inner_mtu"] for t in metrics_trace
+                        if t.get("pmtu_dropped") and t.get("inner_mtu", 0) > 0
+                    ]
+                    if is_hg and m_c_1.get("inner_mtu_bytes", 0) > 0:
+                        trace_mtus.append(m_c_1["inner_mtu_bytes"])
+                    min_inner = min(trace_mtus) if trace_mtus else effective_mtu
+                    if tail4 < 5.0:
+                        assertion_passed = False
+                        assertion_reason = f"mid_pmtu_downgrade_not_recovered(tail4={tail4:.2f}Mbps)"
+                    elif is_hg and min_inner >= effective_mtu:
+                        assertion_passed = False
+                        assertion_reason = f"mid_pmtu_downgrade_inner_mtu_unchanged({min_inner})"
+                if connected and stats_complete and assertion_passed:
+                    status = "ok"
+                elif not connected:
+                    status = "partial_or_fail"
+                elif not stats_complete:
+                    status = "fail_stats"
+                else:
+                    status = "fail_assertion"
+
                 rec = {
                     "run_id": run_id,
                     "suite": suite,
@@ -1238,7 +1396,13 @@ print(ok)
                     "mtu": effective_mtu,
                     "tuned_buffers": tuned_buffers,
                     "tcp_rate_mbps": tcp_rate_mbps,
-                    "status": "ok" if tsum.get("connected_streams", 0) == streams else "partial_or_fail",
+                    "connected": connected,
+                    "stats_complete": stats_complete,
+                    "receiver_stats_ok": receiver_stats_ok,
+                    "receiver_stats_error": tsum.get("receiver_stats_error", ""),
+                    "assertion_passed": assertion_passed,
+                    "assertion_reason": assertion_reason,
+                    "status": status,
                     "tunnel_ready_ms": ready_ms,
                     "tcp_connect_median_ms": tsum.get("connect_median_ms", 0),
                     "tcp_connect_max_ms": tsum.get("connect_max_ms", 0),
@@ -1327,10 +1491,13 @@ print(ok)
                     "-silence-ms", "1200", "-summary-json", str(tail_json),
                 ]), check=False)
                 tsum = json.loads(tail_json.read_text()) if tail_json.exists() else {}
+                stats_ok = bool(tsum) and tsum.get("sent", 0) > 0
+                assert_ok = stats_ok and tsum.get("received", 0) > 0
                 rec = {
                     "run_id": run_id, "suite": "special_tail", "contender": contender,
                     "rtt_ms": rtt_ms, "loss_pct": loss_pct, "seed_id": seed_id,
-                    "status": "ok" if tsum else "fail", "tail": tsum,
+                    "connected": True, "stats_complete": stats_ok, "assertion_passed": assert_ok,
+                    "status": "ok" if assert_ok else "fail", "tail": tsum,
                 }
                 self.record(rec)
 
@@ -1493,7 +1660,8 @@ print(ok)
         rows = [json.loads(l) for l in self.runs_jsonl.read_text().splitlines() if l.strip()]
         fields = [
             "run_id", "suite", "contender", "rate_mbit", "rtt_ms", "fwd_loss", "rev_loss",
-            "streams", "duration_s", "seed_id", "mtu", "status",
+            "streams", "duration_s", "seed_id", "mtu",
+            "connected", "stats_complete", "assertion_passed", "assertion_reason", "status",
             "tunnel_ready_ms", "tcp_connect_median_ms", "failed_streams",
             "sender_bytes_acked", "receiver_bytes", "rx_tx_ratio",
             "full_mbps", "first_8s_mbps", "last_half_mbps", "last_8s_mbps",

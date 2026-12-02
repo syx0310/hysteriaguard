@@ -425,6 +425,26 @@ func (s *Session) ProbeInnerPacketCeiling(sizeError *quic.DatagramTooLargeError)
 	return ceiling
 }
 
+// RawInnerPacketCeiling returns the largest inner IP packet implied by a QUIC
+// DATAGRAM size error after removing Quarter Stream ID and Context ID 0,
+// without deducting probePackerSafetyMargin. When ProbeInnerPacketCeiling < 1280
+// <= RawInnerPacketCeiling, the path sits in the borderline zone where actual
+// bidirectional 1280-byte delivery should be verified before closing.
+func (s *Session) RawInnerPacketCeiling(sizeError *quic.DatagramTooLargeError) int {
+	ceiling := s.ProbePayloadCeiling(sizeError)
+	if ceiling <= 1 {
+		return 0
+	}
+	ceiling -= 1
+	if allocationCeiling := s.limits.MaxDatagramBytes - 1; ceiling > allocationCeiling {
+		ceiling = allocationCeiling
+	}
+	if ceiling > s.limits.MaxPacketBytes {
+		return s.limits.MaxPacketBytes
+	}
+	return ceiling
+}
+
 func (s *Session) ReceivePacket(ctx context.Context) ([]byte, error) {
 	packet, err := s.ReceivePacketBorrowed(ctx)
 	if err != nil {

@@ -137,11 +137,12 @@ flowchart TD
 - **Brutal**：协商出正的目标速率时启用（双方均配置时取 `min(发送方 MaxTx, 接收方 MaxRx)`），采用移植自 Hysteria2 的丢包补偿恒速发包算法，适合高丢包或限速严重的跨境链路。
 - **BBR**（默认回退）：协商速率为 `0`（`auto`）或服务端启用 `IgnoreClientBandwidth = true` 时使用。通过 `BBRProfile` 支持 `standard`（默认）、`conservative`、`aggressive` 三档调优，并包含高丢包下 `PROBE_BW` 状态恢复修复。
 
-### 4.2 非阻塞 PMTU、后台 1280 字节校验与 ICMP PTB
-HysteriaGuard 在保留接近 WireGuard 的快速建连体验的同时，严格落实 RFC 9484 §7.2 对 IPv6 最小 1280 字节内层 MTU 的要求：
+### 4.2 非阻塞 PMTU、后台 1280 字节校验、运行中降级恢复与 ICMP PTB
+HysteriaGuard 在保留接近 WireGuard 的快速建连体验的同时，严格落实 RFC 9484 §7.2 对 IPv6 最小 1280 字节内层 MTU 的要求，并支持长连接运行中路径 MTU 突降恢复：
 - **握手即激活**：默认 `DisablePMTUD = false` 时，收到 HTTP/3 `233` 响应后会话立即进入活跃状态（40ms 链路建连约 `0.26s`），小包无需阻塞等待 10 秒即可先行通行。
-- **后台 1280 字节独立验证**：若初始 QUIC 数据报上限暂时 `< 1280` 字节，独立的后台验证协程会以有界 1 字节唤醒报主动推进 QUIC DPLPMTUD（不依赖用户流量，也无需开启 `PersistentKeepalive`）；一旦上限达到 `>= 1280` 字节立即同步路径 MTU 并退出（零持续后台发包）。若超时仍无法承载 1280 字节（例如外层 MTU 仅 1320），或开启了 `DisablePMTUD = true` 导致上限永久 `< 1280`，HysteriaGuard 会主动关闭 CONNECT-IP 请求流并明确记录 `ErrMinimumMTUUnavailable`，杜绝在线假死黑洞。
-- **零发包本地上限同步与 ICMP PTB**：验证通过（`>= 1280`）后，`syncPathMTU()` 仅通过 `CurrentDatagramSizeError()` 读取本地 QUIC 上限而零额外线缆发包；超限 IP 包立即触发本地 ICMPv4/ICMPv6 PTB，驱动内层 TCP/UDP 准确收敛 MSS/MTU。
+- **后台 1280 字节独立验证（含临界区 Echo 实测确认）**：若初始 QUIC 数据报上限暂时 `< 1280` 字节，独立的后台验证协程会以有界 1 字节唤醒报主动推进 QUIC DPLPMTUD（不依赖用户流量，也无需开启 `PersistentKeepalive`）；一旦 `ProbeInnerPacketCeiling` 达到 `>= 1280` 字节立即同步路径 MTU 并退出（零持续后台发包）。当链路处于临界区（`ProbeInnerPacketCeiling < 1280 <= RawInnerPacketCeiling`，例如外层 MTU 1352 普通模式或外层 MTU 1360 Salamander 模式，`MaxDatagramPayloadSize = 1286`）时，验证器通过内部 RFC 9484 §7.2 ICMPv6 Echo（1232 字节载荷，经 Context ID 0 发送并在 RX 限速与 TUN 之前拦截，不泄漏至用户态）确认真实的 1280 字节双向交付，避免因保守的 7 字节打包余量误关可用连接。若超时仍无法完成 1280 字节交付（例如外层 MTU 仅 1320），或开启了 `DisablePMTUD = true` 导致原始上限永久 `< 1280`，HysteriaGuard 主动关闭 CONNECT-IP 请求流并明确记录 `ErrMinimumMTUUnavailable`，杜绝在线假死黑洞。
+- **运行中路径 MTU 突降检测与恢复**：由于 `apernet/quic-go` 的 DPLPMTUD 仅向上搜索且 Linux `IP_PMTUDISC_PROBE` 不响应路由缓存 PMTU 下调，HysteriaGuard 会持续监测活跃会话的大包黑洞（发送 `>= 1280B` 大包后内层接收停滞或传输丢包率 `>= 50%`）。确认黑洞后立即启动有界 RFC 9484 §7.2 ICMPv6 Echo 二分探测，先瞬时下调 `innerMTU` 至 `1280` 再收敛到带 12 字节打包余量的安全上限，并发送 `EventPathMTUChanged` 触发本地 ICMP PTB 令活跃 TCP 流自动缩小 MSS 恢复满速（无需断线重连），之后每 30 秒尝试向上恢复探测。若运行中路径 MTU 跌破 1280 字节而小包仍通，则按 RFC 9484 §7.2 主动以 `ErrMinimumMTUUnavailable` 关闭会话。
+- **零发包本地上限同步与 ICMP PTB**：稳态下 `syncPathMTU()` 仅通过 `CurrentDatagramSizeError()` 读取本地 QUIC 上限（同时支持上调与下调，并受已验证上限约束）而零额外线缆发包；超限 IP 包立即触发本地 ICMPv4/ICMPv6 PTB，驱动内层 TCP/UDP 准确收敛 MSS/MTU。
 
 ### 4.3 自适应三层 Reed-Solomon FEC（`rs-v1`）
 - 启动默认处于**零开销直通模式**（`parity = 0`，Context ID `0`）；外层丢包率 `< 0.2%` 时保持零开销。

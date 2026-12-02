@@ -128,15 +128,18 @@ const (
 	prefixRoute entryKind = iota
 	markRule
 	suppressRule
-	connmarkFirewall
+	connmarkNFT
+	connmarkIPTablesRaw
+	connmarkIPTablesPostMangle
+	connmarkIPTablesPreMangle
 )
 
 type routeEntry struct {
 	kind        entryKind
 	prefix      netip.Prefix
 	name, table string
-	backend     string // "nft" or "iptables" for connmarkFirewall
-	localV4     string // sorted unique local IPv4 addresses separated by ","
+	localV4     string // sorted unique local IPv4 addresses separated by "," (connmarkNFT)
+	ruleAddr    string // single local IPv4 address (connmarkIPTablesRaw)
 }
 
 func (e routeEntry) family() string {
@@ -146,7 +149,7 @@ func (e routeEntry) family() string {
 	return "-6"
 }
 
-func localIPv4CSV(addrs []netip.Prefix) string {
+func localIPv4Addrs(addrs []netip.Prefix) []string {
 	var v4 []netip.Addr
 	for _, a := range addrs {
 		if a.IsValid() && a.Addr().Is4() {
@@ -154,7 +157,7 @@ func localIPv4CSV(addrs []netip.Prefix) string {
 		}
 	}
 	if len(v4) == 0 {
-		return ""
+		return nil
 	}
 	slices.SortFunc(v4, netip.Addr.Compare)
 	v4 = slices.Compact(v4)
@@ -162,81 +165,114 @@ func localIPv4CSV(addrs []netip.Prefix) string {
 	for i, addr := range v4 {
 		parts[i] = addr.String()
 	}
-	return strings.Join(parts, ",")
+	return parts
 }
 
+// connmarkTableName builds an injective, nftables-safe identifier for an
+// interface name by hex-escaping every byte outside [a-zA-Z0-9-] (including
+// '_' and '.'), so distinct interface names such as "hg.0" and "hg_0" never
+// map to the same nftables table or iptables comment.
 func connmarkTableName(name string) string {
 	var b strings.Builder
 	b.WriteString("hg-route-")
-	for _, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
 		} else {
-			b.WriteByte('_')
+			fmt.Fprintf(&b, "_%02x", c)
 		}
 	}
 	return b.String()
 }
 
+func connmarkOwnerComment(name string) string {
+	return "hg-route:" + name
+}
+
+func commandErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+		return string(exit.Stderr) + "\n" + err.Error()
+	}
+	return err.Error()
+}
+
+func isNFTNotFound(err error) bool {
+	text := strings.ToLower(commandErrorText(err))
+	return strings.Contains(text, "no such file or directory") || strings.Contains(text, "does not exist")
+}
+
+func isIPTablesNotFound(err error) bool {
+	text := strings.ToLower(commandErrorText(err))
+	return strings.Contains(text, "bad rule") ||
+		strings.Contains(text, "does a matching rule exist") ||
+		strings.Contains(text, "no chain/target/match by that name") ||
+		strings.Contains(text, "rule does not exist")
+}
+
 func (e routeEntry) commands(goos string, add bool) []InterfaceCommand {
-	if e.kind == connmarkFirewall {
+	switch e.kind {
+	case connmarkNFT:
 		tableName := connmarkTableName(e.name)
-		if e.backend == "nft" {
-			if !add {
-				return []InterfaceCommand{{"nft", []string{"delete", "table", "ip", tableName}}}
-			}
-			rules := []string{
-				fmt.Sprintf("add table ip %s", tableName),
-				fmt.Sprintf("flush table ip %s", tableName),
-			}
-			if e.localV4 != "" {
-				rules = append(rules, fmt.Sprintf("add chain ip %s preraw { type filter hook prerouting priority raw; policy accept; }", tableName))
-				for addr := range strings.SplitSeq(e.localV4, ",") {
-					rules = append(rules, fmt.Sprintf("add rule ip %s preraw iifname != %q ip daddr %s fib saddr type != local drop", tableName, e.name, addr))
-				}
-			}
-			rules = append(rules,
-				fmt.Sprintf("add chain ip %s premangle { type filter hook prerouting priority mangle; policy accept; }", tableName),
-				fmt.Sprintf("add chain ip %s postmangle { type filter hook postrouting priority mangle; policy accept; }", tableName),
-				fmt.Sprintf("add rule ip %s postmangle meta l4proto udp meta mark %s ct mark set mark", tableName, e.table),
-				fmt.Sprintf("add rule ip %s premangle meta l4proto udp ct mark %s meta mark set ct mark", tableName, e.table),
-			)
-			return []InterfaceCommand{{"nft", []string{strings.Join(rules, "; ")}}}
+		if !add {
+			return []InterfaceCommand{{"nft", []string{"delete", "table", "ip", tableName}}}
 		}
+		owner := connmarkOwnerComment(e.name)
+		rules := []string{
+			fmt.Sprintf("add table ip %s", tableName),
+			fmt.Sprintf("flush table ip %s", tableName),
+		}
+		if e.localV4 != "" {
+			rules = append(rules, fmt.Sprintf("add chain ip %s preraw { type filter hook prerouting priority raw; policy accept; }", tableName))
+			for addr := range strings.SplitSeq(e.localV4, ",") {
+				rules = append(rules, fmt.Sprintf("add rule ip %s preraw iifname != %q ip daddr %s fib saddr type != local drop comment %q", tableName, e.name, addr, owner))
+			}
+		}
+		rules = append(rules,
+			fmt.Sprintf("add chain ip %s premangle { type filter hook prerouting priority mangle; policy accept; }", tableName),
+			fmt.Sprintf("add chain ip %s postmangle { type filter hook postrouting priority mangle; policy accept; }", tableName),
+			fmt.Sprintf("add rule ip %s postmangle meta l4proto udp meta mark %s ct mark set mark comment %q", tableName, e.table, owner),
+			fmt.Sprintf("add rule ip %s premangle meta l4proto udp ct mark %s meta mark set ct mark comment %q", tableName, e.table, owner),
+		)
+		return []InterfaceCommand{{"nft", []string{strings.Join(rules, "; ")}}}
+	case connmarkIPTablesRaw:
 		op := "-A"
 		if !add {
 			op = "-D"
 		}
-		var cmds []InterfaceCommand
-		if e.localV4 != "" {
-			for addr := range strings.SplitSeq(e.localV4, ",") {
-				cmds = append(cmds, InterfaceCommand{"iptables", []string{
-					"-w", "-t", "raw", op, "PREROUTING",
-					"!", "-i", e.name, "-d", addr,
-					"-m", "addrtype", "!", "--src-type", "LOCAL",
-					"-j", "DROP",
-					"-m", "comment", "--comment", tableName,
-				}})
-			}
-		}
-		cmds = append(cmds,
-			InterfaceCommand{"iptables", []string{
-				"-w", "-t", "mangle", op, "POSTROUTING",
-				"-p", "udp", "-m", "mark", "--mark", e.table,
-				"-j", "CONNMARK", "--save-mark",
-				"-m", "comment", "--comment", tableName,
-			}},
-			InterfaceCommand{"iptables", []string{
-				"-w", "-t", "mangle", op, "PREROUTING",
-				"-p", "udp", "-m", "connmark", "--mark", e.table,
-				"-j", "CONNMARK", "--restore-mark",
-				"-m", "comment", "--comment", tableName,
-			}},
-		)
+		return []InterfaceCommand{{"iptables", []string{
+			"-w", "-t", "raw", op, "PREROUTING",
+			"!", "-i", e.name, "-d", e.ruleAddr,
+			"-m", "addrtype", "!", "--src-type", "LOCAL",
+			"-j", "DROP",
+			"-m", "comment", "--comment", connmarkTableName(e.name),
+		}}}
+	case connmarkIPTablesPostMangle:
+		op := "-A"
 		if !add {
-			slices.Reverse(cmds)
+			op = "-D"
 		}
-		return cmds
+		return []InterfaceCommand{{"iptables", []string{
+			"-w", "-t", "mangle", op, "POSTROUTING",
+			"-p", "udp", "-m", "mark", "--mark", e.table,
+			"-j", "CONNMARK", "--save-mark",
+			"-m", "comment", "--comment", connmarkTableName(e.name),
+		}}}
+	case connmarkIPTablesPreMangle:
+		op := "-A"
+		if !add {
+			op = "-D"
+		}
+		return []InterfaceCommand{{"iptables", []string{
+			"-w", "-t", "mangle", op, "PREROUTING",
+			"-p", "udp", "-m", "connmark", "--mark", e.table,
+			"-j", "CONNMARK", "--restore-mark",
+			"-m", "comment", "--comment", connmarkTableName(e.name),
+		}}}
 	}
 	return []InterfaceCommand{e.command(goos, add)}
 }
@@ -296,29 +332,55 @@ func (m *OSRouteManager) query(ctx context.Context, binary string, args ...strin
 	return runner.Output(ctx, binary, args...)
 }
 
+func (m *OSRouteManager) verifyNFTTableOwnership(ctx context.Context, entry routeEntry) (notFound bool, err error) {
+	tableName := connmarkTableName(entry.name)
+	out, err := m.query(ctx, "nft", "list", "table", "ip", tableName)
+	if err != nil {
+		if isNFTNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("nft list table ip %s: %w", tableName, err)
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	marker := fmt.Sprintf("comment %q", connmarkOwnerComment(entry.name))
+	if !bytes.Contains(trimmed, []byte(marker)) {
+		return false, fmt.Errorf("nftables table ip %s already exists without owner marker %s", tableName, marker)
+	}
+	return false, nil
+}
+
 func (m *OSRouteManager) change(ctx context.Context, entry routeEntry, add bool) error {
+	if entry.kind == connmarkNFT {
+		notFound, err := m.verifyNFTTableOwnership(ctx, entry)
+		if err != nil {
+			return err
+		}
+		if !add && notFound {
+			return nil
+		}
+	}
 	cmds := entry.commands(m.platform(), add)
 	if !add {
 		var result error
 		for _, cmd := range cmds {
 			if err := m.run(ctx, cmd.Binary, cmd.Args...); err != nil {
+				if entry.kind == connmarkNFT && isNFTNotFound(err) {
+					continue
+				}
+				if (entry.kind == connmarkIPTablesRaw || entry.kind == connmarkIPTablesPostMangle || entry.kind == connmarkIPTablesPreMangle) && isIPTablesNotFound(err) {
+					continue
+				}
 				result = errors.Join(result, fmt.Errorf("%s %s: %w", cmd.Binary, strings.Join(cmd.Args, " "), err))
 			}
 		}
 		return result
 	}
-	for i, cmd := range cmds {
+	for _, cmd := range cmds {
 		if err := m.run(ctx, cmd.Binary, cmd.Args...); err != nil {
-			result := fmt.Errorf("%s %s: %w", cmd.Binary, strings.Join(cmd.Args, " "), err)
-			if i > 0 {
-				delCmds := entry.commands(m.platform(), false)
-				for j := len(delCmds) - i; j < len(delCmds); j++ {
-					if undoErr := m.run(context.Background(), delCmds[j].Binary, delCmds[j].Args...); undoErr != nil {
-						result = errors.Join(result, wrapRollbackError(fmt.Errorf("%s %s: %w", delCmds[j].Binary, strings.Join(delCmds[j].Args, " "), undoErr)))
-					}
-				}
-			}
-			return result
+			return fmt.Errorf("%s %s: %w", cmd.Binary, strings.Join(cmd.Args, " "), err)
 		}
 	}
 	return nil
@@ -416,16 +478,31 @@ func (m *OSRouteManager) Apply(ctx context.Context, name string, c *config.Resol
 			e.kind = suppressRule
 			entries = append(entries, e)
 			if m.platform() == "linux" && p.Addr().Is4() {
-				if backend := m.firewallBackend(); backend != "" {
+				v4Addrs := localIPv4Addrs(addrs)
+				switch m.firewallBackend() {
+				case "nft":
 					entries = append(entries, routeEntry{
-						kind:    connmarkFirewall,
+						kind:    connmarkNFT,
 						prefix:  p,
 						name:    name,
 						table:   e.table,
-						backend: backend,
-						localV4: localIPv4CSV(addrs),
+						localV4: strings.Join(v4Addrs, ","),
 					})
-				} else {
+				case "iptables":
+					for _, addr := range v4Addrs {
+						entries = append(entries, routeEntry{
+							kind:     connmarkIPTablesRaw,
+							prefix:   p,
+							name:     name,
+							table:    e.table,
+							ruleAddr: addr,
+						})
+					}
+					entries = append(entries,
+						routeEntry{kind: connmarkIPTablesPostMangle, prefix: p, name: name, table: e.table},
+						routeEntry{kind: connmarkIPTablesPreMangle, prefix: p, name: name, table: e.table},
+					)
+				default:
 					logger := m.Logger
 					if logger == nil {
 						logger = slog.Default()

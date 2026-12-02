@@ -1,8 +1,8 @@
 # HysteriaGuard vs Kernel WireGuard 严谨隔离网络基准测试报告
 
-本文档记录在受控 Linux 三命名空间隔离测试床上，对当前 `main` 分支 **HysteriaGuard**（BBR、BBR + Salamander、Brutal 100M、Brutal + Salamander，默认 `PersistentKeepalive = 0` 与纯 WireGuard 风格 `.conf` 配置）与 **Linux 原生内核 WireGuard（`wireguard.ko` v1.0.0，MTU 1280 同口径及 MTU 1420 默认口径）** 进行的完整实测结果，包含：**9 项正确性门禁预检、直连校准、建连耗时、不限速极限速度与 Salamander 开销、9 组 WAN 丢包/延迟主矩阵（单流/四流）、以及七组深度专项（交互 RPC 尾延迟、动态时变丢包、非对称与突发丢包、短 UDP 静默尾包交付、共享 CUBIC 瓶颈、MTU 1360 与传输中 PMTU 下调）**。
+本文档记录在受控 Linux 三命名空间隔离测试床上，对当前 `main` 分支 **HysteriaGuard**（BBR、BBR + Salamander、Brutal 100M、Brutal + Salamander，默认 `PersistentKeepalive = 0` 与纯 WireGuard 风格 `.conf` 配置）与 **Linux 原生内核 WireGuard（`wireguard.ko` v1.0.0，MTU 1280 同口径及 MTU 1420 默认口径）** 进行的完整实测结果，包含：**12 项正确性门禁预检、直连校准、建连耗时、不限速极限速度与 Salamander 开销、9 组 WAN 丢包/延迟主矩阵（单流/四流）、以及七组深度专项（交互 RPC 尾延迟、动态时变丢包、非对称与突发丢包、短 UDP 静默尾包交付、共享 CUBIC 瓶颈、MTU 1360 与传输中 PMTU 下调恢复）**。
 
-本轮共完成 **203 轮基准测试（203/203 `status=ok`）** 及 **9/9 正确性预检门禁**；全部配置均经 `hysteriaguard -check` 校验通过，编排脚本与测试工具源码位于 [`docs/benchmarks/scripts/run_rigorous_bench.py`](benchmarks/scripts/run_rigorous_bench.py) 和 [`docs/benchmarks/benchtool/`](benchmarks/benchtool/)。
+本轮主矩阵共完成 **203 个唯一基准场景**（共 206 次尝试，含初测 3 次 `wg-kernel` 10s 握手超时后放宽就绪等待的复跑；原始 `status=ok` 为全流建连口径，后续脚本已升级为独立记录 `connected`、`stats_complete` / `receiver_stats_ok` 与 `assertion_passed` 三维口径）及 **12/12 正确性预检门禁**；全部配置均经 `hysteriaguard -check` 校验通过，编排脚本与测试工具源码位于 [`docs/benchmarks/scripts/run_rigorous_bench.py`](benchmarks/scripts/run_rigorous_bench.py) 和 [`docs/benchmarks/benchtool/`](benchmarks/benchtool/)。
 
 ---
 
@@ -38,9 +38,9 @@
 
 ---
 
-## 二、主矩阵前 9 项正确性门禁预检（Preflight Gates）
+## 二、主矩阵前 12 项正确性门禁预检（Preflight Gates）
 
-在运行吞吐矩阵前，编排脚本强制执行以下 9 项运行时正确性门禁（全部 **PASS**）：
+在运行吞吐矩阵前，编排脚本强制执行以下 12 项运行时正确性门禁（全部 **PASS**）：
 
 | 门禁项 | 测试条件 | 实测结果 | 状态 |
 |---|---|---|---|
@@ -50,9 +50,12 @@
 | **1280B 不可达关闭（Salamander）** | `outer_mtu = 1320`，开启 `Salamander` 与默认探测 | 10s 超时后主动关闭 CONNECT-IP 流并记录 `ErrMinimumMTUUnavailable` | **PASS** |
 | **`DisablePMTUD` 快速失败（普通）** | `outer_mtu = 1500`，`DisablePMTUD = true` | 立即失败（`session_starts = 0`、`session_active = 0`），无假在线黑洞 | **PASS** |
 | **`DisablePMTUD` 快速失败（Salamander）** | 同上，开启 `Salamander` | 立即失败（`session_starts = 0`、`session_active = 0`），无假在线黑洞 | **PASS** |
+| **临界外层 MTU 1352（普通）** | `outer_mtu = 1352`，持续 12s 双向收发 1280B IPv6（跨过 10s `ProbeTimeout`） | **24/24 送达**，会话持续在线，`session_failures = 0`（无保守余量误关） | **PASS** |
+| **临界外层 MTU 1360（Salamander）** | `outer_mtu = 1360` + `Salamander`，持续 12s 双向收发 1280B IPv6 | **24/24 送达**，会话持续在线，`session_failures = 0`（无保守余量误关） | **PASS** |
 | **Linux 全隧道 + `rp_filter=1`** | `AllowedIPs = 0.0.0.0/0, ::/0`，客户端 `all/default/veth_c` 均设 `rp_filter=1` | QUIC 握手成功、`ping` 100% 通、退出后 `nft` 表与 `ip rule` 零残留 | **PASS** |
-| **休眠唤醒普通 UDP 首包** | `IdleTimeout = 3s`，`netem` 双向 325ms（650ms RTT），休眠后发普通 UDP（50000→50001） | **首包送达**（`2989.3 ms`），`stale_drops_total = 0` | **PASS** |
+| **休眠唤醒普通 UDP 首包** | `IdleTimeout = 3s`，`netem` 双向 325ms（650ms RTT），休眠后发普通 UDP（50000→50001） | **首包送达**（`2962.5 ms`），`stale_drops_total = 0` | **PASS** |
 | **FEC 25ms 静默尾包释放** | 丢失分片 0、收到分片 1 后彻底静默（`TestSessionFlushesHeldFECShardOnSilence`） | 接收循环按 25ms 到期主动唤醒交付并发送反馈 | **PASS** |
+| **传输中 PMTU 突降恢复（1500→1380）** | `MTU = 1360`，`150M / 40ms` TCP 运行至 `t = 5s` 将外层路由 MTU 突降至 `1380` | 1s 内探测并下调 `inner_mtu = 1308B`，末 4s 恢复至 **`100.95 Mbps`**（峰值 `136.3 Mbps`），`0` 断连 | **PASS** |
 
 ---
 
@@ -209,7 +212,7 @@
 | **共享 CUBIC 瓶颈 / 0% 丢包** | 30.5 vs CUBIC 108.5 | 10.8 vs CUBIC 129.1 | **30.8** vs CUBIC 106.9 | 0% 丢包下 HG BBR 偏礼让，不挤压普通流量 |
 | **共享 CUBIC 瓶颈 / 5% 丢包** | 1.0 vs CUBIC 1.1 | **17.0** vs CUBIC 1.3 | **14.9** vs CUBIC 1.2 | 5% 丢包下普通 CUBIC 与 WG 均塌陷至 ~1 Mbps |
 | **MTU 1360（0% / 5% 丢包）** | — | — | **92.0 / 15.1 Mbps** | 均观测到 10 条本地 ICMP PTB 收敛，无黑洞 |
-| **传输中路径 MTU 突降（1500→1380 @ t=6s）** | — | 47.4 Mbps *(t>6s 跌至 0)* | — | **已知上游限制**：`quic-go` DPLPMTUD 仅向上探测，不支持运行中自动下调外层 MTU |
+| **传输中路径 MTU 突降（1500→1380 @ t=6s）** | — | **76.9 Mbps** *(后半程 `62.2 Mbps`，峰值 `113.7 Mbps`)* | — | 主动黑洞检测 + RFC 9484 §7.2 Echo 二分探测将 `inner_mtu` 降至 `1308B` 并恢复传输（`0` 断连，`rx/tx = 1.002`） |
 
 ---
 
@@ -223,5 +226,5 @@
 | **需要对抗 UDP 特征识别 / DPI 封锁** | **HysteriaGuard + `Salamander`** | 实测吞吐损耗仅 `1.5%–2.2%`、CPU 增加 `~6%`、线缆增加 `~0.5%`，丢包抗性与无混淆一致 |
 
 ### 当前已知边界（透明记录）
-1. **传输中路径 MTU 突降**：`apernet/quic-go` 的 DPLPMTUD 当前仅向上搜索（如从 1252 升至 1452），若已建立的长连接中途发生外层链路 MTU 突降（例如路由切换至更小 MTU），在未触发重连前无法自动回落（建议公网配置 `MTU = 1280`–`1360`）。
-2. **40 ms 无带宽上限的极端压测**：无外层限速时用户态队列与内层 CUBIC 突发会限制峰值在 ~`120–133 Mbps`（相比 0 ms `510–539 Mbps`），常规宽带/WAN 限速及丢包场景不受此影响。
+1. **40 ms 无带宽上限的极端压测**：无外层限速时用户态队列与内层 CUBIC 突发会限制峰值在 ~`120–133 Mbps`（相比 0 ms `510–539 Mbps`），常规宽带/WAN 限速及丢包场景不受此影响。
+2. **基准报告口径说明**：上表 203 个唯一主矩阵场景基于 206 次运行记录（含 3 次初始 `wg-kernel` 10s 就绪重试），其中早期 2 个 TCP 场景因服务端统计抓取瞬间失败而将 `receiver_bytes` 记为 `0`；当前 `benchtool` 与 `run_rigorous_bench.py` 已补齐 `receiver_stats_ok` 显式标记，并将 `connected`、`stats_complete`、`assertion_passed` 三维校验分离，且 `NetnsRig` 改用每轮唯一临时 veth 名称以避免干扰宿主机同名接口。

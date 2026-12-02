@@ -86,11 +86,21 @@ type activeSession struct {
 	incarnation         uint64
 	maxInnerMTU         int
 	initialProbeCeiling int
+	initialRawCeiling   int
 	readyAt             time.Time
 	terminalErr         atomic.Pointer[error]
 	mtuMu               sync.Mutex // serializes ceiling changes and their public events
 	nextMTUSync         atomic.Int64
 	innerMTU            atomic.Int64
+	verifiedMaxMTU      atomic.Int64 // 0 = uncapped; >0 = active mid-session Echo-verified ceiling
+	reprobing           atomic.Bool
+	lastReprobeAt       atomic.Int64
+	txLargePackets      atomic.Uint64
+	rxL3Packets         atomic.Uint64
+	pmtuReplyCh         chan []byte
+	pmtuProbeMu         sync.Mutex
+	pmtuProbeWaiters    map[uint64]chan int
+	pmtuSeq             atomic.Uint32
 	rxQueue             *transport.PacketQueue
 	policer             *congestion.Policer
 	capsules            *connectip.CapsuleState
@@ -196,7 +206,8 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		return nil, fmt.Errorf("query QUIC datagram ceiling: %w", err)
 	}
 	initialProbeCeiling := connected.ProbeInnerPacketCeiling(sizeError)
-	if run.spec.transport.DisablePMTUD() && initialProbeCeiling < pmtu.MinimumIPv6InnerMTU {
+	initialRawCeiling := connected.RawInnerPacketCeiling(sizeError)
+	if run.spec.transport.DisablePMTUD() && initialRawCeiling < pmtu.MinimumIPv6InnerMTU {
 		return nil, fmt.Errorf("%w: DisablePMTUD is enabled with QUIC inner ceiling %d bytes", pmtu.ErrMinimumMTUUnavailable, initialProbeCeiling)
 	}
 	outerPacketSize := connected.ProbeOuterPacketCeiling(sizeError)
@@ -296,6 +307,9 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		fecFeedbackCh:       fecFeedbackCh,
 		maxInnerMTU:         maximum,
 		initialProbeCeiling: initialProbeCeiling,
+		initialRawCeiling:   initialRawCeiling,
+		pmtuReplyCh:         make(chan []byte, 8),
+		pmtuProbeWaiters:    make(map[uint64]chan int, 4),
 		reprobe:             make(chan struct{}, 1),
 		setupCtx:            ctx,
 	}
@@ -605,6 +619,9 @@ func (a *activeSession) sendPackets() {
 			return
 		}
 		if !a.drainFECFeedback() {
+			return
+		}
+		if !a.drainPMTUReply() {
 			return
 		}
 		now := time.Now()
@@ -1003,11 +1020,19 @@ func (a *activeSession) releaseOutbound(packets []*transport.Packet, isPriority 
 		return
 	}
 	var bytes uint64
+	var largePackets uint64
 	var callbacks transport.PacketReleaseCallbacks
 	for _, packet := range packets {
-		bytes += uint64(packet.Len())
+		n := packet.Len()
+		bytes += uint64(n)
+		if n >= pmtu.MinimumIPv6InnerMTU {
+			largePackets++
+		}
 		deferred, _ := packet.ReleaseDeferred()
 		callbacks.Append(deferred)
+	}
+	if largePackets > 0 {
+		a.txLargePackets.Add(largePackets)
 	}
 	if isPriority {
 		a.peer.metrics.priorityPacketsSent.Add(uint64(len(packets)))
@@ -1106,6 +1131,9 @@ func (a *activeSession) failMinimumMTU(err error) {
 // verifyMinimumMTU advances QUIC DPLPMTUD in the background until the path can
 // carry RFC 9484's mandatory 1280-byte IPv6 minimum packet, or closes the
 // CONNECT-IP request stream with pmtu.ErrMinimumMTUUnavailable on timeout.
+// In the borderline zone (ProbeInnerPacketCeiling < 1280 <= RawInnerPacketCeiling),
+// it confirms actual bidirectional 1280-byte delivery with an RFC 9484 §7.2
+// ICMPv6 Echo Request/Reply before deciding whether to fail-close.
 func (a *activeSession) verifyMinimumMTU() {
 	if a.session == nil || a.manager == nil {
 		return
@@ -1114,18 +1142,19 @@ func (a *activeSession) verifyMinimumMTU() {
 	started := a.manager.options.Clock()
 	deadline := started.Add(timeout)
 
-	checkCeiling := func() (int, bool, bool) {
+	checkCeiling := func() (probeCeiling, rawCeiling int, alive bool) {
 		sizeError, err := a.manager.currentDatagramSize(a.session)
 		if err != nil {
-			return 0, false, false
+			return 0, 0, false
 		}
-		ceiling := a.session.ProbeInnerPacketCeiling(sizeError)
-		return ceiling, ceiling >= pmtu.MinimumIPv6InnerMTU, true
+		return a.session.ProbeInnerPacketCeiling(sizeError), a.session.RawInnerPacketCeiling(sizeError), true
 	}
 
-	if _, ok, alive := checkCeiling(); !alive {
+	probeCeiling, rawCeiling, alive := checkCeiling()
+	if !alive {
 		return
-	} else if ok {
+	}
+	if probeCeiling >= pmtu.MinimumIPv6InnerMTU {
 		a.syncPathMTU()
 		return
 	}
@@ -1155,17 +1184,26 @@ func (a *activeSession) verifyMinimumMTU() {
 			return
 		case <-timer.C:
 		}
-		ceiling, ok, alive := checkCeiling()
+		probeCeiling, rawCeiling, alive = checkCeiling()
 		if !alive {
 			return
 		}
-		if ok {
+		if probeCeiling >= pmtu.MinimumIPv6InnerMTU {
 			a.syncPathMTU()
 			return
 		}
 		now := a.manager.options.Clock()
+		if rawCeiling >= pmtu.MinimumIPv6InnerMTU {
+			remaining := deadline.Sub(now)
+			probeWait := min(a.probeAttemptWait(), max(20*time.Millisecond, remaining))
+			if probeWait > 0 && a.probeRoundTripMTU(pmtu.MinimumIPv6InnerMTU, probeWait) {
+				a.syncPathMTU()
+				return
+			}
+			now = a.manager.options.Clock()
+		}
 		if !now.Before(deadline) {
-			a.failMinimumMTU(fmt.Errorf("%w: QUIC path inner ceiling remained %d bytes after %s", pmtu.ErrMinimumMTUUnavailable, ceiling, now.Sub(started).Round(time.Millisecond)))
+			a.failMinimumMTU(fmt.Errorf("%w: QUIC path inner ceiling remained %d bytes (raw %d) after %s", pmtu.ErrMinimumMTUUnavailable, probeCeiling, rawCeiling, now.Sub(started).Round(time.Millisecond)))
 			return
 		}
 		_ = a.session.WakePathMTUDiscovery(a.ctx)
@@ -1287,6 +1325,10 @@ func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receive
 			return
 		}
 		a.syncPathMTUOnTraffic()
+		if a.handleInboundPMTUProbe(data) {
+			data = nil
+			continue
+		}
 		if len(data) > a.maxInboundPacketSize() || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
 			data = nil
 			a.peer.metrics.quicDrops.Add(1)
@@ -1298,6 +1340,7 @@ func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receive
 			a.peer.metrics.quicDrops.Add(1)
 			continue
 		}
+		a.rxL3Packets.Add(1)
 		result, releases := a.rxQueue.EnqueueDeferred(packet)
 		callbacks := releases.ReleaseDeferred()
 		if result.DroppedPackets != 0 {
@@ -1355,9 +1398,14 @@ func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*t
 	}
 	var sizes [transport.MaxTUNBatchSize]int
 	var allowed [transport.MaxTUNBatchSize]bool
+	var probeHandled [transport.MaxTUNBatchSize]bool
 	eligible := false
 	maxInbound := a.maxInboundPacketSize()
 	for index, data := range borrowed {
+		if a.handleInboundPMTUProbe(data) {
+			probeHandled[index] = true
+			continue
+		}
 		if len(data) <= maxInbound {
 			sizes[index] = len(data)
 			eligible = eligible || len(data) > 0
@@ -1370,6 +1418,9 @@ func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*t
 	accepted := 0
 	quicDrops := 0
 	for index, data := range borrowed {
+		if probeHandled[index] {
+			continue
+		}
 		if !allowed[index] {
 			quicDrops++
 			continue
@@ -1391,6 +1442,7 @@ func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*t
 
 	queueClosed := false
 	if accepted != 0 {
+		a.rxL3Packets.Add(uint64(accepted))
 		result, releases := a.rxQueue.EnqueueBatchDeferred(packets[:accepted])
 		callbacks := releases.ReleaseDeferred()
 		clear(packets[:accepted])
@@ -1613,10 +1665,16 @@ func (a *activeSession) currentCongestionWindow() (int64, bool) {
 }
 
 func (a *activeSession) collectQUICStats() {
-	ticker := time.NewTicker(min(time.Second, a.manager.options.ReprobeInterval))
+	ticker := time.NewTicker(min(250*time.Millisecond, a.manager.options.ReprobeInterval))
 	defer ticker.Stop()
 	var tracker quicSessionMetricTracker
+	var lastLargeTX, lastInnerRX uint64
+	var lastLargeTXAt, lastInnerRXAt time.Time
+	var seenInnerRX bool
+	var sampledOnce bool
 	sample := func() {
+		prevOuterTX := tracker.outerTXPackets
+		prevLost := tracker.packetsLost
 		conn := a.session.QUICConn()
 		stats := conn.ConnectionStats()
 		a.peer.metrics.gsoEnabled.Store(conn.ConnectionState().GSO)
@@ -1630,10 +1688,62 @@ func (a *activeSession) collectQUICStats() {
 				tracker.observeLoss(packetsLost, bytesLost, a.peer.metrics)
 				a.updateCongestionWindow(int64(controllerStats.CongestionWindow), controllerStats.CongestionWindow > 0)
 			}
+		} else {
+			tracker.observeLoss(stats.PacketsLost, stats.BytesLost, a.peer.metrics)
+			a.updateCongestionWindow(int64(stats.CongestionWindow), stats.CongestionWindow > 0)
+		}
+
+		now := a.clockNow()
+		curLargeTX := a.txLargePackets.Load()
+		curInnerRX := a.rxL3Packets.Load()
+		if !sampledOnce {
+			sampledOnce = true
+			lastLargeTX = curLargeTX
+			lastInnerRX = curInnerRX
+			if curInnerRX > 0 {
+				seenInnerRX = true
+				lastInnerRXAt = now
+			}
+			if curLargeTX > 0 {
+				lastLargeTXAt = now
+			}
 			return
 		}
-		tracker.observeLoss(stats.PacketsLost, stats.BytesLost, a.peer.metrics)
-		a.updateCongestionWindow(int64(stats.CongestionWindow), stats.CongestionWindow > 0)
+		deltaLargeTX := curLargeTX - lastLargeTX
+		deltaInnerRX := curInnerRX - lastInnerRX
+		lastLargeTX = curLargeTX
+		lastInnerRX = curInnerRX
+		if a.ctx.Err() != nil {
+			return
+		}
+
+		if deltaInnerRX > 0 {
+			seenInnerRX = true
+			lastInnerRXAt = now
+		}
+		if deltaLargeTX > 0 {
+			lastLargeTXAt = now
+		}
+
+		deltaOuterTX := tracker.outerTXPackets - prevOuterTX
+		deltaLost := tracker.packetsLost - prevLost
+		nowNS := now.UnixNano()
+		lastReprobe := a.lastReprobeAt.Load()
+		rtt := stats.SmoothedRTT
+		if rtt <= 0 {
+			rtt = 40 * time.Millisecond
+		}
+		stallWindow := min(max(350*time.Millisecond, 6*rtt), 2*time.Second)
+		heavyLoss := deltaLargeTX >= 4 && deltaOuterTX >= 8 && deltaLost*2 >= deltaOuterTX
+		rxStall := seenInnerRX && lastLargeTXAt.After(lastInnerRXAt) && now.Sub(lastInnerRXAt) >= stallWindow
+		if (heavyLoss || rxStall) && (lastReprobe == 0 || nowNS-lastReprobe >= int64(5*time.Second)) {
+			a.triggerMidSessionPMTUReprobe(int(a.innerMTU.Load()), false)
+			return
+		}
+		if verified := int(a.verifiedMaxMTU.Load()); verified > 0 && verified < a.maxInnerMTU &&
+			(lastReprobe == 0 || nowNS-lastReprobe >= int64(30*time.Second)) {
+			a.triggerMidSessionPMTUReprobe(a.maxInnerMTU, true)
+		}
 	}
 	defer a.peer.metrics.gsoEnabled.Store(false)
 	defer a.peer.metrics.cwndBytes.Store(0)
@@ -1677,7 +1787,8 @@ func (a *activeSession) syncPathMTUOnTraffic() {
 }
 
 // CurrentDatagramSizeError reads the local QUIC send limit without queuing a
-// packet. Only send failures lower the advertised MTU and generate ICMP PTB.
+// packet. syncPathMTU synchronizes both upward promotions and downward ceiling
+// changes (while respecting any Echo-verified mid-session cap).
 func (a *activeSession) syncPathMTU() {
 	if a.session == nil {
 		return
@@ -1688,9 +1799,16 @@ func (a *activeSession) syncPathMTU() {
 	if err != nil || a.ctx.Err() != nil || !a.current() {
 		return
 	}
-	target, fecMaxInner := sessionPathMTU(a.session, size, a.maxInnerMTU)
+	capMax := a.maxInnerMTU
+	if verified := int(a.verifiedMaxMTU.Load()); verified >= pmtu.MinimumIPv6InnerMTU && verified < capMax {
+		capMax = verified
+	}
+	target, fecMaxInner := sessionPathMTU(a.session, size, capMax)
+	if a.fecEncoder != nil && capMax < a.maxInnerMTU {
+		fecMaxInner = min(fecMaxInner, max(0, capMax-fec.MaxDatagramOverhead))
+	}
 	a.fecMaxInner.Store(int64(fecMaxInner))
-	if int64(target) <= a.innerMTU.Load() {
+	if int64(target) == a.innerMTU.Load() {
 		return
 	}
 	a.innerMTU.Store(int64(target))

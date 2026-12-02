@@ -164,14 +164,15 @@ func TestLinuxDualStackDefaultRoutes(t *testing.T) {
 	if !slices.Equal(marks, []uint32{51824}) {
 		t.Fatalf("socket marks = %v", marks)
 	}
-	nftAdd := `nft add table ip hg-route-tun0; flush table ip hg-route-tun0; add chain ip hg-route-tun0 preraw { type filter hook prerouting priority raw; policy accept; }; add rule ip hg-route-tun0 preraw iifname != "tun0" ip daddr 172.16.0.0 fib saddr type != local drop; add chain ip hg-route-tun0 premangle { type filter hook prerouting priority mangle; policy accept; }; add chain ip hg-route-tun0 postmangle { type filter hook postrouting priority mangle; policy accept; }; add rule ip hg-route-tun0 postmangle meta l4proto udp meta mark 51824 ct mark set mark; add rule ip hg-route-tun0 premangle meta l4proto udp ct mark 51824 meta mark set ct mark`
+	nftList := "nft list table ip hg-route-tun0"
+	nftAdd := `nft add table ip hg-route-tun0; flush table ip hg-route-tun0; add chain ip hg-route-tun0 preraw { type filter hook prerouting priority raw; policy accept; }; add rule ip hg-route-tun0 preraw iifname != "tun0" ip daddr 172.16.0.0 fib saddr type != local drop comment "hg-route:tun0"; add chain ip hg-route-tun0 premangle { type filter hook prerouting priority mangle; policy accept; }; add chain ip hg-route-tun0 postmangle { type filter hook postrouting priority mangle; policy accept; }; add rule ip hg-route-tun0 postmangle meta l4proto udp meta mark 51824 ct mark set mark comment "hg-route:tun0"; add rule ip hg-route-tun0 premangle meta l4proto udp ct mark 51824 meta mark set ct mark comment "hg-route:tun0"`
 	rec.expect(t, "ip -4 -N rule show", "ip -6 -N rule show",
 		"ip -4 route show table 51822", "ip -4 route show table 51823", "ip -6 route show table 51823",
 		"ip -4 route show table 51824", "ip -6 route show table 51824",
 		"ip -4 route add 0.0.0.0/0 dev tun0 table 51824",
 		"ip -4 rule add not fwmark 51824 table 51824", "ip -4 rule add table main suppress_prefixlength 0",
 		"sysctl -n net.ipv4.conf.all.src_valid_mark", "sysctl -q -w net.ipv4.conf.all.src_valid_mark=1",
-		nftAdd,
+		nftList, nftAdd,
 		"ip -6 route add ::/0 dev tun0 table 51824", "ip -6 rule add not fwmark 51824 table 51824", "ip -6 rule add table main suppress_prefixlength 0")
 	if _, err := m.Apply(t.Context(), "tun0", c, setMark); err != nil {
 		t.Fatal(err)
@@ -181,12 +182,13 @@ func TestLinuxDualStackDefaultRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec.expect(t, "ip -6 rule del table main suppress_prefixlength 0", "ip -6 rule del not fwmark 51824 table 51824", "ip -6 route del ::/0 dev tun0 table 51824",
-		"nft delete table ip hg-route-tun0",
+		nftList, "nft delete table ip hg-route-tun0",
 		"ip -4 rule del table main suppress_prefixlength 0", "ip -4 rule del not fwmark 51824 table 51824", "ip -4 route del 0.0.0.0/0 dev tun0 table 51824")
 }
 
 func TestExplicitMarkAndBestEffortSysctl(t *testing.T) {
-	nftAdd := `nft add table ip hg-route-tun0; flush table ip hg-route-tun0; add chain ip hg-route-tun0 preraw { type filter hook prerouting priority raw; policy accept; }; add rule ip hg-route-tun0 preraw iifname != "tun0" ip daddr 172.16.0.0 fib saddr type != local drop; add chain ip hg-route-tun0 premangle { type filter hook prerouting priority mangle; policy accept; }; add chain ip hg-route-tun0 postmangle { type filter hook postrouting priority mangle; policy accept; }; add rule ip hg-route-tun0 postmangle meta l4proto udp meta mark 126 ct mark set mark; add rule ip hg-route-tun0 premangle meta l4proto udp ct mark 126 meta mark set ct mark`
+	nftList := "nft list table ip hg-route-tun0"
+	nftAdd := `nft add table ip hg-route-tun0; flush table ip hg-route-tun0; add chain ip hg-route-tun0 preraw { type filter hook prerouting priority raw; policy accept; }; add rule ip hg-route-tun0 preraw iifname != "tun0" ip daddr 172.16.0.0 fib saddr type != local drop comment "hg-route:tun0"; add chain ip hg-route-tun0 premangle { type filter hook prerouting priority mangle; policy accept; }; add chain ip hg-route-tun0 postmangle { type filter hook postrouting priority mangle; policy accept; }; add rule ip hg-route-tun0 postmangle meta l4proto udp meta mark 126 ct mark set mark comment "hg-route:tun0"; add rule ip hg-route-tun0 premangle meta l4proto udp ct mark 126 meta mark set ct mark comment "hg-route:tun0"`
 	for _, tc := range []struct{ value, fail string }{
 		{"1", ""}, {"", "sysctl -n net.ipv4.conf.all.src_valid_mark"}, {"0", "sysctl -q -w net.ipv4.conf.all.src_valid_mark=1"},
 	} {
@@ -203,7 +205,7 @@ func TestExplicitMarkAndBestEffortSysctl(t *testing.T) {
 		if tc.value == "0" {
 			want = append(want, tc.fail)
 		}
-		want = append(want, nftAdd)
+		want = append(want, nftList, nftAdd)
 		rec.expect(t, want...)
 		if strings.Contains(log.String(), "WARN") != (tc.fail != "") {
 			t.Fatalf("warnings: %q", log.String())
@@ -444,4 +446,132 @@ func TestLinuxIPv4ConnmarkMissingToolsWarns(t *testing.T) {
 		"ip -4 rule add table main suppress_prefixlength 0",
 		"sysctl -n net.ipv4.conf.all.src_valid_mark",
 	)
+}
+
+func TestLinuxConnmarkTableNameBijection(t *testing.T) {
+	cases := map[string]string{
+		"tun0":   "hg-route-tun0",
+		"hg-0":   "hg-route-hg-0",
+		"hg.0":   "hg-route-hg_2e0",
+		"hg_0":   "hg-route-hg_5f0",
+		"hg_2e0": "hg-route-hg_5f2e0",
+	}
+	seen := make(map[string]string, len(cases))
+	for iface, want := range cases {
+		got := connmarkTableName(iface)
+		if got != want {
+			t.Fatalf("connmarkTableName(%q) = %q, want %q", iface, got, want)
+		}
+		if prev, dup := seen[got]; dup {
+			t.Fatalf("collision: %q and %q both mapped to %q", prev, iface, got)
+		}
+		seen[got] = iface
+	}
+}
+
+func TestLinuxNFTTableOwnershipProtection(t *testing.T) {
+	c := routeConfig(t, "auto", 51820, "0.0.0.0/0")
+	listCall := "nft list table ip hg-route-hg_2e0"
+
+	t.Run("refuses to overwrite unowned table on Apply", func(t *testing.T) {
+		m, rec := testRoutes("linux")
+		rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "1"
+		rec.output[listCall] = "table ip hg-route-hg_2e0 {\n\tchain custom {}\n}\n"
+		_, err := m.Apply(t.Context(), "hg.0", c, nil)
+		if err == nil || !strings.Contains(err.Error(), "without owner marker") {
+			t.Fatalf("Apply = %v, want owner marker error", err)
+		}
+		for _, call := range rec.calls {
+			if strings.HasPrefix(call, "nft add ") || strings.HasPrefix(call, "nft delete ") {
+				t.Fatalf("unexpected nft mutation on unowned table: %s", call)
+			}
+		}
+	})
+
+	t.Run("refuses to delete unowned table and tolerates absent table on Cleanup", func(t *testing.T) {
+		m, rec := testRoutes("linux")
+		rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "1"
+		rec.fail[listCall] = &exec.ExitError{Stderr: []byte("Error: No such file or directory\n")}
+		if _, err := m.Apply(t.Context(), "hg.0", c, nil); err != nil {
+			t.Fatal(err)
+		}
+		rec.calls = nil
+
+		// Unowned table replaces ours -> Cleanup must not delete it.
+		delete(rec.fail, listCall)
+		rec.output[listCall] = "table ip hg-route-hg_2e0 {\n\tchain admin {}\n}\n"
+		if err := m.Cleanup(t.Context()); err == nil || !strings.Contains(err.Error(), "without owner marker") {
+			t.Fatalf("Cleanup = %v, want owner marker error", err)
+		}
+		for _, call := range rec.calls {
+			if strings.HasPrefix(call, "nft delete ") {
+				t.Fatalf("unexpected nft delete on unowned table: %s", call)
+			}
+		}
+		rec.calls = nil
+
+		// Once table disappears, retry Cleanup treats it as already cleaned.
+		delete(rec.output, listCall)
+		rec.fail[listCall] = &exec.ExitError{Stderr: []byte("Error: No such file or directory\n")}
+		if err := m.Cleanup(t.Context()); err != nil {
+			t.Fatalf("Cleanup retry with absent table = %v", err)
+		}
+		rec.expect(t, listCall)
+	})
+}
+
+func TestLinuxIPTablesPartialCleanupRetry(t *testing.T) {
+	m, rec := testRoutes("linux")
+	m.LookPath = func(name string) (string, error) {
+		if name == "iptables" {
+			return "/usr/sbin/iptables", nil
+		}
+		return "", exec.ErrNotFound
+	}
+	rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "1"
+	c := routeConfig(t, "auto", 51820, "0.0.0.0/0")
+	if _, err := m.Apply(t.Context(), "tun0", c, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec.calls = nil
+
+	rawDel := "iptables -w -t raw -D PREROUTING ! -i tun0 -d 172.16.0.0 -m addrtype ! --src-type LOCAL -j DROP -m comment --comment hg-route-tun0"
+	postDel := "iptables -w -t mangle -D POSTROUTING -p udp -m mark --mark 51820 -j CONNMARK --save-mark -m comment --comment hg-route-tun0"
+	preDel := "iptables -w -t mangle -D PREROUTING -p udp -m connmark --mark 51820 -j CONNMARK --restore-mark -m comment --comment hg-route-tun0"
+
+	// Transient failure on 2nd rule during first Cleanup: #1, #3, and ip rules succeed and are removed from m.installed.
+	transient := errors.New("xtables lock busy")
+	rec.fail[postDel] = transient
+	if err := m.Cleanup(t.Context()); !errors.Is(err, transient) {
+		t.Fatalf("first Cleanup = %v, want transient error", err)
+	}
+	rec.expect(t,
+		preDel, postDel, rawDel,
+		"ip -4 rule del table main suppress_prefixlength 0",
+		"ip -4 rule del not fwmark 51820 table 51820",
+		"ip -4 route del 0.0.0.0/0 dev tun0 table 51820",
+	)
+
+	// Second Cleanup retries ONLY the failed rule and clears m.installed cleanly.
+	delete(rec.fail, postDel)
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatalf("second Cleanup = %v", err)
+	}
+	rec.expect(t, postDel)
+
+	// Third Cleanup is a pure no-op.
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatalf("third Cleanup = %v", err)
+	}
+	rec.expect(t)
+
+	// Already-absent iptables rule ("Bad rule") is treated as cleaned.
+	if _, err := m.Apply(t.Context(), "tun0", c, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec.calls = nil
+	rec.fail[postDel] = &exec.ExitError{Stderr: []byte("iptables: Bad rule (does a matching rule exist in that chain?).\n")}
+	if err := m.Cleanup(t.Context()); err != nil {
+		t.Fatalf("Cleanup with already-absent rule = %v", err)
+	}
 }

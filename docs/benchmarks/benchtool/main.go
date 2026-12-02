@@ -215,37 +215,39 @@ type tcpPerSecRow struct {
 }
 
 type tcpSummary struct {
-	Tool             string    `json:"tool"`
-	Target           string    `json:"target"`
-	Streams          int       `json:"streams"`
-	ConnectedStreams int       `json:"connected_streams"`
-	FailedStreams    int       `json:"failed_streams"`
-	DurationSec      int       `json:"duration_sec"`
-	RateLimitMbps    float64   `json:"rate_limit_mbps"`
-	ConnectMs        []float64 `json:"connect_ms"`
-	ConnectMedianMs  float64   `json:"connect_median_ms"`
-	ConnectMaxMs     float64   `json:"connect_max_ms"`
-	SenderBytesAcked uint64    `json:"sender_bytes_acked"`
-	ReceiverBytes    int64     `json:"receiver_bytes"`
-	ReceiverBytesEnd int64     `json:"receiver_bytes_after_close"`
-	RxTxRatio        float64   `json:"rx_tx_ratio"`
-	FullMbps         float64   `json:"full_mbps"`
-	First8sMbps      float64   `json:"first_8s_mbps"`
-	Legacy40msMbps   float64   `json:"legacy_40ms_mbps"`
-	Legacy200msMbps  float64   `json:"legacy_200ms_mbps"`
-	LastHalfMbps     float64   `json:"last_half_mbps"`
-	Last8sMbps       float64   `json:"last_8s_mbps"`
-	TotalRetrans     uint64    `json:"total_retrans"`
-	AvgRTTMs         float64   `json:"avg_rtt_ms"`
-	P95RTTMs         float64   `json:"p95_rtt_ms"`
-	AvgCwndPkts      float64   `json:"avg_cwnd_pkts"`
-	MaxCwndPkts      float64   `json:"max_cwnd_pkts"`
-	AvgMSSBytes      float64   `json:"avg_mss_bytes"`
-	MinMSSBytes      uint32    `json:"min_mss_bytes"`
-	AvgSndWndBytes   float64   `json:"avg_snd_wnd_bytes"`
-	AvgRcvSpaceBytes float64   `json:"avg_rcv_space_bytes"`
-	IntervalMbps     []float64 `json:"interval_mbps"`
-	Error            string    `json:"error,omitempty"`
+	Tool               string    `json:"tool"`
+	Target             string    `json:"target"`
+	Streams            int       `json:"streams"`
+	ConnectedStreams   int       `json:"connected_streams"`
+	FailedStreams      int       `json:"failed_streams"`
+	DurationSec        int       `json:"duration_sec"`
+	RateLimitMbps      float64   `json:"rate_limit_mbps"`
+	ConnectMs          []float64 `json:"connect_ms"`
+	ConnectMedianMs    float64   `json:"connect_median_ms"`
+	ConnectMaxMs       float64   `json:"connect_max_ms"`
+	SenderBytesAcked   uint64    `json:"sender_bytes_acked"`
+	ReceiverBytes      int64     `json:"receiver_bytes"`
+	ReceiverBytesEnd   int64     `json:"receiver_bytes_after_close"`
+	ReceiverStatsOK    bool      `json:"receiver_stats_ok"`
+	ReceiverStatsError string    `json:"receiver_stats_error,omitempty"`
+	RxTxRatio          float64   `json:"rx_tx_ratio"`
+	FullMbps           float64   `json:"full_mbps"`
+	First8sMbps        float64   `json:"first_8s_mbps"`
+	Legacy40msMbps     float64   `json:"legacy_40ms_mbps"`
+	Legacy200msMbps    float64   `json:"legacy_200ms_mbps"`
+	LastHalfMbps       float64   `json:"last_half_mbps"`
+	Last8sMbps         float64   `json:"last_8s_mbps"`
+	TotalRetrans       uint64    `json:"total_retrans"`
+	AvgRTTMs           float64   `json:"avg_rtt_ms"`
+	P95RTTMs           float64   `json:"p95_rtt_ms"`
+	AvgCwndPkts        float64   `json:"avg_cwnd_pkts"`
+	MaxCwndPkts        float64   `json:"max_cwnd_pkts"`
+	AvgMSSBytes        float64   `json:"avg_mss_bytes"`
+	MinMSSBytes        uint32    `json:"min_mss_bytes"`
+	AvgSndWndBytes     float64   `json:"avg_snd_wnd_bytes"`
+	AvgRcvSpaceBytes   float64   `json:"avg_rcv_space_bytes"`
+	IntervalMbps       []float64 `json:"interval_mbps"`
+	Error              string    `json:"error,omitempty"`
 }
 
 func httpGetJSON(client *http.Client, url string, dst any) error {
@@ -524,10 +526,24 @@ func runTCPClient(args []string) error {
 
 	// Capture server receiver bytes at exact end of measurement window
 	if *ctlURL != "" {
-		var st tcpServerStats
-		if err := httpGetJSON(httpCli, *ctlURL+"/stats", &st); err == nil {
-			sum.ReceiverBytes = st.RxBytes
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			var st tcpServerStats
+			if err := httpGetJSON(httpCli, *ctlURL+"/stats", &st); err == nil {
+				sum.ReceiverBytes = st.RxBytes
+				sum.ReceiverStatsOK = true
+				lastErr = nil
+				break
+			} else {
+				lastErr = err
+				time.Sleep(100 * time.Millisecond)
+			}
 		}
+		if lastErr != nil {
+			sum.ReceiverStatsError = lastErr.Error()
+		}
+	} else {
+		sum.ReceiverStatsOK = true
 	}
 
 	close(stopCh)
