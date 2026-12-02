@@ -137,24 +137,23 @@ flowchart TD
 - **Brutal**：协商出正的目标速率时启用（双方均配置时取 `min(发送方 MaxTx, 接收方 MaxRx)`），采用移植自 Hysteria2 的丢包补偿恒速发包算法，适合高丢包或限速严重的跨境链路。
 - **BBR**（默认回退）：协商速率为 `0`（`auto`）或服务端启用 `IgnoreClientBandwidth = true` 时使用。通过 `BBRProfile` 支持 `standard`（默认）、`conservative`、`aggressive` 三档调优，并包含高丢包下 `PROBE_BW` 状态恢复修复。
 
-### 4.2 非阻塞 PMTU 与 ICMP PTB
-参考 Hysteria2 的工程取舍，HysteriaGuard **不在建连时阻塞等待**主动 `pmtu.Discover(1280)` 探测，也**不在空闲连接上发送** 30 秒周期的 dummy 探测包：
-- **握手即激活**：收到 HTTP/3 `233` 响应后会话立即进入活跃状态（40ms 链路建连约 `0.28s`）。
-- **零发包本地上限同步**：有出站流量时（到达配置 MTU 上限前最多每 100ms 同步一次），`syncPathMTU()` 通过 `apernet/quic-go` 的 `CurrentDatagramSizeError()` 读取本地已知的 QUIC 数据报上限，零额外线缆发包并自动扣除 QUIC/HTTP/3 与 FEC 开销。
-- **预热容错与黑洞防护**：
-  - DPLPMTUD 刚启动的极短窗口内若报告上限暂时 `< 1280` 字节，超长包拒绝按非致命处理，并触发限速的 1 字节唤醒报推动 DPLPMTUD 收敛，绝不误拆会话。
-  - 一旦上限达到 `>= 1280` 字节，任何超限 IP 包立即触发本地 ICMPv4/ICMPv6 PTB，保证 PPPoE（1492）或隧道套隧道（1420）等受限链路下的 TCP MSS/MTU 准确收敛。
+### 4.2 非阻塞 PMTU、后台 1280 字节校验与 ICMP PTB
+HysteriaGuard 在保留接近 WireGuard 的快速建连体验的同时，严格落实 RFC 9484 §7.2 对 IPv6 最小 1280 字节内层 MTU 的要求：
+- **握手即激活**：默认 `DisablePMTUD = false` 时，收到 HTTP/3 `233` 响应后会话立即进入活跃状态（40ms 链路建连约 `0.26s`），小包无需阻塞等待 10 秒即可先行通行。
+- **后台 1280 字节独立验证**：若初始 QUIC 数据报上限暂时 `< 1280` 字节，独立的后台验证协程会以有界 1 字节唤醒报主动推进 QUIC DPLPMTUD（不依赖用户流量，也无需开启 `PersistentKeepalive`）；一旦上限达到 `>= 1280` 字节立即同步路径 MTU 并退出（零持续后台发包）。若超时仍无法承载 1280 字节（例如外层 MTU 仅 1320），或开启了 `DisablePMTUD = true` 导致上限永久 `< 1280`，HysteriaGuard 会主动关闭 CONNECT-IP 请求流并明确记录 `ErrMinimumMTUUnavailable`，杜绝在线假死黑洞。
+- **零发包本地上限同步与 ICMP PTB**：验证通过（`>= 1280`）后，`syncPathMTU()` 仅通过 `CurrentDatagramSizeError()` 读取本地 QUIC 上限而零额外线缆发包；超限 IP 包立即触发本地 ICMPv4/ICMPv6 PTB，驱动内层 TCP/UDP 准确收敛 MSS/MTU。
 
 ### 4.3 自适应三层 Reed-Solomon FEC（`rs-v1`）
 - 启动默认处于**零开销直通模式**（`parity = 0`，Context ID `0`）；外层丢包率 `< 0.2%` 时保持零开销。
 - 当外层丢包率超过阈值时，综合外层 QUIC 丢包统计与 Context ID `4` 接收端反馈，按二项分布动态计算冗余校验片数（默认每组 `k=16`、最大 `24` 数据片，最多 `16` 校验片，突发丢包自动开启最多 2 路交织），目标是将未恢复丢包组概率压到 `<= 0.1%`，保护内层 TCP 吞吐不雪崩。
+- 接收循环通过带截止时间的上下文主动在解码器最早到期时间（暂存上限 `25 ms`）唤醒刷新，即便突发流量结束后彻底静默也能按时释放尾包并回报丢包反馈。
 - 链路恢复干净连续 16 个统计窗口后自动回落到零开销直通模式。
 
 ### 4.4 空闲休眠模式（Dormant Mode，`PersistentKeepalive = 0`）
 - `PersistentKeepalive` 默认为 `0`（关闭心跳）。
 - 链路空闲达到 `IdleTimeout`（默认 `90s`）后，QUIC 以 `*quic.IdleTimeoutError` 关闭连接。
 - 拨号器识别空闲超时（含 `context.Cause`）后不再在后台空转重连，而是切入 **`dormant` 静默态**：**0 UDP 发包、0 重连尝试、0 失败计数**。
-- 一旦 TUN 收到匹配该 Peer `AllowedIPs` 的任意出站 IP 包，拨号器零退避瞬间唤醒重建会话。
+- 一旦 TUN 收到匹配该 Peer `AllowedIPs` 的任意出站 IP 包，拨号器零退避瞬间唤醒重建会话。在休眠重拨期间排队的唤醒包享有有界建连保留窗口（`5 s`），其 CoDel 拥塞队龄从会话就绪时刻（`readyAt`）起算，避免高延迟重连时普通 UDP 首包被误判为过期丢弃。
 - 若存在 NAT 映射保活或服务端需主动反向回连客户端的需求，配置非零 `PersistentKeepalive`（如 `25s`）即可关闭休眠并保持长连接。
 
 ## 5. 安全模型
@@ -168,7 +167,7 @@ flowchart TD
   - `Insecure = true` 仅允许用于自签/裸 IP 场景跳过 X.509 链与主机名校验，且**强制要求同时配置 `SPKIPin`**；无 Pin 的裸 `Insecure = true` 在配置校验阶段即被拒绝。
 - **抗 DoS 与防重放**：
   - 限制未鉴权并发连接数（`256`）、鉴权令牌桶限速（`128/s`，突发 `256`）、最大并发鉴权数（`64`）与 24 小时会话标记防重放缓存。
-  - 全链路严格有界内存上限：配置文件 `1 MiB`、TLS 凭证总量 `16 MiB`、单 Peer 出站队列 `4 MiB`、全局出站队列合计 `256 MiB`（最多 64 个 Peer）、入站队列 `4 MiB`。
+  - 全链路严格有界内存上限：配置文件 `1 MiB`、TLS 凭证总量 `16 MiB`、单 Peer 出站队列 `4 MiB`（Bulk 与 Priority 双队列共享该预算上限）、全局出站队列合计 `256 MiB`（最多 64 个 Peer）、入站队列 `4 MiB`。
 - **凭证全链路脱敏**：
   - `Config`、`InterfaceConfig`、`PeerConfig`、`SecretRef`、`SalamanderPassword` 均实现了定制的 `String()`、`Format()`、`LogValue()`、`MarshalJSON()` 脱敏。
   - `QLogDirectory` 写出 qlog 前通过 `h3qlog.RedactHeaders` 自动剥离 `HysteriaGuard-Auth` 等敏感请求头。

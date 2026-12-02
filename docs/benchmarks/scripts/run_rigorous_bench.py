@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """
-Rigorous isolated-netns benchmark orchestrator for HysteriaGuard vs wg-quic.
+Rigorous isolated-netns benchmark orchestrator for HysteriaGuard vs Kernel WireGuard.
 
 Designed to run on a Linux host with passwordless sudo, producing reproducible
 per-second CSV curves, paired netem PRNG seeds (via kernel TCA_NETEM_PRNG_SEED),
-receiver-verified TCP_INFO bytes_acked, CPU-seconds/GB, peak RSS, outer wire
-bytes/GB, router queue backlog/drops, and HysteriaGuard /metrics deltas.
+receiver-verified TCP_INFO bytes_acked, userspace & host-wide CPU-seconds/GB,
+peak RSS, outer wire bytes/GB, router queue backlog/drops, and HysteriaGuard
+/metrics deltas.
+
+Includes 4 preflight regression gates executed prior to the main benchmark matrix:
+  1. IPv6 1280-byte delivery (outer MTU 1500, normal & Salamander, KeepAlive=0),
+     outer MTU 1320 fail-close, and DisablePMTUD=true fail-fast.
+  2. Linux full-tunnel 0.0.0.0/0 under strict rp_filter=1 with CONNMARK cleanup.
+  3. Dormant wakeup first ordinary bulk UDP packet delivery over 650 ms RTT.
+  4. FEC silent-tail 25 ms hold-limit release under packet loss.
 
 Usage:
-  sudo python3 run_rigorous_bench.py --work-dir /tmp/hg-rigorous \
-      --out-dir /tmp/hg-rigorous/results --suites calibration,unthrottled
+  sudo python3 run_rigorous_bench.py --work-dir /dev/shm/hg-bench \
+      --out-dir /dev/shm/hg-bench/results --repo-dir /dev/shm/hg-bench/src \
+      --suites preflight,calibration,unthrottled,main,specials
 """
 
 import argparse
@@ -28,7 +37,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 # Deterministic paired (fwd_seed, rev_seed) per seed index (1-based)
@@ -44,9 +52,8 @@ TUNED_TCP_RMEM = "4096 131072 33554432"
 TUNED_TCP_WMEM = "4096 16384 33554432"
 TUNED_CORE_MAX = 16777216  # 16 MiB
 
-CLIENT_PEER_ID = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
-SERVER_PEER_ID = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
 BENCH_TOKEN = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+BENCH_SALAMANDER = "bench-salamander-obfs-key-2026"
 
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
@@ -60,11 +67,11 @@ HG_METRIC_KEYS = [
     "fec_shards_sent_total", "fec_packets_recovered_total",
     "priority_packets_sent_total", "priority_duplicates_sent_total",
     "stale_drops_total", "ecn_marked_total",
-    "inner_mtu_bytes", "cwnd_bytes", "rtt_nanos",
+    "inner_mtu_bytes", "cwnd_bytes", "rtt_nanos", "session_active",
 ]
 
 
-def sh(cmd, check=True, capture=True, timeout=None, env=None):
+def sh(cmd, check=True, capture=True, timeout=None, env=None, cwd=None):
     return subprocess.run(
         cmd,
         shell=isinstance(cmd, str),
@@ -74,6 +81,7 @@ def sh(cmd, check=True, capture=True, timeout=None, env=None):
         text=True,
         timeout=timeout,
         env=env,
+        cwd=cwd,
     )
 
 
@@ -89,6 +97,19 @@ def read_sysctl(key):
 def write_sysctl(key, val):
     p = Path("/proc/sys") / key.replace(".", "/")
     p.write_text(str(val) + "\n")
+
+
+def read_host_cpu_busy_s():
+    """Return total non-idle host CPU seconds across all cores from /proc/stat."""
+    try:
+        line = Path("/proc/stat").read_text().splitlines()[0]
+        parts = [int(x) for x in line.split()[1:]]
+        # user, nice, system, idle, iowait, irq, softirq, steal
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        busy = sum(parts) - idle
+        return busy / float(CLK_TCK)
+    except Exception:
+        return 0.0
 
 
 # ============================================================================
@@ -177,6 +198,79 @@ while po + 4 <= len(ro):
         got = struct.unpack_from('Q', ro, po+4)[0]
     po += (rl + 3) & ~3
 assert got == seed_val, f"seed readback mismatch: got={{got}} want={{seed_val}}"
+"""
+    sh(["ip", "netns", "exec", ns, "python3", "-c", script], check=True)
+
+
+# ============================================================================
+# Kernel WireGuard Generic Netlink Helper (no external `wg` binary required)
+# ============================================================================
+
+def gen_x25519_keypair():
+    """Generate raw 32-byte X25519 (private, public) keypair via OpenSSL DER."""
+    priv_der = subprocess.check_output(
+        ["openssl", "genpkey", "-algorithm", "X25519", "-outform", "DER"],
+        stderr=subprocess.DEVNULL,
+    )
+    pub_der = subprocess.check_output(
+        ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+        input=priv_der,
+        stderr=subprocess.DEVNULL,
+    )
+    return priv_der[-32:], pub_der[-32:]
+
+
+def configure_kernel_wg_in_ns(ns, ifname, priv_hex, listen_port, peer_pub_hex, endpoint_ip, endpoint_port, allowed_cidrs):
+    """Configure a Linux kernel WireGuard device via NETLINK_GENERIC WG_CMD_SET_DEVICE."""
+    script = f"""
+import ipaddress, socket, struct
+
+def nla(t, p):
+    l = 4 + len(p)
+    return struct.pack('HH', l, t) + p + b'\\x00' * ((4 - (l % 4)) % 4)
+
+nl = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+nl.bind((0, 0))
+
+genl = struct.pack('BBH', 3, 1, 0) + nla(2, b'wireguard\\x00')
+nl.send(struct.pack('IHHII', 16 + len(genl), 16, 1 | 4, 1, 0) + genl)
+resp = nl.recv(65536)
+mlen, mtype, _, _, _ = struct.unpack_from('IHHII', resp, 0)
+assert mtype != 2, f"wireguard getfamily failed: {{struct.unpack_from('i', resp, 16)[0]}}"
+fam_id = None
+off = 20
+while off + 4 <= mlen:
+    al, at = struct.unpack_from('HH', resp, off)
+    if at == 1:
+        fam_id = struct.unpack_from('H', resp, off + 4)[0]
+    off += (al + 3) & ~3
+assert fam_id is not None
+
+aips = bytearray()
+for idx, cidr in enumerate({allowed_cidrs!r}):
+    net = ipaddress.ip_network(cidr, strict=False)
+    fam = socket.AF_INET6 if net.version == 6 else socket.AF_INET
+    aip = nla(1, struct.pack('H', fam)) + nla(2, net.network_address.packed) + nla(3, struct.pack('B', net.prefixlen))
+    aips += nla(0x8000 | idx, aip)
+
+peer_attrs = nla(1, bytes.fromhex({peer_pub_hex!r}))
+if {endpoint_ip!r}:
+    sa = struct.pack('H', socket.AF_INET) + struct.pack('!H', {int(endpoint_port)}) + socket.inet_aton({endpoint_ip!r}) + b'\\x00' * 8
+    peer_attrs += nla(4, sa)
+peer_attrs += nla(0x8000 | 9, bytes(aips))
+peers_list = nla(0x8000 | 0, peer_attrs)
+
+dev_attrs = nla(2, {ifname!r}.encode() + b'\\x00') + nla(3, bytes.fromhex({priv_hex!r}))
+if {int(listen_port)}:
+    dev_attrs += nla(6, struct.pack('H', {int(listen_port)}))
+dev_attrs += nla(0x8000 | 8, peers_list)
+
+msg = struct.pack('BBH', 1, 1, 0) + dev_attrs
+nl.send(struct.pack('IHHII', 16 + len(msg), fam_id, 1 | 4, 2, 0) + msg)
+r2 = nl.recv(65536)
+_, mt2, _, _, _ = struct.unpack_from('IHHII', r2, 0)
+err = struct.unpack_from('i', r2, 16)[0] if mt2 == 2 else -999
+assert err == 0, f"WG_CMD_SET_DEVICE err={{err}}"
 """
     sh(["ip", "netns", "exec", ns, "python3", "-c", script], check=True)
 
@@ -286,7 +380,7 @@ except Exception:
 
 def diff_metrics(before, after):
     delta = {}
-    gauge_keys = {"inner_mtu_bytes", "cwnd_bytes", "rtt_nanos"}
+    gauge_keys = {"inner_mtu_bytes", "cwnd_bytes", "rtt_nanos", "session_active"}
     for k in HG_METRIC_KEYS:
         if k in gauge_keys:
             if k in after:
@@ -298,10 +392,10 @@ def diff_metrics(before, after):
 
 
 # ============================================================================
-# Environment Setup: Certs, Keys, Config Generators
+# Environment Setup: Certs, Keys, Modern .conf Config Generators
 # ============================================================================
 
-def prepare_credentials(work_dir, wg_quic_bin):
+def prepare_credentials(work_dir):
     cred_dir = Path(work_dir) / "creds"
     cred_dir.mkdir(parents=True, exist_ok=True)
     cert = cred_dir / "server.crt"
@@ -316,142 +410,85 @@ def prepare_credentials(work_dir, wg_quic_bin):
             "-subj", "/CN=bench.test",
             "-addext", "subjectAltName=DNS:bench.test,IP:10.99.2.2",
         ])
+    spki_b64 = sh(
+        f"openssl x509 -in {cert} -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64"
+    ).stdout.strip()
     tok.write_text(BENCH_TOKEN + "\n")
     os.chmod(tok, 0o600)
 
-    wg_keys_path = cred_dir / "wg_keys.json"
+    wg_keys_path = cred_dir / "wg_kernel_keys.json"
     if not wg_keys_path.exists():
-        c_priv = sh([str(wg_quic_bin), "genkey"]).stdout.strip()
-        c_pub = subprocess.run([str(wg_quic_bin), "pubkey"], input=c_priv + "\n",
-                               text=True, capture_output=True, check=True).stdout.strip()
-        s_priv = sh([str(wg_quic_bin), "genkey"]).stdout.strip()
-        s_pub = subprocess.run([str(wg_quic_bin), "pubkey"], input=s_priv + "\n",
-                               text=True, capture_output=True, check=True).stdout.strip()
+        c_priv, c_pub = gen_x25519_keypair()
+        s_priv, s_pub = gen_x25519_keypair()
         wg_keys_path.write_text(json.dumps({
-            "client_priv": c_priv, "client_pub": c_pub,
-            "server_priv": s_priv, "server_pub": s_pub,
+            "client_priv_hex": c_priv.hex(),
+            "client_pub_hex": c_pub.hex(),
+            "server_priv_hex": s_priv.hex(),
+            "server_pub_hex": s_pub.hex(),
         }, indent=2))
     wg_keys = json.loads(wg_keys_path.read_text())
-    return {"cert": str(cert), "key": str(key), "token": str(tok), "wg_keys": wg_keys}
+    return {
+        "cert": str(cert),
+        "key": str(key),
+        "spki_pin": f"sha256:{spki_b64}",
+        "token": str(tok),
+        "wg_keys": wg_keys,
+    }
 
 
-def render_hg_configs(creds, mode, mtu=1280, brutal_rate="100 Mbps", sanitized=False):
+def render_hg_configs(
+    creds,
+    mode="bbr",
+    mtu=1280,
+    brutal_rate="100 Mbps",
+    salamander="",
+    idle_timeout="90s",
+    disable_pmtud=False,
+    full_tunnel=False,
+    sanitized=False,
+):
+    """Render current WireGuard-style .conf configs that pass `hysteriaguard -check`."""
     tok_ref = "file:<REDACTED_TOKEN_FILE>" if sanitized else f"file:{creds['token']}"
     cert_ref = "<REDACTED_CERT_PEM>" if sanitized else creds["cert"]
     key_ref = "<REDACTED_KEY_PEM>" if sanitized else creds["key"]
+    sal_ref = "<REDACTED_SALAMANDER_PSK>" if (sanitized and salamander) else salamander
+
     bw_lines = ""
     if mode == "brutal":
-        bw_lines = f'MaxTx = "{brutal_rate}"\nMaxRx = "{brutal_rate}"\n'
+        bw_lines = f"MaxTx = {brutal_rate}\nMaxRx = {brutal_rate}\n"
+    sal_line = f"Salamander = {sal_ref}\n" if sal_ref else ""
+    pmtud_line = "DisablePMTUD = true\n" if disable_pmtud else ""
+    cli_allowed = "0.0.0.0/0, ::/0" if full_tunnel else "10.70.0.1/32, fd00:70::1/128"
 
-    server_cfg = f"""Version = 1
-
-[Interface]
-Name = "hg0"
-Address = ["10.70.0.1/24"]
+    server_cfg = f"""[Interface]
+Name = hg0
+Address = 10.70.0.1/24, fd00:70::1/64
 MTU = {mtu}
-PeerID = "{SERVER_PEER_ID}"
-ListenAddress = "10.99.2.2:4433"
-AuthProfile = "masquerade-token"
-TLSCertificate = "{cert_ref}"
-TLSPrivateKey = "{key_ref}"
-
-[Transport]
-HandshakeTimeout = "10s"
-IdleTimeout = "30s"
-KeepAlive = "500ms"
-IgnoreClientBandwidth = false
-QueueBytes = 4194304
-InboundQueueBytes = 4194304
-MetricsListenAddress = "127.0.0.1:9091"
-
-[[Peer]]
-PeerID = "{CLIENT_PEER_ID}"
-Role = "accept"
-AuthProfile = "masquerade-token"
-Token = "{tok_ref}"
-AllowedIPs = ["10.70.0.2/32"]
-SourceIPs = ["10.70.0.2/32"]
-RoutesToPeer = ["10.70.0.1/32"]
-RoutesByPeer = ["10.70.0.2/32"]
-{bw_lines}FallbackCongestion = "bbr"
-BBRProfile = "standard"
-QueueBytes = 4194304
-DuplicateSessionPolicy = "replace-old"
-"""
-
-    client_cfg = f"""Version = 1
-
-[Interface]
-Name = "hg0"
-Address = ["10.70.0.2/24"]
-MTU = {mtu}
-PeerID = "{CLIENT_PEER_ID}"
-
-[Transport]
-HandshakeTimeout = "10s"
-IdleTimeout = "30s"
-KeepAlive = "500ms"
-IgnoreClientBandwidth = false
-QueueBytes = 4194304
-InboundQueueBytes = 4194304
-MetricsListenAddress = "127.0.0.1:9090"
-
-[[Peer]]
-PeerID = "{SERVER_PEER_ID}"
-Role = "dial"
-AuthProfile = "masquerade-token"
-Endpoint = "10.99.2.2:4433"
-ServerName = "bench.test"
-CAFile = "{cert_ref}"
-Token = "{tok_ref}"
-AllowedIPs = ["10.70.0.1/32"]
-SourceIPs = ["10.70.0.1/32"]
-RoutesToPeer = ["10.70.0.2/32"]
-RoutesByPeer = ["10.70.0.1/32"]
-{bw_lines}FallbackCongestion = "bbr"
-BBRProfile = "standard"
-QueueBytes = 4194304
-ReconnectMin = "1s"
-ReconnectMax = "10s"
-DuplicateSessionPolicy = "replace-old"
-"""
-    return server_cfg, client_cfg
-
-
-def render_wgq_configs(creds, obfs="none", mtu=1280, sanitized=False):
-    k = creds["wg_keys"]
-    s_priv = "<REDACTED_SERVER_PRIVKEY>" if sanitized else k["server_priv"]
-    c_priv = "<REDACTED_CLIENT_PRIVKEY>" if sanitized else k["client_priv"]
-    s_pub = "<REDACTED_SERVER_PUBKEY>" if sanitized else k["server_pub"]
-    c_pub = "<REDACTED_CLIENT_PUBKEY>" if sanitized else k["client_pub"]
-
-    server_cfg = f"""# wg-quic: carrier = quic
-# wg-quic: congestion = auto
-# wg-quic: fec = auto
-# wg-quic: obfs = {obfs}
-[Interface]
-PrivateKey = {s_priv}
-ListenPort = 4433
-MTU = {mtu}
-
+ListenAddress = 10.99.2.2:4433
+TLSCert = {cert_ref}
+TLSKey = {key_ref}
+IdleTimeout = {idle_timeout}
+MetricsListenAddress = 127.0.0.1:9091
+{sal_line}{pmtud_line}
 [Peer]
-PublicKey = {c_pub}
-AllowedIPs = 10.70.0.2/32
-"""
-    client_cfg = f"""# wg-quic: carrier = quic
-# wg-quic: congestion = auto
-# wg-quic: fec = auto
-# wg-quic: obfs = {obfs}
-[Interface]
-PrivateKey = {c_priv}
-MTU = {mtu}
+Token = {tok_ref}
+AllowedIPs = 10.70.0.2/32, fd00:70::2/128
+{bw_lines}"""
 
+    client_cfg = f"""[Interface]
+Name = hg0
+Address = 10.70.0.2/24, fd00:70::2/64
+MTU = {mtu}
+IdleTimeout = {idle_timeout}
+MetricsListenAddress = 127.0.0.1:9090
+{sal_line}{pmtud_line}
 [Peer]
-PublicKey = {s_pub}
 Endpoint = 10.99.2.2:4433
-AllowedIPs = 10.70.0.1/32
-PersistentKeepalive = 10
-"""
+ServerName = bench.test
+CAFile = {cert_ref}
+Token = {tok_ref}
+AllowedIPs = {cli_allowed}
+{bw_lines}"""
     return server_cfg, client_cfg
 
 
@@ -460,13 +497,14 @@ PersistentKeepalive = 10
 # ============================================================================
 
 class NetnsRig:
-    def __init__(self, tag, tuned_buffers=True, outer_mtu=1500):
-        suffix = f"{os.getpid()}_{int(time.time()*1000) % 100000}_{tag[:8]}"
+    def __init__(self, tag, tuned_buffers=True, outer_mtu=1500, strict_rp_filter=False):
+        suffix = f"{os.getpid()}_{int(time.time()*1000) % 100000}_{re.sub(r'[^a-zA-Z0-9]', '', tag)[:8]}"
         self.ns_c = f"hgc_{suffix}"
         self.ns_r = f"hgr_{suffix}"
         self.ns_s = f"hgs_{suffix}"
         self.tuned_buffers = tuned_buffers
         self.outer_mtu = outer_mtu
+        self.strict_rp_filter = strict_rp_filter
         self.procs = []
 
     def __enter__(self):
@@ -474,7 +512,6 @@ class NetnsRig:
             sh(["ip", "netns", "add", ns])
             sh(netns_cmd(ns, ["ip", "link", "set", "lo", "up"]))
 
-        # Create veth pairs: ns_c(veth_c) <-> ns_r(veth_rc), ns_r(veth_rs) <-> ns_s(veth_s)
         for stale in ("veth_c", "veth_rs"):
             sh(["ip", "link", "del", stale], check=False)
         sh(["ip", "link", "add", "veth_c", "type", "veth", "peer", "name", "veth_rc"])
@@ -499,6 +536,11 @@ class NetnsRig:
         sh(netns_cmd(self.ns_c, ["ip", "route", "add", "default", "via", "10.99.1.1"]))
         sh(netns_cmd(self.ns_s, ["ip", "route", "add", "default", "via", "10.99.2.1"]))
 
+        if self.strict_rp_filter:
+            sh(netns_cmd(self.ns_c, ["sysctl", "-qw", "net.ipv4.conf.all.rp_filter=1"]))
+            sh(netns_cmd(self.ns_c, ["sysctl", "-qw", "net.ipv4.conf.default.rp_filter=1"]))
+            sh(netns_cmd(self.ns_c, ["sysctl", "-qw", "net.ipv4.conf.veth_c.rp_filter=1"]))
+
         for ns in (self.ns_c, self.ns_s):
             sh(netns_cmd(ns, ["sysctl", "-qw", "net.ipv4.tcp_no_metrics_save=1"]))
             sh(netns_cmd(ns, ["sysctl", "-qw", "net.ipv4.tcp_congestion_control=cubic"]))
@@ -521,7 +563,7 @@ class NetnsRig:
                     p.terminate()
                 except Exception:
                     pass
-        deadline = time.time() + 1.5
+        deadline = time.time() + 3.0
         for p, f in reversed(self.procs):
             rem = max(0.05, deadline - time.time())
             try:
@@ -569,66 +611,84 @@ def wait_for_iface(ns, dev, timeout_s=8.0):
     return False
 
 
+def wait_for_hg_active(ns, port, timeout_s=10.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        m = scrape_hg_metrics(ns, port)
+        if m.get("session_active") == 1:
+            return round((time.time() - t0) * 1000.0, 2)
+        time.sleep(0.05)
+    return None
+
+
 def start_tunnel(rig, contender, bins, creds, tmp_dir, mtu=1280, brutal_rate="100 Mbps"):
-    """Start server & client for contender. Returns (server_proc, client_proc, target_ip, is_hg, log_paths)."""
+    """Start server & client for contender. Returns (server_proc, client_proc, target_ip, is_hg, log_paths, ready_ms)."""
     if contender == "direct":
         ready_ms = wait_for_ping(rig.ns_c, "10.99.2.2", timeout_s=5.0)
         return None, None, "10.99.2.2", False, {}, ready_ms
 
+    if contender.startswith("wg-kernel"):
+        wg_mtu = mtu
+        if contender.endswith("-mtu1420"):
+            wg_mtu = 1420
+        k = creds["wg_keys"]
+        sh(["modprobe", "wireguard"], check=False)
+
+        sh(netns_cmd(rig.ns_s, ["ip", "link", "add", "wg0", "type", "wireguard"]))
+        configure_kernel_wg_in_ns(
+            rig.ns_s, "wg0", k["server_priv_hex"], 51820,
+            k["client_pub_hex"], "", 0, ["10.70.0.2/32", "fd00:70::2/128"],
+        )
+        sh(netns_cmd(rig.ns_s, ["ip", "addr", "add", "10.70.0.1/24", "dev", "wg0"]))
+        sh(netns_cmd(rig.ns_s, ["ip", "-6", "addr", "add", "fd00:70::1/64", "dev", "wg0"]))
+        sh(netns_cmd(rig.ns_s, ["ip", "link", "set", "wg0", "mtu", str(wg_mtu), "up"]))
+
+        t0 = time.time()
+        sh(netns_cmd(rig.ns_c, ["ip", "link", "add", "wg0", "type", "wireguard"]))
+        configure_kernel_wg_in_ns(
+            rig.ns_c, "wg0", k["client_priv_hex"], 0,
+            k["server_pub_hex"], "10.99.2.2", 51820, ["10.70.0.1/32", "fd00:70::1/128"],
+        )
+        sh(netns_cmd(rig.ns_c, ["ip", "addr", "add", "10.70.0.2/24", "dev", "wg0"]))
+        sh(netns_cmd(rig.ns_c, ["ip", "-6", "addr", "add", "fd00:70::2/64", "dev", "wg0"]))
+        sh(netns_cmd(rig.ns_c, ["ip", "link", "set", "wg0", "mtu", str(wg_mtu), "up"]))
+
+        ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=25.0)
+        ready_ms = round((time.time() - t0) * 1000.0, 2) if ready_delta is not None else None
+        return None, None, "10.70.0.1", False, {}, ready_ms
+
     s_log = Path(tmp_dir) / "server.log"
     c_log = Path(tmp_dir) / "client.log"
 
-    if contender.startswith("wg-quic"):
-        obfs = "salamander" if "salamander" in contender else "none"
-        s_cfg, c_cfg = render_wgq_configs(creds, obfs=obfs, mtu=mtu)
-        s_conf = Path(tmp_dir) / "wg_server.conf"
-        c_conf = Path(tmp_dir) / "wg_client.conf"
-        s_conf.write_text(s_cfg)
-        c_conf.write_text(c_cfg)
+    # HysteriaGuard variants: hg-bbr, hg-bbr-sal, hg-bbr-mtu1380, hg-brutal, hg-brutal-sal,
+    # hg-brutal-10g, hg-brutal-10g-sal
+    hg_bin = bins["hg"]
+    mode = "brutal" if "brutal" in contender else "bbr"
+    sal = BENCH_SALAMANDER if "-sal" in contender else ""
+    hg_mtu = mtu
+    if contender.endswith("-mtu1380"):
+        hg_mtu = 1380
+    if "-10g" in contender:
+        brutal_rate = "10 Gbps"
 
-        s_proc = rig.spawn(rig.ns_s, [bins["wg-quic"], "run", str(s_conf), "--name", "wg0"], s_log)
-        if not wait_for_iface(rig.ns_s, "wg0"):
-            return s_proc, None, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
-        sh(netns_cmd(rig.ns_s, ["ip", "addr", "add", "10.70.0.1/24", "dev", "wg0"]))
-        sh(netns_cmd(rig.ns_s, ["ip", "link", "set", "wg0", "mtu", str(mtu), "up"]))
-
-        t0 = time.time()
-        c_proc = rig.spawn(rig.ns_c, [bins["wg-quic"], "run", str(c_conf), "--name", "wg0"], c_log)
-        if not wait_for_iface(rig.ns_c, "wg0"):
-            return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
-        sh(netns_cmd(rig.ns_c, ["ip", "addr", "add", "10.70.0.2/24", "dev", "wg0"]))
-        sh(netns_cmd(rig.ns_c, ["ip", "link", "set", "wg0", "mtu", str(mtu), "up"]))
-
-        ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=15.0)
-        ready_ms = round((time.time() - t0) * 1000.0, 2) if ready_delta is not None else None
-        return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, ready_ms
-
-    # HysteriaGuard variants:
-    # hg-base-bbr, hg-base-brutal, hg-opt-bbr, hg-opt-brutal, hg-opt-brutal-10g,
-    # hg-mix-opt-c-base-s, hg-mix-base-c-opt-s
-    if contender == "hg-mix-opt-c-base-s":
-        s_bin, c_bin, mode = bins["hg-base"], bins["hg-opt"], "bbr"
-    elif contender == "hg-mix-base-c-opt-s":
-        s_bin, c_bin, mode = bins["hg-opt"], bins["hg-base"], "bbr"
-    else:
-        s_bin = bins["hg-base"] if contender.startswith("hg-base") else bins["hg-opt"]
-        c_bin = s_bin
-        mode = "brutal" if "brutal" in contender else "bbr"
-        if contender.endswith("-10g"):
-            brutal_rate = "10 Gbps"
-
-    s_cfg, c_cfg = render_hg_configs(creds, mode=mode, mtu=mtu, brutal_rate=brutal_rate)
-    s_conf = Path(tmp_dir) / "hg_server.toml"
-    c_conf = Path(tmp_dir) / "hg_client.toml"
+    s_cfg, c_cfg = render_hg_configs(
+        creds, mode=mode, mtu=hg_mtu, brutal_rate=brutal_rate, salamander=sal
+    )
+    s_conf = Path(tmp_dir) / "hg_server.conf"
+    c_conf = Path(tmp_dir) / "hg_client.conf"
     s_conf.write_text(s_cfg)
     c_conf.write_text(c_cfg)
 
-    s_proc = rig.spawn(rig.ns_s, [s_bin, "-config", str(s_conf)], s_log)
+    # Validate both generated configs with `-check` before launching!
+    sh([hg_bin, "-check", "-config", str(s_conf)], check=True)
+    sh([hg_bin, "-check", "-config", str(c_conf)], check=True)
+
+    s_proc = rig.spawn(rig.ns_s, [hg_bin, "-config", str(s_conf)], s_log)
     if not wait_for_iface(rig.ns_s, "hg0"):
         return s_proc, None, "10.70.0.1", True, {"server": str(s_log), "client": str(c_log)}, None
 
     t0 = time.time()
-    c_proc = rig.spawn(rig.ns_c, [c_bin, "-config", str(c_conf)], c_log)
+    c_proc = rig.spawn(rig.ns_c, [hg_bin, "-config", str(c_conf)], c_log)
     if not wait_for_iface(rig.ns_c, "hg0"):
         return s_proc, c_proc, "10.70.0.1", True, {"server": str(s_log), "client": str(c_log)}, None
 
@@ -638,13 +698,15 @@ def start_tunnel(rig, contender, bins, creds, tmp_dir, mtu=1280, brutal_rate="10
 
 
 # ============================================================================
-# Core Single-Run Executor
+# Core Runner
 # ============================================================================
 
 class BenchRunner:
     def __init__(self, args):
         self.work_dir = Path(args.work_dir)
         self.out_dir = Path(args.out_dir)
+        self.repo_dir = Path(args.repo_dir) if args.repo_dir else None
+        self.go_bin = args.go_bin or shutil.which("go") or "/usr/local/go/bin/go"
         self.raw_dir = self.out_dir / "raw"
         self.per_sec_dir = self.raw_dir / "per_sec"
         self.fail_dir = self.raw_dir / "failures"
@@ -654,11 +716,9 @@ class BenchRunner:
 
         self.bins = {
             "benchtool": str(self.work_dir / "bin" / "benchtool"),
-            "hg-base": str(self.work_dir / "bin" / "hg-base"),
-            "hg-opt": str(self.work_dir / "bin" / "hg-opt"),
-            "wg-quic": str(self.work_dir / "bin" / "wg-quic"),
+            "hg": str(self.work_dir / "bin" / "hysteriaguard"),
         }
-        self.creds = prepare_credentials(self.work_dir, self.bins["wg-quic"])
+        self.creds = prepare_credentials(self.work_dir)
         self.runs_jsonl = self.raw_dir / "runs.jsonl"
         self.completed = set()
         if self.runs_jsonl.exists():
@@ -675,28 +735,34 @@ class BenchRunner:
         self.save_environment_info()
 
     def save_sanitized_configs(self):
-        for mode in ("bbr", "brutal"):
-            s, c = render_hg_configs(self.creds, mode=mode, mtu=1280, sanitized=True)
-            (self.cfg_dir / f"hg_{mode}_server.toml").write_text(s)
-            (self.cfg_dir / f"hg_{mode}_client.toml").write_text(c)
-        for obfs in ("none", "salamander"):
-            s, c = render_wgq_configs(self.creds, obfs=obfs, mtu=1280, sanitized=True)
-            (self.cfg_dir / f"wgquic_{obfs}_server.conf").write_text(s)
-            (self.cfg_dir / f"wgquic_{obfs}_client.conf").write_text(c)
+        for label, mode, sal in [
+            ("hg_bbr", "bbr", ""),
+            ("hg_bbr_sal", "bbr", BENCH_SALAMANDER),
+            ("hg_brutal", "brutal", ""),
+            ("hg_brutal_sal", "brutal", BENCH_SALAMANDER),
+        ]:
+            s, c = render_hg_configs(self.creds, mode=mode, mtu=1280, salamander=sal, sanitized=True)
+            (self.cfg_dir / f"{label}_server.conf").write_text(s)
+            (self.cfg_dir / f"{label}_client.conf").write_text(c)
         (self.cfg_dir / "seeds.json").write_text(json.dumps(
             {str(k): {"fwd_seed": hex(v[0]), "rev_seed": hex(v[1])} for k, v in SEED_PAIRS.items()},
-            indent=2
+            indent=2,
         ))
 
     def save_environment_info(self):
+        hg_commit = "working-tree"
+        if self.repo_dir and (self.repo_dir / ".git").exists():
+            r = sh(["git", "-C", str(self.repo_dir), "rev-parse", "--short", "HEAD"], check=False)
+            if r.returncode == 0:
+                hg_commit = r.stdout.strip()
+        wg_ver = sh("modinfo -F version wireguard 2>/dev/null || echo builtin", check=False).stdout.strip()
         info = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "uname": sh("uname -a").stdout.strip(),
             "tc_version": sh("tc -V").stdout.strip(),
             "benchtool_version": sh([self.bins["benchtool"], "version"]).stdout.strip(),
-            "wg_quic_tag": "v0.4.6",
-            "hg_base_commit": "913018b",
-            "hg_opt_commit": "b06d822",
+            "hg_commit": hg_commit,
+            "kernel_wireguard_version": wg_ver,
             "host_defaults": {
                 "tcp_congestion_control": read_sysctl("net.ipv4.tcp_congestion_control"),
                 "tcp_rmem": read_sysctl("net.ipv4.tcp_rmem"),
@@ -728,7 +794,11 @@ class BenchRunner:
         rtt = rec.get("avg_rtt_ms", "-")
         extra = ""
         if "last_8s_mbps" in rec:
-            extra = f" last8s={rec['last_8s_mbps']} rx_tx={rec.get('rx_tx_ratio','-')} cpu/GB={rec.get('cpu_sec_per_gb','-')} wire/GB={rec.get('outer_gb_per_gb','-')}"
+            extra = (
+                f" last8s={rec['last_8s_mbps']} rx_tx={rec.get('rx_tx_ratio','-')}"
+                f" cpu/GB={rec.get('cpu_sec_per_gb','-')} hostCPU/GB={rec.get('host_cpu_sec_per_gb','-')}"
+                f" wire/GB={rec.get('outer_gb_per_gb','-')}"
+            )
         print(f"[{time.strftime('%H:%M:%S')}] {rec['run_id']} status={status} mbps={mbps} rtt={rtt}{extra}", flush=True)
 
     def save_failure(self, run_id, log_paths, err_msg):
@@ -740,6 +810,172 @@ class BenchRunner:
             except Exception:
                 pass
         (self.fail_dir / f"{run_id}.log").write_text("\n".join(out))
+
+    # ========================================================================
+    # Preflight Regression Gates (Run BEFORE Main Matrix!)
+    # ========================================================================
+
+    def run_preflight(self):
+        print("\n=== SUITE 0: Preflight Correctness Gates (IPv6 1280B, rp_filter=1, Dormant 1st Pkt, FEC Silent Tail) ===", flush=True)
+        write_sysctl("net.core.rmem_max", TUNED_CORE_MAX)
+        write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
+        results = {}
+
+        # Gate 1a: outer_mtu=1500 IPv6 1280B delivery (normal & Salamander, KeepAlive=0)
+        for mode, sal in [("normal", ""), ("salamander", BENCH_SALAMANDER)]:
+            with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig(f"p1a_{mode}", outer_mtu=1500) as rig:
+                s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, salamander=sal)
+                s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+                s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+                sh([self.bins["hg"], "-check", "-config", str(s_conf)])
+                sh([self.bins["hg"], "-check", "-config", str(c_conf)])
+                rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], Path(td) / "s.log")
+                assert wait_for_iface(rig.ns_s, "hg0")
+                rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], Path(td) / "c.log")
+                assert wait_for_hg_active(rig.ns_c, 9090, timeout_s=6.0) is not None
+                time.sleep(0.35)  # allow idle background 1280B verifier to finish
+                srv_code = """
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.settimeout(4.0); s.bind(('fd00:70::1', 55555))
+got = 0
+for _ in range(5):
+    try:
+        d, a = s.recvfrom(4096); s.sendto(d, a); got += 1
+    except socket.timeout:
+        break
+print(got)
+"""
+                cli_code = """
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.setsockopt(socket.IPPROTO_IPV6, 62, 1)
+s.settimeout(1.0); s.bind(('fd00:70::2', 55554))
+ok = 0
+for i in range(5):
+    p = f'p{i}-'.encode().ljust(1232, b'X')
+    s.sendto(p, ('fd00:70::1', 55555))
+    try:
+        r, _ = s.recvfrom(4096)
+        if r == p: ok += 1
+    except socket.timeout:
+        pass
+print(ok)
+"""
+                sp = subprocess.Popen(netns_cmd(rig.ns_s, ["python3", "-c", srv_code]), stdout=subprocess.PIPE, text=True)
+                time.sleep(0.1)
+                c_ok = int(sh(netns_cmd(rig.ns_c, ["python3", "-c", cli_code])).stdout.strip())
+                s_ok = int(sp.communicate(timeout=6)[0].strip())
+                assert c_ok == 5 and s_ok == 5, f"Preflight 1a {mode} failed: cli={c_ok} srv={s_ok}"
+                results[f"ipv6_1280_mtu1500_{mode}"] = {"ok": True, "delivered": f"{c_ok}/5"}
+                print(f"[PREFLIGHT PASS] ipv6_1280_mtu1500_{mode}: {c_ok}/5 delivered (first packet OK)", flush=True)
+
+        # Gate 1b: outer_mtu=1320 fail-close + Gate 1c: DisablePMTUD=true fail-fast
+        for mode, sal in [("normal", ""), ("salamander", BENCH_SALAMANDER)]:
+            with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig(f"p1b_{mode}", outer_mtu=1320) as rig:
+                s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, salamander=sal)
+                s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+                s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+                s_log, c_log = Path(td) / "s.log", Path(td) / "c.log"
+                rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], s_log)
+                assert wait_for_iface(rig.ns_s, "hg0")
+                rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], c_log)
+                assert wait_for_hg_active(rig.ns_c, 9090, timeout_s=6.0) is not None
+                failed = False
+                for _ in range(130):
+                    if scrape_hg_metrics(rig.ns_c, 9090).get("session_failures_total", 0) >= 1:
+                        failed = True
+                        break
+                    time.sleep(0.1)
+                rig.cleanup_procs()
+                logs_txt = s_log.read_text() + c_log.read_text()
+                assert failed and "cannot carry the IPv6 minimum inner MTU" in logs_txt, f"1b {mode} did not fail-close"
+                results[f"ipv6_1280_mtu1320_failclose_{mode}"] = {"ok": True}
+                print(f"[PREFLIGHT PASS] ipv6_1280_mtu1320_failclose_{mode}: closed with ErrMinimumMTUUnavailable", flush=True)
+
+            with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig(f"p1c_{mode}", outer_mtu=1500) as rig:
+                s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, salamander=sal, disable_pmtud=True)
+                s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+                s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+                s_log, c_log = Path(td) / "s.log", Path(td) / "c.log"
+                rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], s_log)
+                assert wait_for_iface(rig.ns_s, "hg0")
+                rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], c_log)
+                fast_fail = False
+                for _ in range(40):
+                    m = scrape_hg_metrics(rig.ns_c, 9090)
+                    if m.get("session_failures_total", 0) >= 1:
+                        assert m.get("session_starts_total", 0) == 0 and m.get("session_active", 0) == 0
+                        fast_fail = True
+                        break
+                    time.sleep(0.05)
+                rig.cleanup_procs()
+                assert fast_fail and "DisablePMTUD" in (s_log.read_text() + c_log.read_text())
+                results[f"disable_pmtud_failfast_{mode}"] = {"ok": True}
+                print(f"[PREFLIGHT PASS] disable_pmtud_failfast_{mode}: failed fast without going active", flush=True)
+
+        # Gate 2: Linux Full-Tunnel 0.0.0.0/0 under strict rp_filter=1 + clean nft/rule teardown
+        with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig("p2_rp", outer_mtu=1500, strict_rp_filter=True) as rig:
+            s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, full_tunnel=True)
+            s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+            s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+            rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], Path(td) / "s.log")
+            assert wait_for_iface(rig.ns_s, "hg0")
+            rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], Path(td) / "c.log")
+            assert wait_for_hg_active(rig.ns_c, 9090, timeout_s=6.0) is not None
+            assert wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=5.0) is not None
+            nft_live = sh(netns_cmd(rig.ns_c, ["nft", "list", "table", "ip", "hg-route-hg0"])).stdout
+            assert "ct mark" in nft_live
+            rig.cleanup_procs()
+            nft_after = sh(netns_cmd(rig.ns_c, ["nft", "list", "tables"])).stdout.strip()
+            assert nft_after == "", f"leftover nft tables: {nft_after}"
+            results["linux_full_tunnel_rp_filter_1"] = {"ok": True}
+            print("[PREFLIGHT PASS] linux_full_tunnel_rp_filter_1: handshake + ping + clean nft teardown OK", flush=True)
+
+        # Gate 3: Dormant wakeup first ordinary bulk UDP packet over 650 ms RTT
+        with tempfile.TemporaryDirectory(prefix="hgpre_") as td, NetnsRig("p3_dorm", outer_mtu=1500) as rig:
+            configure_netem(rig.ns_r, "veth_rs", delay_ms=325, limit_pkts=2000)
+            configure_netem(rig.ns_r, "veth_rc", delay_ms=325, limit_pkts=2000)
+            s_cfg, c_cfg = render_hg_configs(self.creds, mode="bbr", mtu=1280, idle_timeout="3s")
+            s_conf, c_conf = Path(td) / "s.conf", Path(td) / "c.conf"
+            s_conf.write_text(s_cfg); c_conf.write_text(c_cfg)
+            rig.spawn(rig.ns_s, [self.bins["hg"], "-config", str(s_conf)], Path(td) / "s.log")
+            assert wait_for_iface(rig.ns_s, "hg0")
+            rig.spawn(rig.ns_c, [self.bins["hg"], "-config", str(c_conf)], Path(td) / "c.log")
+            assert wait_for_hg_active(rig.ns_c, 9090, timeout_s=10.0) is not None
+            parked = False
+            for _ in range(100):
+                if scrape_hg_metrics(rig.ns_c, 9090).get("session_active", 1) == 0:
+                    parked = True
+                    break
+                time.sleep(0.1)
+            assert parked, "peer never parked dormant"
+            srv_udp = "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(8); s.bind(('10.70.0.1',50001)); d,_=s.recvfrom(2048); print(d.decode())"
+            sp = subprocess.Popen(netns_cmd(rig.ns_s, ["python3", "-c", srv_udp]), stdout=subprocess.PIPE, text=True)
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            sh(netns_cmd(rig.ns_c, ["python3", "-c", "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('10.70.0.2',50000)); s.sendto(b'WAKE-1',('10.70.0.1',50001))"]))
+            got = sp.communicate(timeout=10)[0].strip()
+            wake_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            stale = scrape_hg_metrics(rig.ns_c, 9090).get("stale_drops_total", -1)
+            assert got == "WAKE-1" and stale == 0, f"dormant wakeup failed: got={got!r} stale={stale}"
+            results["dormant_wakeup_first_udp_650ms_rtt"] = {"ok": True, "wake_ms": wake_ms, "stale_drops": stale}
+            print(f"[PREFLIGHT PASS] dormant_wakeup_first_udp_650ms_rtt: delivered in {wake_ms} ms, stale_drops={stale}", flush=True)
+
+        # Gate 4: FEC silent-tail 25ms active flush (unit proof)
+        if self.repo_dir and (self.repo_dir / "go.mod").exists() and os.path.exists(self.go_bin):
+            env = dict(os.environ, PATH=os.path.dirname(self.go_bin) + ":" + os.environ.get("PATH", ""))
+            sh([self.go_bin, "test", "-count=1", "-run", "TestSessionFlushesHeldFECShardOnSilence", "./transport/hysteria/session"],
+               env=env, cwd=str(self.repo_dir), check=True)
+            results["fec_silent_25ms_unit_gate"] = {"ok": True}
+            print("[PREFLIGHT PASS] fec_silent_25ms_unit_gate: TestSessionFlushesHeldFECShardOnSilence OK", flush=True)
+
+        (self.out_dir / "preflight.json").write_text(json.dumps(results, indent=2) + "\n")
+        print("=== ALL PREFLIGHT GATES PASSED ===\n", flush=True)
+
+    # ========================================================================
+    # Single-Run Executors
+    # ========================================================================
 
     def run_tcp_case(
         self,
@@ -755,8 +991,6 @@ class BenchRunner:
         seed_id=1,
         mtu=1280,
         tuned_buffers=True,
-        warm_udp_s=0,
-        warm_udp_mbps=25.0,
         tcp_rate_mbps=0.0,
         run_rpc=False,
         competing_cubic=False,
@@ -776,13 +1010,11 @@ class BenchRunner:
 
         with tempfile.TemporaryDirectory(prefix="hgrun_") as tmp_dir:
             with NetnsRig(run_id, tuned_buffers=tuned_buffers) as rig:
-                # Configure netem on router veth_rs (forward: client->server) and veth_rc (reverse: server->client)
                 configure_netem(rig.ns_r, "veth_rs", delay_ms=half_delay, rate_mbit=rate_mbit,
                                 limit_pkts=limit_pkts, loss_spec=fwd_loss_spec, seed=fwd_seed)
                 configure_netem(rig.ns_r, "veth_rc", delay_ms=half_delay, rate_mbit=rate_mbit,
                                 limit_pkts=limit_pkts, loss_spec=rev_loss_spec, seed=rev_seed)
 
-                # Start tunnel
                 s_proc, c_proc, target_ip, is_hg, logs, ready_ms = start_tunnel(
                     rig, contender, self.bins, self.creds, tmp_dir, mtu=mtu
                 )
@@ -793,41 +1025,24 @@ class BenchRunner:
                         "rate_mbit": rate_mbit, "rtt_ms": rtt_ms,
                         "fwd_loss": fwd_loss_spec or "0%", "rev_loss": rev_loss_spec or "0%",
                         "streams": streams, "duration_s": duration_s, "seed_id": seed_id,
-                        "mtu": mtu, "warm_udp_s": warm_udp_s, "status": "fail_tunnel_ready",
+                        "mtu": mtu, "status": "fail_tunnel_ready",
                     })
                     return
 
-                # Start benchtool servers in ns_s
+                # Allow HG background 1280B MTU verification to settle on higher-MTU runs
+                if is_hg and (mtu > 1280 or contender.endswith("-mtu1380")):
+                    time.sleep(0.35)
+
                 rig.spawn(rig.ns_s, [self.bins["benchtool"], "tcp-server", "-listen", ":5201", "-ctl", ":5202"])
-                if warm_udp_s > 0:
-                    rig.spawn(rig.ns_s, [self.bins["benchtool"], "udp-server", "-listen", ":5301", "-ctl", ":5302"])
                 if run_rpc:
                     rig.spawn(rig.ns_s, [self.bins["benchtool"], "rpc-server", "-listen", ":5401"])
                 if competing_cubic:
                     rig.spawn(rig.ns_s, [self.bins["benchtool"], "tcp-server", "-listen", ":5211", "-ctl", ":5212"])
                 time.sleep(0.15)
 
-                # Optional warm-up UDP preheat on the same outer session
-                warm_info = None
-                if warm_udp_s > 0:
-                    w_res = sh(netns_cmd(rig.ns_c, [
-                        self.bins["benchtool"], "udp-client",
-                        "-mode", "preheat",
-                        "-target", f"{target_ip}:5301",
-                        "-ctl", f"http://{target_ip}:5302",
-                        "-rate-mbps", str(warm_udp_mbps),
-                        "-duration", f"{warm_udp_s}s",
-                        "-pkt-size", "1050",
-                    ]), check=False)
-                    try:
-                        warm_info = json.loads(w_res.stdout.strip().splitlines()[-1])
-                    except Exception:
-                        warm_info = {"raw": w_res.stdout.strip()}
-
-                # Optional tcpdump for MTU 1360 PTB & packet-size proof
                 ptb_dump_proc = None
                 ptb_pcap = Path(tmp_dir) / "ptb_hg0.txt"
-                if capture_ptb:
+                if capture_ptb and is_hg:
                     ptb_dump_proc = rig.spawn(
                         rig.ns_c,
                         ["tcpdump", "-n", "-i", "hg0", "-c", "80", "icmp or tcp"],
@@ -835,17 +1050,16 @@ class BenchRunner:
                     )
                     time.sleep(0.1)
 
-                # Snapshot counters BEFORE transfer
                 tc_fwd_0 = read_tc_stats(rig.ns_r, "veth_rs")
                 tc_rev_0 = read_tc_stats(rig.ns_r, "veth_rc")
                 if_fwd_0 = read_if_stats(rig.ns_r, "veth_rs")
                 if_rev_0 = read_if_stats(rig.ns_r, "veth_rc")
                 c_cpu_0, _ = read_proc_cpu_rss(c_proc.pid) if c_proc else (0.0, 0)
                 s_cpu_0, _ = read_proc_cpu_rss(s_proc.pid) if s_proc else (0.0, 0)
+                host_cpu_0 = read_host_cpu_busy_s()
                 m_c_0 = scrape_hg_metrics(rig.ns_c, 9090) if is_hg else {}
                 m_s_0 = scrape_hg_metrics(rig.ns_s, 9091) if is_hg else {}
 
-                # Background monitors (peak router backlog, time-varying qdisc changes, mid-PMTU drop, 1s metrics)
                 stop_mon = threading.Event()
                 peak_backlog = {"fwd_pkts": 0, "rev_pkts": 0}
                 metrics_trace = []
@@ -878,8 +1092,7 @@ class BenchRunner:
                             if is_hg:
                                 mc = scrape_hg_metrics(rig.ns_c, 9090)
                                 metrics_trace.append({
-                                    "t_s": round(elapsed, 2),
-                                    "phase": phase,
+                                    "t_s": round(elapsed, 2), "phase": phase,
                                     "tx_pkts": mc.get("tx_packets_total", 0),
                                     "outer_tx_pkts": mc.get("outer_tx_packets_total", 0),
                                     "fec_shards": mc.get("fec_shards_sent_total", 0),
@@ -894,8 +1107,7 @@ class BenchRunner:
                             if is_hg:
                                 mc = scrape_hg_metrics(rig.ns_c, 9090)
                                 metrics_trace.append({
-                                    "t_s": round(elapsed, 2),
-                                    "pmtu_dropped": pmtu_dropped,
+                                    "t_s": round(elapsed, 2), "pmtu_dropped": pmtu_dropped,
                                     "inner_mtu": mc.get("inner_mtu_bytes", 0),
                                     "ptb": mc.get("icmp_packet_too_big_total", 0),
                                     "session_failures": mc.get("session_failures_total", 0),
@@ -905,7 +1117,6 @@ class BenchRunner:
                 mon_thr = threading.Thread(target=monitor_loop, daemon=True)
                 mon_thr.start()
 
-                # Launch optional concurrent foreground RPC or competing plain CUBIC flow
                 rpc_json_path = Path(tmp_dir) / "rpc.json"
                 rpc_csv_path = self.per_sec_dir / f"{run_id}_rpc.csv"
                 rpc_proc = None
@@ -940,7 +1151,6 @@ class BenchRunner:
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     )
 
-                # Primary TCP client transfer
                 per_sec_csv = self.per_sec_dir / f"{run_id}.csv"
                 sum_json = Path(tmp_dir) / "tcp_summary.json"
                 tcp_cmd = [
@@ -964,19 +1174,19 @@ class BenchRunner:
                 stop_mon.set()
                 mon_thr.join(timeout=2.0)
 
-                # Snapshot counters AFTER transfer
                 tc_fwd_1 = read_tc_stats(rig.ns_r, "veth_rs")
                 tc_rev_1 = read_tc_stats(rig.ns_r, "veth_rc")
                 if_fwd_1 = read_if_stats(rig.ns_r, "veth_rs")
                 if_rev_1 = read_if_stats(rig.ns_r, "veth_rc")
                 c_cpu_1, c_rss_kib = read_proc_cpu_rss(c_proc.pid) if c_proc else (0.0, 0)
                 s_cpu_1, s_rss_kib = read_proc_cpu_rss(s_proc.pid) if s_proc else (0.0, 0)
+                host_cpu_1 = read_host_cpu_busy_s()
                 m_c_1 = scrape_hg_metrics(rig.ns_c, 9090) if is_hg else {}
                 m_s_1 = scrape_hg_metrics(rig.ns_s, 9091) if is_hg else {}
 
                 ptb_summary = None
-                if capture_ptb:
-                    if ptb_dump_proc and ptb_dump_proc.poll() is None:
+                if capture_ptb and ptb_dump_proc:
+                    if ptb_dump_proc.poll() is None:
                         ptb_dump_proc.terminate()
                         try:
                             ptb_dump_proc.wait(timeout=1.0)
@@ -989,7 +1199,7 @@ class BenchRunner:
                         "ptb_lines_count": len(ptb_lines),
                         "ptb_sample": ptb_lines[:3],
                         "tcp_pkt_lens_max": max(tcp_lens) if tcp_lens else 0,
-                        "tcp_pkt_lens_p50": sorted(tcp_lens)[len(tcp_lens)//2] if tcp_lens else 0,
+                        "tcp_pkt_lens_p50": sorted(tcp_lens)[len(tcp_lens) // 2] if tcp_lens else 0,
                     }
 
                 if not sum_json.exists():
@@ -1009,7 +1219,9 @@ class BenchRunner:
                 outer_total_bytes = outer_fwd_bytes + outer_rev_bytes
                 c_cpu_delta = max(0.0, c_cpu_1 - c_cpu_0)
                 s_cpu_delta = max(0.0, s_cpu_1 - s_cpu_0)
+                host_cpu_delta = max(0.0, host_cpu_1 - host_cpu_0)
 
+                effective_mtu = 1420 if contender.endswith("-mtu1420") else (1380 if contender.endswith("-mtu1380") else mtu)
                 rec = {
                     "run_id": run_id,
                     "suite": suite,
@@ -1023,9 +1235,8 @@ class BenchRunner:
                     "seed_id": seed_id,
                     "fwd_seed": hex(fwd_seed),
                     "rev_seed": hex(rev_seed),
-                    "mtu": mtu,
+                    "mtu": effective_mtu,
                     "tuned_buffers": tuned_buffers,
-                    "warm_udp_s": warm_udp_s,
                     "tcp_rate_mbps": tcp_rate_mbps,
                     "status": "ok" if tsum.get("connected_streams", 0) == streams else "partial_or_fail",
                     "tunnel_ready_ms": ready_ms,
@@ -1037,8 +1248,6 @@ class BenchRunner:
                     "rx_tx_ratio": tsum.get("rx_tx_ratio", 0),
                     "full_mbps": tsum.get("full_mbps", 0),
                     "first_8s_mbps": tsum.get("first_8s_mbps", 0),
-                    "legacy_40ms_mbps": tsum.get("legacy_40ms_mbps", 0),
-                    "legacy_200ms_mbps": tsum.get("legacy_200ms_mbps", 0),
                     "last_half_mbps": tsum.get("last_half_mbps", 0),
                     "last_8s_mbps": tsum.get("last_8s_mbps", 0),
                     "total_retrans": tsum.get("total_retrans", 0),
@@ -1048,14 +1257,14 @@ class BenchRunner:
                     "max_cwnd_pkts": tsum.get("max_cwnd_pkts", 0),
                     "avg_mss_bytes": tsum.get("avg_mss_bytes", 0),
                     "min_mss_bytes": tsum.get("min_mss_bytes", 0),
-                    "avg_snd_wnd_bytes": tsum.get("avg_snd_wnd_bytes", 0),
-                    "avg_rcv_space_bytes": tsum.get("avg_rcv_space_bytes", 0),
                     "interval_mbps": tsum.get("interval_mbps", []),
                     "client_cpu_s": round(c_cpu_delta, 3),
                     "server_cpu_s": round(s_cpu_delta, 3),
+                    "host_cpu_s": round(host_cpu_delta, 3),
                     "client_peak_rss_kib": c_rss_kib,
                     "server_peak_rss_kib": s_rss_kib,
-                    "cpu_sec_per_gb": round((c_cpu_delta + s_cpu_delta) / gb_acked, 2) if gb_acked > 1e-4 else None,
+                    "cpu_sec_per_gb": round((c_cpu_delta + s_cpu_delta) / gb_acked, 2) if (gb_acked > 1e-4 and (c_proc or s_proc)) else None,
+                    "host_cpu_sec_per_gb": round(host_cpu_delta / gb_acked, 2) if gb_acked > 1e-4 else None,
                     "outer_fwd_bytes": outer_fwd_bytes,
                     "outer_rev_bytes": outer_rev_bytes,
                     "outer_gb_per_gb": round((outer_total_bytes / 1e9) / gb_acked, 3) if gb_acked > 1e-4 else None,
@@ -1068,8 +1277,6 @@ class BenchRunner:
                 if is_hg:
                     rec["hg_client_metrics"] = diff_metrics(m_c_0, m_c_1)
                     rec["hg_server_metrics"] = diff_metrics(m_s_0, m_s_1)
-                if warm_info:
-                    rec["warm_info"] = warm_info
                 if run_rpc and rpc_json_path.exists():
                     rec["rpc"] = json.loads(rpc_json_path.read_text())
                 if competing_cubic and comp_json_path.exists():
@@ -1102,11 +1309,10 @@ class BenchRunner:
                 )
                 if ready_ms is None:
                     self.save_failure(run_id, logs, "tunnel not ready for udp tail")
-                    self.record({"run_id": run_id, "suite": "special4_tail", "contender": contender, "status": "fail_tunnel_ready"})
+                    self.record({"run_id": run_id, "suite": "special_tail", "contender": contender, "status": "fail_tunnel_ready"})
                     return
                 rig.spawn(rig.ns_s, [self.bins["benchtool"], "udp-server", "-listen", ":5301", "-ctl", ":5302"])
                 time.sleep(0.15)
-                # Warm slightly with 2s UDP so FEC is active at target loss rate before testing burst-to-silence tail!
                 if loss_pct > 0:
                     sh(netns_cmd(rig.ns_c, [
                         self.bins["benchtool"], "udp-client", "-mode", "preheat",
@@ -1122,32 +1328,20 @@ class BenchRunner:
                 ]), check=False)
                 tsum = json.loads(tail_json.read_text()) if tail_json.exists() else {}
                 rec = {
-                    "run_id": run_id, "suite": "special4_tail", "contender": contender,
+                    "run_id": run_id, "suite": "special_tail", "contender": contender,
                     "rtt_ms": rtt_ms, "loss_pct": loss_pct, "seed_id": seed_id,
                     "status": "ok" if tsum else "fail", "tail": tsum,
                 }
                 self.record(rec)
 
     # ========================================================================
-    # Suites
+    # Benchmark Suites
     # ========================================================================
 
     def run_calibration(self):
-        print("\n=== SUITE 1: Direct Calibration (No Tunnel) ===", flush=True)
-        # 1a. Host-default buffer calibration (4M tcp_wmem, 208K rmem_max/wmem_max)
-        orig_rmem = read_sysctl("net.core.rmem_max")
-        orig_wmem = read_sysctl("net.core.wmem_max")
-        write_sysctl("net.core.rmem_max", orig_rmem)
-        write_sysctl("net.core.wmem_max", orig_wmem)
-        self.run_tcp_case("cal_defaultbuf_direct_150M_200ms_1S", "calibration", "direct",
-                          150, 200, None, None, 1, 10, seed_id=1, tuned_buffers=False)
-        self.run_tcp_case("cal_defaultbuf_direct_unlim_0ms_1S", "calibration", "direct",
-                          0, 0, None, None, 1, 8, seed_id=1, tuned_buffers=False)
-
-        # 1b. Tuned buffer calibration
+        print("\n=== SUITE 1: Direct Unencapsulated Calibration ===", flush=True)
         write_sysctl("net.core.rmem_max", TUNED_CORE_MAX)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
-        # Verify empty RTT in both directions
         with NetnsRig("cal_rtt", tuned_buffers=True) as rig:
             rtt_checks = {}
             for rtt in (40, 200):
@@ -1162,183 +1356,135 @@ class BenchRunner:
             (self.out_dir / "calibration_rtt.json").write_text(json.dumps(rtt_checks, indent=2) + "\n")
             print("Empty RTT checks:", rtt_checks, flush=True)
 
-        for rate, rtt in [(150, 40), (150, 200), (100, 40)]:
+        for rate, rtt in [(150, 40), (150, 200)]:
             for st in (1, 4):
-                self.run_tcp_case(f"cal_tuned_direct_{rate}M_{rtt}ms_{st}S", "calibration", "direct",
-                                  rate, rtt, None, None, st, 10, seed_id=1, tuned_buffers=True)
+                self.run_tcp_case(f"cal_direct_{rate}M_{rtt}ms_{st}S", "calibration", "direct",
+                                  rate, rtt, None, None, st, 8, seed_id=1)
 
     def run_unthrottled(self):
-        print("\n=== SUITE 2: Unthrottled Peak Throughput (No Rate Limit) ===", flush=True)
+        print("\n=== SUITE 2: Unthrottled Peak Throughput & Salamander Overhead ===", flush=True)
         write_sysctl("net.core.rmem_max", TUNED_CORE_MAX)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
 
-        contenders_0ms = ["direct", "hg-base-bbr", "hg-opt-bbr", "hg-opt-brutal-10g", "wg-quic-none"]
+        contenders_0ms = [
+            "direct", "wg-kernel", "wg-kernel-mtu1420",
+            "hg-bbr", "hg-bbr-sal", "hg-bbr-mtu1380",
+            "hg-brutal-10g", "hg-brutal-10g-sal",
+        ]
         for seed in (1, 2):
             order = list(contenders_0ms)
             random.Random(9000 + seed).shuffle(order)
             for c in order:
                 for st in (1, 4):
+                    if seed == 2 and c in ("wg-kernel-mtu1420", "hg-bbr-mtu1380", "hg-brutal-10g-sal"):
+                        continue
                     self.run_tcp_case(f"peak_0ms_{c}_{st}S_s{seed}", "unthrottled", c,
                                       0, 0, None, None, st, 7, seed_id=seed, mtu=1280)
 
-        # Supplemental 0ms: wg-quic salamander & hg-opt-bbr at MTU 1360
-        for st in (1, 4):
-            self.run_tcp_case(f"peak_0ms_wg-quic-salamander_{st}S_s1", "unthrottled", "wg-quic-salamander",
-                              0, 0, None, None, st, 7, seed_id=1, mtu=1280)
-            self.run_tcp_case(f"peak_0ms_hg-opt-bbr_mtu1360_{st}S_s1", "unthrottled", "hg-opt-bbr",
-                              0, 0, None, None, st, 7, seed_id=1, mtu=1360)
-
-        # 40ms unthrottled (realistic latency, no bandwidth cap)
-        for c in ["direct", "hg-opt-bbr", "hg-opt-brutal-10g", "wg-quic-none"]:
+        for c in ["direct", "wg-kernel", "wg-kernel-mtu1420", "hg-bbr", "hg-bbr-sal", "hg-brutal-10g"]:
             for st in (1, 4):
                 self.run_tcp_case(f"peak_40ms_{c}_{st}S_s1", "unthrottled", c,
-                                  0, 40, None, None, st, 10, seed_id=1, mtu=1280)
+                                  0, 40, None, None, st, 9, seed_id=1, mtu=1280)
 
-    def run_main_and_warm(self):
-        print("\n=== SUITE 3: Main Matrix (11 conditions x 5 configs, paired seeds) ===", flush=True)
+    def run_main_matrix(self):
+        print("\n=== SUITE 3: WAN Loss & Latency Matrix (HysteriaGuard vs Kernel WireGuard) ===", flush=True)
         write_sysctl("net.core.rmem_max", TUNED_CORE_MAX)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
 
-        all_configs = ["hg-base-bbr", "hg-base-brutal", "hg-opt-bbr", "hg-opt-brutal", "wg-quic-none"]
+        core_contenders = ["wg-kernel", "hg-bbr", "hg-bbr-sal", "hg-brutal", "hg-brutal-sal"]
         conditions = [
             # (rate, rtt, loss_pct, dur_1s, dur_4s)
-            (150, 40, 0, 10, 9),
-            (150, 40, 2, 10, 9),
-            (150, 40, 5, 10, 9),
-            (150, 40, 10, 10, 9),
-            (150, 40, 15, 10, 9),
-            (100, 40, 5, 10, 9),
-            (150, 200, 0, 12, 10),
-            (150, 200, 2, 12, 10),
-            (150, 200, 5, 12, 10),
-            (150, 200, 10, 12, 10),
-            (150, 200, 15, 12, 10),
+            (150, 40, 0, 10, 8),
+            (150, 40, 2, 10, 8),
+            (150, 40, 5, 10, 8),
+            (150, 40, 10, 10, 8),
+            (150, 40, 15, 10, 8),
+            (150, 200, 0, 12, 9),
+            (150, 200, 5, 12, 9),
+            (150, 200, 10, 12, 9),
+            (150, 200, 15, 12, 9),
         ]
+        sal_4s_cells = {(40, 0), (40, 5), (40, 15), (200, 0), (200, 10)}
+        wg1420_cells = {(40, 0), (40, 5), (40, 10), (200, 0), (200, 5)}
 
-        # Define which (rate, rtt, loss, contender) get 3 seeds on 1S (the anomaly & clean-tie cells)
-        three_seed_cells = {
-            (150, 40, 0, "hg-opt-bbr"), (150, 40, 0, "wg-quic-none"),
-            (150, 40, 2, "hg-opt-bbr"), (150, 40, 5, "hg-opt-bbr"),
-            (150, 40, 15, "hg-opt-brutal"),
-            (150, 200, 0, "hg-base-bbr"), (150, 200, 0, "hg-opt-bbr"), (150, 200, 0, "wg-quic-none"),
-            (150, 200, 5, "hg-opt-brutal"), (150, 200, 10, "hg-opt-brutal"),
-        }
-
-        # 1-Stream paired runs across seeds 1..3 (randomized config order inside each (cond, seed))
+        # 1-Stream paired runs
         for rate, rtt, loss, dur1, _ in conditions:
             loss_spec = f"loss random {loss}%" if loss > 0 else None
-            for seed in (1, 2, 3):
-                order = list(all_configs)
+            for seed in (1, 2):
+                order = list(core_contenders)
+                if seed == 1 and (rtt, loss) in wg1420_cells:
+                    order.append("wg-kernel-mtu1420")
                 random.Random(rate * 1000 + rtt * 10 + loss + seed * 97).shuffle(order)
                 for c in order:
-                    # Determine target seed count for this cell
-                    if (rate, rtt, loss, c) in three_seed_cells:
-                        n_seeds = 3
-                    elif c.startswith("hg-base") and loss > 0:
-                        n_seeds = 1
-                    else:
-                        n_seeds = 2
-                    if seed > n_seeds:
+                    if seed == 2 and c in ("hg-bbr-sal", "hg-brutal-sal"):
                         continue
                     rid = f"main_{rate}M_{rtt}ms_L{loss}_{c}_1S_s{seed}"
                     self.run_tcp_case(rid, "main_1s", c, rate, rtt, loss_spec, loss_spec, 1, dur1, seed_id=seed)
 
-        # 4-Stream paired runs (Seed 1 across all 11 x 5 = 55 cells, randomized order per cond)
+        # 4-Stream paired runs (Seed 1)
         for rate, rtt, loss, _, dur4 in conditions:
             loss_spec = f"loss random {loss}%" if loss > 0 else None
-            order = list(all_configs)
+            order = list(core_contenders)
+            if (rtt, loss) in wg1420_cells:
+                order.append("wg-kernel-mtu1420")
             random.Random(rate * 2000 + rtt * 20 + loss + 1).shuffle(order)
             for c in order:
+                if c in ("hg-bbr-sal", "hg-brutal-sal") and (rtt, loss) not in sal_4s_cells:
+                    continue
                 rid = f"main_{rate}M_{rtt}ms_L{loss}_{c}_4S_s1"
                 self.run_tcp_case(rid, "main_4s", c, rate, rtt, loss_spec, loss_spec, 4, dur4, seed_id=1)
 
-        # Special 1: Warm UDP-preheat pairing on the 7 anomaly cells (same seeds!) + 60s extended ramp on 200ms/0% BBR
-        print("\n=== SUITE 4: Special 1 — Cold vs Warm Anomaly Pairing & 60s Ramp ===", flush=True)
-        warm_targets = [
-            # (rate, rtt, loss, contender, dur, seeds)
-            (150, 40, 2, "hg-opt-bbr", 10, [1, 2, 3]),
-            (150, 40, 5, "hg-opt-bbr", 10, [1, 2]),
-            (150, 200, 0, "hg-opt-bbr", 12, [1, 2, 3]),
-            (150, 200, 0, "hg-base-bbr", 12, [1, 2]),
-            (150, 40, 15, "hg-opt-brutal", 10, [1, 2]),
-            (150, 200, 5, "hg-opt-brutal", 12, [1, 2, 3]),
-            (150, 200, 10, "hg-opt-brutal", 12, [1, 2]),
-        ]
-        for rate, rtt, loss, c, dur, seeds in warm_targets:
-            loss_spec = f"loss random {loss}%" if loss > 0 else None
-            for seed in seeds:
-                rid = f"sp1_warm_{rate}M_{rtt}ms_L{loss}_{c}_1S_s{seed}"
-                self.run_tcp_case(rid, "special1_warm", c, rate, rtt, loss_spec, loss_spec,
-                                  1, dur, seed_id=seed, warm_udp_s=6, warm_udp_mbps=25.0)
-
-        # Extended 60s ramp for 200ms 0% BBR (old vs new) & 200ms 5% BBR (new)
-        for c in ("hg-base-bbr", "hg-opt-bbr"):
-            self.run_tcp_case(f"sp1_ramp60s_200ms_L0_{c}_1S_s1", "special1_ramp", c,
-                              150, 200, None, None, 1, 60, seed_id=1)
-
-    def run_specials_2_3_4(self):
+    def run_specials(self):
         write_sysctl("net.core.rmem_max", TUNED_CORE_MAX)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
 
-        print("\n=== SUITE 5: Special 2 — Asymmetric, Burst (gemodel), Time-Varying ===", flush=True)
-        active = ["hg-opt-bbr", "hg-opt-brutal", "wg-quic-none"]
-        # 2a. Asymmetric 5%/0%, 0%/5%, 5%/5% (150M, 40ms, 1S)
-        for label, fl, rl in [("fwd5_rev0", "loss random 5%", None),
-                              ("fwd0_rev5", None, "loss random 5%"),
-                              ("fwd5_rev5", "loss random 5%", "loss random 5%")]:
+        print("\n=== SUITE 4: Special Scenarios (Asymmetric, Burst, Dynamic, RPC, Shared CUBIC, Tail UDP, MTU 1360) ===", flush=True)
+        active = ["wg-kernel", "hg-bbr", "hg-brutal"]
+
+        # Asymmetric loss & Burst loss (gemodel ~5%, avg burst 4)
+        for label, fl, rl in [("fwd5_rev0", "loss random 5%", None), ("fwd0_rev5", None, "loss random 5%")]:
             for c in active:
-                self.run_tcp_case(f"sp2_asym_{label}_{c}_1S_s1", "special2_asym", c,
+                self.run_tcp_case(f"sp_asym_{label}_{c}_1S_s1", "special_asym", c,
                                   150, 40, fl, rl, 1, 10, seed_id=1)
 
-        # 2b. Burst gemodel (~5% avg loss, ~4 pkt avg burst: p=1.316%, r=25%, 1-h=100%, 1-k=0%)
         burst_spec = "loss gemodel 1.316% 25% 100% 0%"
-        for st in (1, 4):
-            for c in active:
-                self.run_tcp_case(f"sp2_burst5pct_len4_{c}_{st}S_s1", "special2_burst", c,
-                                  150, 40, burst_spec, burst_spec, st, 10, seed_id=1)
-
-        # 2c. Time-varying 0% -> 10% -> 0% (15s each = 45s single persistent conn)
         for c in active:
-            self.run_tcp_case(f"sp2_timevar_0_10_0_{c}_1S_s1", "special2_timevar", c,
+            self.run_tcp_case(f"sp_burst5pct_len4_{c}_1S_s1", "special_burst", c,
+                              150, 40, burst_spec, burst_spec, 1, 10, seed_id=1)
+
+        # Time-varying 0% -> 10% -> 0% (45s single persistent conn)
+        for c in active:
+            self.run_tcp_case(f"sp_timevar_0_10_0_{c}_1S_s1", "special_timevar", c,
                               150, 40, None, None, 1, 45, seed_id=1, time_varying=True)
 
-        print("\n=== SUITE 6: Special 3 — Interactive RPC Latency & Shared CUBIC Bottleneck ===", flush=True)
-        # 3a. Full-load and Fixed 60 Mbps background + foreground small TCP RPCs (150M, 40ms, 0% loss)
-        for c in ["hg-base-bbr", "hg-opt-bbr", "hg-opt-brutal", "wg-quic-none"]:
-            self.run_tcp_case(f"sp3_rpc_fullload_{c}_s1", "special3_rpc", c,
-                              150, 40, None, None, 1, 10, seed_id=1, tcp_rate_mbps=0.0, run_rpc=True)
-            self.run_tcp_case(f"sp3_rpc_fixed60M_{c}_s1", "special3_rpc", c,
-                              150, 40, None, None, 1, 10, seed_id=1, tcp_rate_mbps=60.0, run_rpc=True)
+        # Interactive RPC under load (0% and 5% loss)
+        for loss in (0, 5):
+            loss_spec = f"loss random {loss}%" if loss > 0 else None
+            for c in ["wg-kernel", "hg-bbr", "hg-bbr-sal", "hg-brutal"]:
+                self.run_tcp_case(f"sp_rpc_fullload_L{loss}_{c}_s1", "special_rpc", c,
+                                  150, 40, loss_spec, loss_spec, 1, 10, seed_id=1, tcp_rate_mbps=0.0, run_rpc=True)
+                if loss == 0:
+                    self.run_tcp_case(f"sp_rpc_fixed60M_L0_{c}_s1", "special_rpc", c,
+                                      150, 40, None, None, 1, 10, seed_id=1, tcp_rate_mbps=60.0, run_rpc=True)
 
-        # 3b. Shared bottleneck with competing plain Linux CUBIC flow at same 40ms RTT (0% & 5% loss)
+        # Shared bottleneck with competing plain Linux CUBIC flow
         for loss in (0, 5):
             loss_spec = f"loss random {loss}%" if loss > 0 else None
             for c in active:
-                self.run_tcp_case(f"sp3_shared_L{loss}_{c}_s1", "special3_shared", c,
-                                  150, 40, loss_spec, loss_spec, 1, 12, seed_id=1, competing_cubic=True)
+                self.run_tcp_case(f"sp_shared_L{loss}_{c}_s1", "special_shared", c,
+                                  150, 40, loss_spec, loss_spec, 1, 10, seed_id=1, competing_cubic=True)
 
-        print("\n=== SUITE 7: Special 4 — MTU 1360, Mixed Compat, Tail UDP, Mid-Transfer PMTU Drop ===", flush=True)
-        # 4a. MTU 1360 @ 0% & 5% with tcpdump capture
-        for loss in (0, 5):
-            loss_spec = f"loss random {loss}%" if loss > 0 else None
-            for c in ("hg-base-brutal", "hg-opt-brutal"):
-                self.run_tcp_case(f"sp4_mtu1360_L{loss}_{c}_1S_s1", "special4_mtu", c,
-                                  150, 40, loss_spec, loss_spec, 1, 10, seed_id=1, mtu=1360, capture_ptb=True)
-
-        # 4b. Mixed-version backward compatibility (new client/old server & old client/new server)
-        for loss in (0, 5):
-            loss_spec = f"loss random {loss}%" if loss > 0 else None
-            for c in ("hg-mix-opt-c-base-s", "hg-mix-base-c-opt-s"):
-                self.run_tcp_case(f"sp4_compat_L{loss}_{c}_1S_s1", "special4_compat", c,
-                                  150, 40, loss_spec, loss_spec, 1, 8, seed_id=1, mtu=1280)
-
-        # 4c. Sequenced short UDP burst -> silence (tail packet delivery)
+        # Short UDP burst -> silence (tail packet delivery verifying active 25ms FEC flush)
         for loss in (0, 5, 10):
-            for c in ("hg-base-bbr", "hg-opt-bbr", "wg-quic-none"):
-                self.run_udp_tail_case(f"sp4_tail_L{loss}_{c}_s1", c, 40, loss, seed_id=1)
+            for c in ["wg-kernel", "hg-bbr", "hg-bbr-sal"]:
+                self.run_udp_tail_case(f"sp_tail_L{loss}_{c}_s1", c, 40, loss, seed_id=1)
 
-        # 4d. Mid-transfer outer path MTU downgrade (1500 -> 1380 at t=6s)
-        self.run_tcp_case("sp4_mid_pmtu_downgrade_hg-opt-bbr_s1", "special4_pmtu_drop", "hg-opt-bbr",
+        # MTU 1360 & Mid-transfer outer path MTU drop (1500 -> 1380)
+        for loss in (0, 5):
+            loss_spec = f"loss random {loss}%" if loss > 0 else None
+            self.run_tcp_case(f"sp_mtu1360_L{loss}_hg-brutal_1S_s1", "special_mtu", "hg-brutal",
+                              150, 40, loss_spec, loss_spec, 1, 10, seed_id=1, mtu=1360, capture_ptb=True)
+        self.run_tcp_case("sp_mid_pmtu_downgrade_hg-bbr_s1", "special_pmtu_drop", "hg-bbr",
                           150, 40, None, None, 1, 16, seed_id=1, mtu=1360, mid_pmtu_downgrade=True)
 
     def write_summary_csv(self):
@@ -1347,15 +1493,15 @@ class BenchRunner:
         rows = [json.loads(l) for l in self.runs_jsonl.read_text().splitlines() if l.strip()]
         fields = [
             "run_id", "suite", "contender", "rate_mbit", "rtt_ms", "fwd_loss", "rev_loss",
-            "streams", "duration_s", "seed_id", "mtu", "warm_udp_s", "status",
+            "streams", "duration_s", "seed_id", "mtu", "status",
             "tunnel_ready_ms", "tcp_connect_median_ms", "failed_streams",
             "sender_bytes_acked", "receiver_bytes", "rx_tx_ratio",
-            "full_mbps", "first_8s_mbps", "legacy_40ms_mbps", "legacy_200ms_mbps",
-            "last_half_mbps", "last_8s_mbps", "total_retrans", "avg_rtt_ms", "p95_rtt_ms",
+            "full_mbps", "first_8s_mbps", "last_half_mbps", "last_8s_mbps",
+            "total_retrans", "avg_rtt_ms", "p95_rtt_ms",
             "avg_cwnd_pkts", "max_cwnd_pkts", "avg_mss_bytes", "min_mss_bytes",
-            "avg_snd_wnd_bytes", "avg_rcv_space_bytes",
-            "client_cpu_s", "server_cpu_s", "client_peak_rss_kib", "server_peak_rss_kib",
-            "cpu_sec_per_gb", "outer_gb_per_gb",
+            "client_cpu_s", "server_cpu_s", "host_cpu_s",
+            "client_peak_rss_kib", "server_peak_rss_kib",
+            "cpu_sec_per_gb", "host_cpu_sec_per_gb", "outer_gb_per_gb",
             "router_fwd_dropped", "router_rev_dropped",
             "router_fwd_peak_backlog_pkts", "router_rev_peak_backlog_pkts",
         ]
@@ -1369,10 +1515,12 @@ class BenchRunner:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--work-dir", default="/tmp/hg-rigorous")
-    ap.add_argument("--out-dir", default="/tmp/hg-rigorous/results")
-    ap.add_argument("--suites", default="calibration,unthrottled,main_warm,specials",
-                    help="Comma-separated suites: calibration,unthrottled,main_warm,specials")
+    ap.add_argument("--work-dir", default="/dev/shm/hg-bench")
+    ap.add_argument("--out-dir", default="/dev/shm/hg-bench/results")
+    ap.add_argument("--repo-dir", default="")
+    ap.add_argument("--go-bin", default="")
+    ap.add_argument("--suites", default="preflight,calibration,unthrottled,main,specials",
+                    help="Comma-separated suites: preflight,calibration,unthrottled,main,specials")
     args = ap.parse_args()
 
     orig_rmem = read_sysctl("net.core.rmem_max")
@@ -1381,16 +1529,17 @@ def main():
     runner = BenchRunner(args)
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
     try:
+        if "preflight" in suites:
+            runner.run_preflight()
         if "calibration" in suites:
             runner.run_calibration()
         if "unthrottled" in suites:
             runner.run_unthrottled()
-        if "main_warm" in suites:
-            runner.run_main_and_warm()
+        if "main" in suites:
+            runner.run_main_matrix()
         if "specials" in suites:
-            runner.run_specials_2_3_4()
+            runner.run_specials()
     finally:
-        # Always restore host-global UDP socket buffer sysctls
         write_sysctl("net.core.rmem_max", orig_rmem)
         write_sysctl("net.core.wmem_max", orig_wmem)
         runner.write_summary_csv()

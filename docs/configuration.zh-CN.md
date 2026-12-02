@@ -41,7 +41,7 @@ hysteriaguard -version
 | `Name` | 字符串 | 配置文件主名（如 `hg0.conf` -> `hg0`）；macOS 默认 `utun`，OpenBSD 默认 `tun` | TUN 接口名称。仅允许 `[A-Za-z0-9_.-]`，不能以 `-` 开头。`SIGHUP` 重载期间不可修改。 |
 | `Address` | IP / CIDR 列表 | *(空)* | 分配给 TUN 接口的单播主机地址（支持多行/逗号分隔，如 `10.70.0.2/32, fd00:70::2/128`、RFC 3021 点对点 `/31` 如 `172.16.0.0/31`、或 `fe80::1/64`）。省略掩码时默认 IPv4 为 `/32`、IPv6 为 `/128`；拒绝 IPv4-mapped IPv6。也可留空并通过 `PostUp` 配地址。`SIGHUP` 期间不可修改。 |
 | `MTU` | 整数 | `1280` | TUN 接口 MTU（范围 `1280`–`65534`）。需为外层 QUIC/HTTP/3（及 Salamander）开销留余量，公网 1500 MTU 链路建议 `1280`–`1360`。`SIGHUP` 期间不可修改。 |
-| `Table` | `auto` \| `off` \| `<表号\|表名>` | `auto` | 控制按各 Peer 的 `AllowedIPs` 自动写入内核路由（对齐 `wg-quick`）。`auto`：写入非 `/0` 路由（Linux 下自动跳过已被接口直连路由如 `/24`、`/31` 覆盖的前缀），对 `0.0.0.0/0` / `::/0` 自动在 Linux 启用 `FwMark` + `ip rule` 防环策略路由。`off`：完全不写入任何 `AllowedIPs` 路由与规则（适用于 `/31`、`PostUp ip addr ... peer ...` 或 BGP/FRR/BIRD）。`<表号\|表名>`（仅 Linux，`1`–`4294967295` 或表名）：将全部 `AllowedIPs` 路由写入指定表，不建 `ip rule` 与自动 `FwMark`。`SIGHUP` 期间不可修改。 |
+| `Table` | `auto` \| `off` \| `<表号\|表名>` | `auto` | 控制按各 Peer 的 `AllowedIPs` 自动写入内核路由（对齐 `wg-quick`）。`auto`：写入非 `/0` 路由（Linux 下自动跳过已被接口直连路由如 `/24`、`/31` 覆盖的前缀），对 `0.0.0.0/0` / `::/0` 自动在 Linux 启用 `FwMark` + `ip rule` 防环策略路由，并为 IPv4 全隧道安装 `nft`（缺省回退 `iptables`）UDP `CONNMARK` 保存/恢复规则以兼容严格 `rp_filter=1`。`off`：完全不写入任何 `AllowedIPs` 路由与规则（适用于 `/31`、`PostUp ip addr ... peer ...` 或 BGP/FRR/BIRD）。`<表号\|表名>`（仅 Linux，`1`–`4294967295` 或表名）：将全部 `AllowedIPs` 路由写入指定表，不建 `ip rule` 与自动 `FwMark`。`SIGHUP` 期间不可修改。 |
 | `ListenPort` | uint16（`1`–`65535`） | *(未设置)* | 全网卡 UDP 监听端口（等价于 `:<port>`），与 `ListenAddress` 互斥。存在任意服务端 accept `[Peer]`（无 `Endpoint`）时二选一必填；纯客户端禁止设置。 |
 | `ListenAddress` | `[host]:port` | *(未设置)* | 显式 UDP 监听地址与端口（如 `0.0.0.0:4433`、`[::]:4433`），与 `ListenPort` 互斥。 |
 | `TLSCert` | 文件路径 | *(未设置)* | 服务端 TLS 证书 PEM 文件（叶子证书 + 中间链）。监听时必填；无 accept Peer 时禁止设置。 |
@@ -63,7 +63,7 @@ hysteriaguard -version
 | `MetricsListenAddress` | 数字 `ip:port` | *(未设置)* | 在 `GET /metrics` 暴露有界 Prometheus 文本指标（如 `127.0.0.1:9100`）。主机部分必须是纯数字 IP（不能是域名）。支持 `SIGHUP` 热变更。 |
 | `IgnoreClientBandwidth` | 布尔 | `false` | 服务端开关：忽略客户端声明的 `MaxTx`/`MaxRx`，向客户端通告 `auto` 并强制双方向均使用 BBR 拥塞控制。 |
 | `IdleTimeout` | 时长 | `90s` | QUIC `MaxIdleTimeout`（如 `30s`、`2m`）。当 `PersistentKeepalive = 0` 的 dial Peer 触发该超时后，自动进入零流量的 `dormant` 休眠态。 |
-| `DisablePMTUD` | 布尔 | `false` | 禁用 QUIC DPLPMTUD（`quic.Config.DisablePathMTUDiscovery`）。除排查异常中间设备外保持 `false`。 |
+| `DisablePMTUD` | 布尔 | `false` | 禁用 QUIC DPLPMTUD（`quic.Config.DisablePathMTUDiscovery`）。常态请保持 `false`；若开启后初始 QUIC 数据报上限无法承载 RFC 9484 要求的 1280 字节 IPv6 最小包，会话会快速失败并报错 `ErrMinimumMTUUnavailable`。 |
 | `QLogDirectory` | 目录路径 | *(未设置)* | 排障用 QUIC/HTTP/3 qlog 输出目录（敏感请求头 `HysteriaGuard-Auth` 自动脱敏）。生产常态建议留空。 |
 
 ## 4. `[Peer]` 配置项参考

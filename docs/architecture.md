@@ -137,24 +137,23 @@ Each sending direction (`client -> server` and `server -> client`) selects its c
 - **Brutal**: Selected when a positive target bandwidth is negotiated (`min(sender_MaxTx, receiver_MaxRx)` when both are specified, or the single specified bound). Uses loss-compensated fixed-rate pacing adapted from Hysteria2, ideal for high-loss or policed links.
 - **BBR** (fallback default): Selected when negotiated rate is `0` (`auto`) or when the server sets `IgnoreClientBandwidth = true`. Supports three tunable profiles via `BBRProfile`: `standard` (default), `conservative`, and `aggressive`, including loss-recovery fixes for `PROBE_BW` under sustained packet loss.
 
-### 4.2 Non-Blocking PMTU & ICMP PTB
-Aligning with Hysteria2, HysteriaGuard does **not** block session startup waiting for active `pmtu.Discover(1280)` probes and does **not** send periodic 30-second dummy probes on idle links:
-- **Instant Activation**: Sessions activate immediately after the HTTP/3 `233` handshake response.
-- **Zero-Wire-Packet Local Ceiling Sync**: On outbound traffic (throttled to at most once per 100 ms until the configured TUN MTU ceiling is reached), `syncPathMTU()` queries `apernet/quic-go`'s local datagram ceiling via `CurrentDatagramSizeError()` without transmitting any probe packets, accounting for QUIC/HTTP/3 framing and FEC overhead.
-- **Graceful Warm-up vs Blackhole Mitigation**:
-  - During brief DPLPMTUD warm-up where the reported ceiling is temporarily `< 1280` bytes (below IPv6 minimum), oversize rejects are handled non-fatally with a rate-limited 1-byte wake datagram to nudge DPLPMTUD forward without tearing down the session.
-  - Once at or above `1280` bytes, oversize packets trigger immediate local ICMPv4/ICMPv6 PTB generation so TCP MSS clamping and outer MTU bottlenecks (e.g., PPPoE 1492 or WireGuard-in-WireGuard 1420) converge cleanly.
+### 4.2 Non-Blocking PMTU, Background 1280-Byte Verification & ICMP PTB
+HysteriaGuard preserves WireGuard-like fast activation while still enforcing RFC 9484 §7.2's mandatory 1280-byte IPv6 minimum inner MTU:
+- **Instant Activation**: When `DisablePMTUD = false` (default), sessions activate immediately after the HTTP/3 `233` handshake response so small packets can flow without a blocking 10-second startup wait.
+- **Background 1280-Byte Verifier**: If the initial QUIC datagram ceiling is below `1280` bytes, a dedicated background worker nudges QUIC DPLPMTUD via bounded 1-byte wake datagrams (independent of user traffic and `PersistentKeepalive`) until the ceiling reaches `>= 1280`, syncs the promoted path MTU, and exits immediately (zero ongoing keepalive traffic). If the path cannot sustain 1280-byte inner packets within the probe timeout (e.g., an outer 1320-byte link), or if `DisablePMTUD = true` leaves the ceiling below 1280 bytes, HysteriaGuard closes the CONNECT-IP request stream with an explicit `ErrMinimumMTUUnavailable` error instead of staying online as a silent IPv6 blackhole.
+- **Zero-Wire-Packet Local Ceiling Sync & ICMP PTB**: Once verified (`>= 1280` bytes), `syncPathMTU()` queries `apernet/quic-go`'s local datagram ceiling via `CurrentDatagramSizeError()` without transmitting probe datagrams, and oversize packets trigger immediate local ICMPv4/ICMPv6 PTB generation so TCP MSS/MTU converges cleanly.
 
 ### 4.3 Adaptive L3 Reed-Solomon FEC (`rs-v1`)
 - Starts in **zero-overhead bypass mode** (`parity = 0`, Context ID `0`) when outer loss is `< 0.2%`.
 - Dynamically computes binomial parity shards (`k` up to 16 default / 24 max data shards, `r` up to 16 parity shards, interleave depth up to 2 for burst losses) targeting unrecovered group failure probability `<= 0.1%`, driven by both outer QUIC loss counters and Context ID `4` receiver feedback.
+- The FEC receive loop actively wakes on the decoder's earliest hold deadline (`25 ms` maximum hold window) via a bounded receive timeout context, so trailing packets followed by traffic silence are released promptly even when no further datagrams arrive.
 - Returns to zero-overhead bypass automatically after 16 consecutive clean loss windows.
 
 ### 4.4 Dormant Idle Mode (`PersistentKeepalive = 0`)
 - By default, `PersistentKeepalive = 0` (disabled).
 - After `IdleTimeout` (default `90s`) with no traffic, QUIC closes the connection with `*quic.IdleTimeoutError`.
 - Instead of entering a background reconnect loop, the dialer detects the idle timeout (including via `context.Cause`) and transitions the peer into a **`dormant`** state: **zero UDP packets, zero reconnect attempts, zero error counters**.
-- The instant any outbound IP packet matching that peer's `AllowedIPs` arrives on the TUN interface, the dialer wakes up with zero backoff and establishes a fresh session.
+- The instant any outbound IP packet matching that peer's `AllowedIPs` arrives on the TUN interface, the dialer wakes up with zero backoff and establishes a fresh session. Packets queued while waiting for a dormant redial (up to a bounded `5 s` connect-wait window) have their CoDel congestion sojourn measured from session readiness (`readyAt`) so ordinary bulk UDP wakeup packets are not falsely expired as stale during high-RTT handshakes.
 - Setting `PersistentKeepalive > 0` (e.g., `25s`) disables dormant parking and keeps the QUIC session and NAT mapping alive continuously.
 
 ## 5. Security Model
@@ -168,7 +167,7 @@ Aligning with Hysteria2, HysteriaGuard does **not** block session startup waitin
   - `Insecure = true` skips X.509 chain/hostname verification **only when paired with a mandatory `SPKIPin`** (`sha256:<base64>` of the leaf certificate's SubjectPublicKeyInfo). Bare unpinned `Insecure = true` is rejected at config validation time.
 - **Anti-DoS & Replay Defense**:
   - Bounded unauthenticated connection cap (`256`), authentication rate limiter (`128/s`, burst `256`), concurrent authentication cap (`64`), and 24-hour session marker replay cache.
-  - Strict bounded memory ceilings across config files (`1 MiB`), TLS credential material (`16 MiB`), per-peer TX queue (`4 MiB`), aggregate TX queues (`256 MiB`, max 64 peers), and inbound queue (`4 MiB`).
+  - Strict bounded memory ceilings across config files (`1 MiB`), TLS credential material (`16 MiB`), per-peer TX queue (`4 MiB` shared across bulk and priority lanes), aggregate TX queues (`256 MiB`, max 64 peers), and inbound queue (`4 MiB`).
 - **Secret Redaction**:
   - `Config`, `InterfaceConfig`, `PeerConfig`, `SecretRef`, and `SalamanderPassword` all implement custom `String()`, `Format()`, `LogValue()`, and `MarshalJSON()` redaction.
   - QLog tracing wraps HTTP/3 headers through `h3qlog.RedactHeaders` so `HysteriaGuard-Auth` and similar sensitive headers are stripped before hitting disk.
