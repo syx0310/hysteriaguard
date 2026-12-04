@@ -37,6 +37,9 @@ func setPacketConnMark(packetConn net.PacketConn, mark uint32) error {
 	case "freebsd":
 		option = 0x1015 // SO_USER_COOKIE
 	case "openbsd":
+		if mark > 255 {
+			return ErrSocketOptionUnsupported
+		}
 		option = 0x1021 // SO_RTABLE
 	}
 	if option == 0 {
@@ -54,4 +57,34 @@ func setPacketConnMark(packetConn net.PacketConn, mark uint32) error {
 
 func bindPacketConnInterface(net.PacketConn, string) error {
 	return ErrSocketOptionUnsupported
+}
+
+func applyStreamSocketOptions(raw syscall.RawConn, settings socketSettings) error {
+	if settings.bindInterface != "" {
+		return ErrSocketOptionUnsupported
+	}
+	if settings.mark == 0 {
+		return nil
+	}
+	option := 0
+	switch runtime.GOOS {
+	case "freebsd":
+		option = 0x1015 // SO_USER_COOKIE
+	case "openbsd":
+		if settings.mark > 255 {
+			return ErrSocketOptionUnsupported
+		}
+		option = 0x1021 // SO_RTABLE
+	}
+	if option == 0 {
+		return ErrSocketOptionUnsupported
+	}
+	var optionErr error
+	err := raw.Control(func(fd uintptr) {
+		optionErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, option, int(settings.mark))
+	})
+	if err != nil {
+		return err
+	}
+	return optionErr
 }

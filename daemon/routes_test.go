@@ -271,10 +271,20 @@ func TestBSDAndWindowsRouteCommands(t *testing.T) {
 			if err := m.Cleanup(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if goos == "windows" {
+			switch goos {
+			case "windows":
 				rec.expect(t, "netsh interface ipv6 add route 2001:db8:1::/64 interface=tun0 store=active", "netsh interface ipv4 add route 172.16.0.0/30 interface=tun0 store=active",
 					"netsh interface ipv4 delete route 172.16.0.0/30 interface=tun0 store=active", "netsh interface ipv6 delete route 2001:db8:1::/64 interface=tun0 store=active")
-			} else {
+			case "darwin", "openbsd":
+				rec.expect(t,
+					"route -q -n add -inet6 2001:db8:1::/64 -interface tun0",
+					"route -q -n add -inet 172.16.0.1/32 -interface tun0",
+					"route -q -n add -inet 172.16.0.0/30 -interface tun0",
+					"route -q -n delete -inet 172.16.0.0/30 -interface tun0",
+					"route -q -n delete -inet 172.16.0.1/32 -interface tun0",
+					"route -q -n delete -inet6 2001:db8:1::/64 -interface tun0",
+				)
+			default:
 				rec.expect(t, "route -q -n add -inet6 2001:db8:1::/64 -interface tun0", "route -q -n add -inet 172.16.0.0/30 -interface tun0",
 					"route -q -n delete -inet 172.16.0.0/30 -interface tun0", "route -q -n delete -inet6 2001:db8:1::/64 -interface tun0")
 			}
@@ -367,10 +377,10 @@ func TestRouteReloadAfterCoveringPrefixRemoved(t *testing.T) {
 	query := "ip -4 route show dev tun0 match " + child
 	rec.output[query] = parent + " dev tun0"
 	apply(parent + ", " + child)
-	rec.expect(t, query)
+	rec.expect(t, query, "ip -4 route add 10.1.0.0/16 dev tun0")
 	delete(rec.output, query)
 	apply(child)
-	rec.expect(t, "ip -4 route del 10.0.0.0/8 dev tun0", query, "ip -4 route add 10.1.0.0/16 dev tun0")
+	rec.expect(t, "ip -4 route del 10.0.0.0/8 dev tun0")
 }
 
 func TestLinuxIPv4ConnmarkIPTablesFallbackAndRollback(t *testing.T) {
@@ -573,5 +583,22 @@ func TestLinuxIPTablesPartialCleanupRetry(t *testing.T) {
 	rec.fail[postDel] = &exec.ExitError{Stderr: []byte("iptables: Bad rule (does a matching rule exist in that chain?).\n")}
 	if err := m.Cleanup(t.Context()); err != nil {
 		t.Fatalf("Cleanup with already-absent rule = %v", err)
+	}
+}
+
+func TestUnusedMarkToleratesSingleStackIPv4WhenIPv6Disabled(t *testing.T) {
+	m, rec := testRoutes("linux")
+	rec.fail["ip -6 -N rule show"] = errors.New("Address family not supported by protocol")
+	rec.output["sysctl -n net.ipv4.conf.all.src_valid_mark"] = "1"
+	var gotMark uint32
+	c := routeConfig(t, "auto", 0, "0.0.0.0/0")
+	if _, err := m.Apply(t.Context(), "tun0", c, func(mark uint32) error {
+		gotMark = mark
+		return nil
+	}); err != nil {
+		t.Fatalf("Apply on IPv4-only host with disabled IPv6 failed: %v", err)
+	}
+	if gotMark != 51820 {
+		t.Fatalf("selected auto mark = %d, want 51820", gotMark)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"unsafe"
 
@@ -64,10 +65,42 @@ type tcpFlowKey struct {
 	isV6             bool
 }
 
+type groScratchPool struct {
+	bufs [][]byte
+	used int
+}
+
+func (p *groScratchPool) grow(cur []byte, bufsOffset, coalescedLen int) ([]byte, bool) {
+	if coalescedLen > maxUint16 || bufsOffset < 0 {
+		return nil, false
+	}
+	needed := bufsOffset + maxUint16
+	var dst []byte
+	if p.used < len(p.bufs) && cap(p.bufs[p.used]) >= needed {
+		dst = p.bufs[p.used][:bufsOffset+coalescedLen]
+	} else {
+		allocated := make([]byte, needed)
+		if p.used < len(p.bufs) {
+			p.bufs[p.used] = allocated
+		} else {
+			p.bufs = append(p.bufs, allocated)
+		}
+		dst = allocated[:bufsOffset+coalescedLen]
+	}
+	p.used++
+	copy(dst[:len(cur)], cur)
+	return dst, true
+}
+
+func (p *groScratchPool) reset() {
+	p.used = 0
+}
+
 // tcpGROTable holds flow and coalescing information for the purposes of TCP GRO.
 type tcpGROTable struct {
 	itemsByFlow map[tcpFlowKey][]tcpGROItem
 	itemsPool   [][]tcpGROItem
+	scratch     groScratchPool
 }
 
 func newTCPGROTable() *tcpGROTable {
@@ -100,16 +133,19 @@ func (t *tcpGROTable) lookupOrInsert(pkt []byte, srcAddrOffset, dstAddrOffset, t
 	key := newTCPFlowKey(pkt, srcAddrOffset, dstAddrOffset, tcphOffset)
 	items, ok := t.itemsByFlow[key]
 	if ok {
-		return items, ok
+		return items, true
 	}
-	// TODO: insert() performs another map lookup. This could be rearranged to avoid.
-	t.insert(pkt, srcAddrOffset, dstAddrOffset, tcphOffset, tcphLen, bufsIndex)
+	t.insertWithKey(key, pkt, tcphOffset, tcphLen, bufsIndex)
 	return nil, false
 }
 
 // insert an item in the table for the provided packet and packet metadata.
 func (t *tcpGROTable) insert(pkt []byte, srcAddrOffset, dstAddrOffset, tcphOffset, tcphLen, bufsIndex int) {
 	key := newTCPFlowKey(pkt, srcAddrOffset, dstAddrOffset, tcphOffset)
+	t.insertWithKey(key, pkt, tcphOffset, tcphLen, bufsIndex)
+}
+
+func (t *tcpGROTable) insertWithKey(key tcpFlowKey, pkt []byte, tcphOffset, tcphLen, bufsIndex int) {
 	item := tcpGROItem{
 		key:       key,
 		bufsIndex: uint16(bufsIndex),
@@ -163,6 +199,7 @@ func (t *tcpGROTable) reset() {
 		t.itemsPool = append(t.itemsPool, items)
 		delete(t.itemsByFlow, k)
 	}
+	t.scratch.reset()
 }
 
 // udpFlowKey represents the key for a UDP flow.
@@ -176,6 +213,7 @@ type udpFlowKey struct {
 type udpGROTable struct {
 	itemsByFlow map[udpFlowKey][]udpGROItem
 	itemsPool   [][]udpGROItem
+	scratch     groScratchPool
 }
 
 func newUDPGROTable() *udpGROTable {
@@ -207,16 +245,19 @@ func (u *udpGROTable) lookupOrInsert(pkt []byte, srcAddrOffset, dstAddrOffset, u
 	key := newUDPFlowKey(pkt, srcAddrOffset, dstAddrOffset, udphOffset)
 	items, ok := u.itemsByFlow[key]
 	if ok {
-		return items, ok
+		return items, true
 	}
-	// TODO: insert() performs another map lookup. This could be rearranged to avoid.
-	u.insert(pkt, srcAddrOffset, dstAddrOffset, udphOffset, bufsIndex, false)
+	u.insertWithKey(key, pkt, udphOffset, bufsIndex, false)
 	return nil, false
 }
 
 // insert an item in the table for the provided packet and packet metadata.
 func (u *udpGROTable) insert(pkt []byte, srcAddrOffset, dstAddrOffset, udphOffset, bufsIndex int, cSumKnownInvalid bool) {
 	key := newUDPFlowKey(pkt, srcAddrOffset, dstAddrOffset, udphOffset)
+	u.insertWithKey(key, pkt, udphOffset, bufsIndex, cSumKnownInvalid)
+}
+
+func (u *udpGROTable) insertWithKey(key udpFlowKey, pkt []byte, udphOffset, bufsIndex int, cSumKnownInvalid bool) {
 	item := udpGROItem{
 		key:              key,
 		bufsIndex:        uint16(bufsIndex),
@@ -410,26 +451,34 @@ const (
 
 // coalesceUDPPackets attempts to coalesce pkt with the packet described by
 // item, and returns the outcome.
-func coalesceUDPPackets(pkt []byte, item *udpGROItem, bufs [][]byte, bufsOffset int, isV6 bool) coalesceResult {
+func coalesceUDPPackets(pkt []byte, item *udpGROItem, bufs [][]byte, bufsOffset int, isV6 bool, scratch *groScratchPool) coalesceResult {
 	pktHead := bufs[item.bufsIndex][bufsOffset:] // the packet that will end up at the front
 	headersLen := item.iphLen + udphLen
-	coalescedLen := len(bufs[item.bufsIndex][bufsOffset:]) + len(pkt) - int(headersLen)
-
-	if cap(pktHead)-bufsOffset < coalescedLen {
-		// We don't want to allocate a new underlying array if capacity is
-		// too small.
+	coalescedLen := len(pktHead) + len(pkt) - int(headersLen)
+	if coalescedLen > maxUint16 {
 		return coalesceInsufficientCap
 	}
+
 	if item.numMerged == 0 {
-		if item.cSumKnownInvalid || !checksumValid(bufs[item.bufsIndex][bufsOffset:], item.iphLen, unix.IPPROTO_UDP, isV6) {
+		if item.cSumKnownInvalid || !checksumValid(pktHead, item.iphLen, unix.IPPROTO_UDP, isV6) {
 			return coalesceItemInvalidCSum
 		}
 	}
 	if !checksumValid(pkt, item.iphLen, unix.IPPROTO_UDP, isV6) {
 		return coalescePktInvalidCSum
 	}
-	extendBy := len(pkt) - int(headersLen)
-	bufs[item.bufsIndex] = append(bufs[item.bufsIndex], make([]byte, extendBy)...)
+	if cap(pktHead) < coalescedLen {
+		if scratch == nil {
+			return coalesceInsufficientCap
+		}
+		grown, ok := scratch.grow(bufs[item.bufsIndex], bufsOffset, coalescedLen)
+		if !ok {
+			return coalesceInsufficientCap
+		}
+		bufs[item.bufsIndex] = grown
+	} else {
+		bufs[item.bufsIndex] = bufs[item.bufsIndex][:bufsOffset+coalescedLen]
+	}
 	copy(bufs[item.bufsIndex][bufsOffset+len(pktHead):], pkt[headersLen:])
 
 	item.numMerged++
@@ -440,19 +489,17 @@ func coalesceUDPPackets(pkt []byte, item *udpGROItem, bufs [][]byte, bufsOffset 
 // item, and returns the outcome. This function may swap bufs elements in the
 // event of a prepend as item's bufs index is already being tracked for writing
 // to a Device.
-func coalesceTCPPackets(mode canCoalesce, pkt []byte, pktBuffsIndex int, gsoSize uint16, seq uint32, pshSet bool, item *tcpGROItem, bufs [][]byte, bufsOffset int, isV6 bool) coalesceResult {
+func coalesceTCPPackets(mode canCoalesce, pkt []byte, pktBuffsIndex int, gsoSize uint16, seq uint32, pshSet bool, item *tcpGROItem, bufs [][]byte, bufsOffset int, isV6 bool, scratch *groScratchPool) coalesceResult {
 	var pktHead []byte // the packet that will end up at the front
 	headersLen := item.iphLen + item.tcphLen
 	coalescedLen := len(bufs[item.bufsIndex][bufsOffset:]) + len(pkt) - int(headersLen)
+	if coalescedLen > maxUint16 {
+		return coalesceInsufficientCap
+	}
 
 	// Copy data
 	if mode == coalescePrepend {
 		pktHead = pkt
-		if cap(pkt)-bufsOffset < coalescedLen {
-			// We don't want to allocate a new underlying array if capacity is
-			// too small.
-			return coalesceInsufficientCap
-		}
 		if pshSet {
 			return coalescePSHEnding
 		}
@@ -464,36 +511,53 @@ func coalesceTCPPackets(mode canCoalesce, pkt []byte, pktBuffsIndex int, gsoSize
 		if !checksumValid(pkt, item.iphLen, unix.IPPROTO_TCP, isV6) {
 			return coalescePktInvalidCSum
 		}
+		if cap(pktHead) < coalescedLen {
+			if scratch == nil {
+				return coalesceInsufficientCap
+			}
+			grown, ok := scratch.grow(bufs[pktBuffsIndex], bufsOffset, coalescedLen)
+			if !ok {
+				return coalesceInsufficientCap
+			}
+			bufs[pktBuffsIndex] = grown
+		} else {
+			bufs[pktBuffsIndex] = bufs[pktBuffsIndex][:bufsOffset+coalescedLen]
+		}
 		item.sentSeq = seq
-		extendBy := coalescedLen - len(pktHead)
-		bufs[pktBuffsIndex] = append(bufs[pktBuffsIndex], make([]byte, extendBy)...)
 		copy(bufs[pktBuffsIndex][bufsOffset+len(pkt):], bufs[item.bufsIndex][bufsOffset+int(headersLen):])
 		// Flip the slice headers in bufs as part of prepend. The index of item
 		// is already being tracked for writing.
 		bufs[item.bufsIndex], bufs[pktBuffsIndex] = bufs[pktBuffsIndex], bufs[item.bufsIndex]
 	} else {
 		pktHead = bufs[item.bufsIndex][bufsOffset:]
-		if cap(pktHead)-bufsOffset < coalescedLen {
-			// We don't want to allocate a new underlying array if capacity is
-			// too small.
-			return coalesceInsufficientCap
-		}
 		if item.numMerged == 0 {
-			if !checksumValid(bufs[item.bufsIndex][bufsOffset:], item.iphLen, unix.IPPROTO_TCP, isV6) {
+			if !checksumValid(pktHead, item.iphLen, unix.IPPROTO_TCP, isV6) {
 				return coalesceItemInvalidCSum
 			}
 		}
 		if !checksumValid(pkt, item.iphLen, unix.IPPROTO_TCP, isV6) {
 			return coalescePktInvalidCSum
 		}
+		prevLen := len(pktHead)
+		if cap(pktHead) < coalescedLen {
+			if scratch == nil {
+				return coalesceInsufficientCap
+			}
+			grown, ok := scratch.grow(bufs[item.bufsIndex], bufsOffset, coalescedLen)
+			if !ok {
+				return coalesceInsufficientCap
+			}
+			bufs[item.bufsIndex] = grown
+			pktHead = bufs[item.bufsIndex][bufsOffset : bufsOffset+prevLen]
+		} else {
+			bufs[item.bufsIndex] = bufs[item.bufsIndex][:bufsOffset+coalescedLen]
+		}
 		if pshSet {
 			// We are appending a segment with PSH set.
 			item.pshSet = pshSet
 			pktHead[item.iphLen+tcpFlagsOffset] |= tcpFlagPSH
 		}
-		extendBy := len(pkt) - int(headersLen)
-		bufs[item.bufsIndex] = append(bufs[item.bufsIndex], make([]byte, extendBy)...)
-		copy(bufs[item.bufsIndex][bufsOffset+len(pktHead):], pkt[headersLen:])
+		copy(bufs[item.bufsIndex][bufsOffset+prevLen:], pkt[headersLen:])
 	}
 
 	if gsoSize > item.gsoSize {
@@ -599,7 +663,7 @@ func tcpGRO(bufs [][]byte, offset int, pktI int, table *tcpGROTable, isV6 bool) 
 		item := items[i]
 		can := tcpPacketsCanCoalesce(pkt, uint8(iphLen), uint8(tcphLen), seq, pshSet, gsoSize, item, bufs, offset)
 		if can != coalesceUnavailable {
-			result := coalesceTCPPackets(can, pkt, pktI, gsoSize, seq, pshSet, &item, bufs, offset, isV6)
+			result := coalesceTCPPackets(can, pkt, pktI, gsoSize, seq, pshSet, &item, bufs, offset, isV6, &table.scratch)
 			switch result {
 			case coalesceSuccess:
 				table.updateAt(item, i)
@@ -831,7 +895,7 @@ func udpGRO(bufs [][]byte, offset int, pktI int, table *udpGROTable, isV6 bool) 
 	can := udpPacketsCanCoalesce(pkt, uint8(iphLen), gsoSize, item, bufs, offset)
 	var pktCSumKnownInvalid bool
 	if can == coalesceAppend {
-		result := coalesceUDPPackets(pkt, &item, bufs, offset, isV6)
+		result := coalesceUDPPackets(pkt, &item, bufs, offset, isV6, &table.scratch)
 		switch result {
 		case coalesceSuccess:
 			table.updateAt(item, len(items)-1)
@@ -890,29 +954,48 @@ func handleGRO(bufs [][]byte, offset int, tcpTable *tcpGROTable, udpTable *udpGR
 // element into sizes. It returns the number of buffers populated, and/or an
 // error.
 func gsoSplit(in []byte, hdr virtioNetHdr, outBuffs [][]byte, sizes []int, outOffset int, isV6 bool) (int, error) {
+	if hdr.gsoSize == 0 {
+		return 0, fmt.Errorf("%w: zero GSO segment size", ErrPacketDrop)
+	}
 	iphLen := int(hdr.csumStart)
-	srcAddrOffset := ipv6SrcAddrOffset
-	addrLen := 16
+	minIPHeaderLen := 20
+	srcAddrOffset := ipv4SrcAddrOffset
+	addrLen := 4
+	if isV6 {
+		minIPHeaderLen = 40
+		srcAddrOffset = ipv6SrcAddrOffset
+		addrLen = 16
+	}
+	if iphLen < minIPHeaderLen || iphLen > len(in) || int(hdr.hdrLen) < iphLen || int(hdr.hdrLen) > len(in) {
+		return 0, fmt.Errorf("%w: invalid GSO header lengths (iph=%d hdr=%d pkt=%d)", ErrPacketDrop, iphLen, hdr.hdrLen, len(in))
+	}
 	if !isV6 {
 		in[10], in[11] = 0, 0 // clear ipv4 header checksum
-		srcAddrOffset = ipv4SrcAddrOffset
-		addrLen = 4
 	}
-	transportCsumAt := int(hdr.csumStart + hdr.csumOffset)
+	transportCsumAt := int(hdr.csumStart) + int(hdr.csumOffset)
+	if transportCsumAt < iphLen || transportCsumAt+1 >= len(in) {
+		return 0, fmt.Errorf("%w: invalid GSO checksum offset %d", ErrPacketDrop, transportCsumAt)
+	}
 	in[transportCsumAt], in[transportCsumAt+1] = 0, 0 // clear tcp/udp checksum
 	var firstTCPSeqNum uint32
 	var protocol uint8
 	if hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_TCPV4 || hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_TCPV6 {
+		if int(hdr.hdrLen)-iphLen < 20 {
+			return 0, fmt.Errorf("%w: truncated GSO TCP header", ErrPacketDrop)
+		}
 		protocol = unix.IPPROTO_TCP
 		firstTCPSeqNum = binary.BigEndian.Uint32(in[hdr.csumStart+4:])
 	} else {
+		if int(hdr.hdrLen)-iphLen < udphLen {
+			return 0, fmt.Errorf("%w: truncated GSO UDP header", ErrPacketDrop)
+		}
 		protocol = unix.IPPROTO_UDP
 	}
 	nextSegmentDataAt := int(hdr.hdrLen)
 	i := 0
 	for ; nextSegmentDataAt < len(in); i++ {
 		if i == len(outBuffs) {
-			return i - 1, ErrTooManySegments
+			return i, ErrTooManySegments
 		}
 		nextSegmentEnd := nextSegmentDataAt + int(hdr.gsoSize)
 		if nextSegmentEnd > len(in) {
@@ -920,8 +1003,14 @@ func gsoSplit(in []byte, hdr virtioNetHdr, outBuffs [][]byte, sizes []int, outOf
 		}
 		segmentDataLen := nextSegmentEnd - nextSegmentDataAt
 		totalLen := int(hdr.hdrLen) + segmentDataLen
-		sizes[i] = totalLen
+		if outOffset < 0 || outOffset > len(outBuffs[i]) {
+			return i, fmt.Errorf("%w: invalid output offset %d", ErrPacketDrop, outOffset)
+		}
 		out := outBuffs[i][outOffset:]
+		if totalLen > len(out) || totalLen > maxUint16 {
+			return i, fmt.Errorf("%w: GSO segment length %d overflows buffer length %d", ErrPacketDrop, totalLen, len(out))
+		}
+		sizes[i] = totalLen
 
 		copy(out, in[:iphLen])
 		if !isV6 {
@@ -937,8 +1026,9 @@ func gsoSplit(in []byte, hdr virtioNetHdr, outBuffs [][]byte, sizes []int, outOf
 			ipv4CSum := ^checksum(out[:iphLen], 0)
 			binary.BigEndian.PutUint16(out[10:], ipv4CSum)
 		} else {
-			// For IPv6 we are responsible for updating the payload length field.
-			binary.BigEndian.PutUint16(out[4:], uint16(totalLen-iphLen))
+			// RFC 8200 §3: IPv6 Payload Length includes extension headers
+			// following the fixed 40-byte IPv6 header.
+			binary.BigEndian.PutUint16(out[4:], uint16(totalLen-40))
 		}
 
 		// copy transport header
@@ -946,7 +1036,7 @@ func gsoSplit(in []byte, hdr virtioNetHdr, outBuffs [][]byte, sizes []int, outOf
 
 		if protocol == unix.IPPROTO_TCP {
 			// set TCP seq and adjust TCP flags
-			tcpSeq := firstTCPSeqNum + uint32(hdr.gsoSize*uint16(i))
+			tcpSeq := firstTCPSeqNum + uint32(hdr.gsoSize)*uint32(i)
 			binary.BigEndian.PutUint32(out[hdr.csumStart+4:], tcpSeq)
 			if nextSegmentEnd != len(in) {
 				// FIN and PSH should only be set on last segment
@@ -974,11 +1064,15 @@ func gsoSplit(in []byte, hdr virtioNetHdr, outBuffs [][]byte, sizes []int, outOf
 }
 
 func gsoNoneChecksum(in []byte, cSumStart, cSumOffset uint16) error {
-	cSumAt := cSumStart + cSumOffset
+	start := int(cSumStart)
+	cSumAt := start + int(cSumOffset)
+	if start < 0 || start > len(in) || cSumAt < start || cSumAt+1 >= len(in) {
+		return fmt.Errorf("%w: checksum offset (%d+%d) exceeds packet length (%d)", ErrPacketDrop, cSumStart, cSumOffset, len(in))
+	}
 	// The initial value at the checksum offset should be summed with the
 	// checksum we compute. This is typically the pseudo-header checksum.
 	initial := binary.BigEndian.Uint16(in[cSumAt:])
 	in[cSumAt], in[cSumAt+1] = 0, 0
-	binary.BigEndian.PutUint16(in[cSumAt:], ^checksum(in[cSumStart:], uint64(initial)))
+	binary.BigEndian.PutUint16(in[cSumAt:], ^checksum(in[start:], uint64(initial)))
 	return nil
 }

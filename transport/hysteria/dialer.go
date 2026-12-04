@@ -229,11 +229,18 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 		return false, errors.New("dial peer TLS configuration is unavailable")
 	}
 	handshakeContext, cancelHandshake := context.WithTimeout(ctx, run.spec.transport.HandshakeTimeout())
+	qLimits := m.runDatagramQueueLimits(run)
 	client, err := session.DialClient(
 		handshakeContext,
 		quicTransport,
 		net.UDPAddrFromAddrPort(remote),
-		session.ClientConfig{TLSConfig: tlsConfig, QUICConfig: m.quicConfig(run, spec.PersistentKeepalive()), Limits: run.limits},
+		session.ClientConfig{
+			TLSConfig:                   tlsConfig,
+			QUICConfig:                  m.quicConfig(run, spec.PersistentKeepalive()),
+			Limits:                      run.limits,
+			MaxStreamDatagramQueueLen:   qLimits.h3StreamLen,
+			MaxStreamDatagramQueueBytes: qLimits.h3StreamBytes,
+		},
 	)
 	if err != nil {
 		cancelHandshake()
@@ -248,10 +255,11 @@ func (m *Manager) dialPeerAddress(ctx context.Context, run *managerRun, peer *ma
 		Path:      run.spec.transport.ConnectIPPath(),
 		Version:   connectip.CurrentVersion,
 		Auth: connectip.AuthRequest{
-			PeerID:           connectip.PeerID(spec.PeerID()),
-			Auth:             auth,
-			ReceiveBandwidth: spec.MaxRx(),
-			FEC:              connectip.FECProtocolRSv1,
+			PeerID:              connectip.PeerID(spec.PeerID()),
+			Auth:                auth,
+			ReceiveBandwidth:    spec.MaxRx(),
+			FEC:                 connectip.FECProtocolRSv1,
+			MaxInnerPacketBytes: run.device.MaxInnerPacketSize,
 		},
 		SessionMarkers: peer.markers,
 	}

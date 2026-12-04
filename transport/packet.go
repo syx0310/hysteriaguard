@@ -28,6 +28,7 @@ type Packet struct {
 	pooledBuffer  *[]byte
 	release       func()
 	released      atomic.Bool
+	validatedIP   bool
 	releaseOnce   sync.Once
 }
 
@@ -138,11 +139,27 @@ func (p *Packet) EnqueuedAt() time.Time {
 	return p.enqueuedAt
 }
 
+// SetValidatedIP marks whether the packet's IPv4/IPv6 header and total length
+// have already passed full RFC/extension-header validation by the current owner.
+func (p *Packet) SetValidatedIP(ok bool) {
+	if p != nil {
+		p.validatedIP = ok
+	}
+}
+
+// ValidatedIP reports whether full IP header validation was recorded on p.
+func (p *Packet) ValidatedIP() bool {
+	return p != nil && !p.released.Load() && p.validatedIP
+}
+
 // Truncate reduces the visible packet size. It must only be called by the
 // current owner before the packet is concurrently visible.
 func (p *Packet) Truncate(size int) error {
 	if p == nil || size < 0 || size > p.size {
 		return ErrInvalidPacketBuffer
+	}
+	if size != p.size {
+		p.validatedIP = false
 	}
 	p.size = size
 	return nil

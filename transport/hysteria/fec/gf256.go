@@ -5,6 +5,7 @@
 package fec
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 )
@@ -63,20 +64,7 @@ func mulAddSlice(dst, src []byte, coeff byte) {
 		return
 	}
 	if coeff == 1 {
-		i := 0
-		for ; i+8 <= n; i += 8 {
-			dst[i] ^= src[i]
-			dst[i+1] ^= src[i+1]
-			dst[i+2] ^= src[i+2]
-			dst[i+3] ^= src[i+3]
-			dst[i+4] ^= src[i+4]
-			dst[i+5] ^= src[i+5]
-			dst[i+6] ^= src[i+6]
-			dst[i+7] ^= src[i+7]
-		}
-		for ; i < n; i++ {
-			dst[i] ^= src[i]
-		}
+		subtle.XORBytes(dst[:n], dst[:n], src[:n])
 		return
 	}
 	tbl := &gfMul[coeff]
@@ -115,8 +103,10 @@ type codecKey struct {
 	r int
 }
 
+const maxReconstructDataShards = 64
+
 func NewCodec(dataShards, parityShards int) (*Codec, error) {
-	if dataShards <= 0 || parityShards <= 0 || dataShards+parityShards > 255 {
+	if dataShards <= 0 || dataShards > maxReconstructDataShards || parityShards <= 0 || dataShards+parityShards > 255 {
 		return nil, fmt.Errorf("invalid RS dimensions k=%d r=%d", dataShards, parityShards)
 	}
 	mat := make([]byte, parityShards*dataShards)

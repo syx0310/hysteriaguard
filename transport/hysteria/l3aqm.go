@@ -48,8 +48,9 @@ func classifyL3Packet(ip []byte) l3PacketClass {
 		if totalLen < ihl || totalLen > len(ip) {
 			return l3ClassBulk
 		}
-		// Non-initial fragments have no transport header.
-		if binary.BigEndian.Uint16(ip[6:8])&0x1fff != 0 {
+		// All fragments (including MF=1 initial fragments) stay on the bulk lane
+		// so Fragment 0 never overtakes trailing fragments of the same datagram.
+		if binary.BigEndian.Uint16(ip[6:8])&0x3fff != 0 {
 			return l3ClassBulk
 		}
 		return classifyL4(ip[9], ip[ihl:totalLen])
@@ -70,7 +71,10 @@ func classifyL3Packet(ip []byte) l3PacketClass {
 func classifyL4(proto byte, payload []byte) l3PacketClass {
 	switch proto {
 	case ipProtoICMP, ipProtoICMPv6:
-		return l3ClassPriority
+		if len(payload) <= 128 {
+			return l3ClassPriority
+		}
+		return l3ClassBulk
 	case ipProtoTCP:
 		if len(payload) < 20 {
 			return l3ClassBulk
@@ -80,14 +84,15 @@ func classifyL4(proto byte, payload []byte) l3PacketClass {
 			return l3ClassBulk
 		}
 		flags := payload[13]
-		// SYN, SYN-ACK, FIN, RST are critical lifecycle segments; duplicate
-		// under loss (safe and idempotent per RFC 9293, never triggers dupACK).
-		if flags&(tcpFlagSYN|tcpFlagFIN|tcpFlagRST) != 0 {
+		// Zero-payload SYN / SYN-ACK handshake segments get priority scheduling
+		// and FEC shard duplication; keep FIN and RST on the bulk lane so they
+		// never overtake preceding in-flight data of the same TCP flow.
+		if flags&tcpFlagSYN != 0 && flags&(tcpFlagFIN|tcpFlagRST) == 0 && len(payload) == dataOffset {
 			return l3ClassControl
 		}
 		// Pure TCP ACKs (including SACKs with zero TCP payload) keep the reverse
 		// ACK clock crisp without risking spurious fast-retransmit duplication.
-		if flags&tcpFlagACK != 0 && len(payload) == dataOffset {
+		if flags&(tcpFlagFIN|tcpFlagRST) == 0 && flags&tcpFlagACK != 0 && len(payload) == dataOffset {
 			return l3ClassPriority
 		}
 		return l3ClassBulk
@@ -145,11 +150,26 @@ func markECNCE(ip []byte) bool {
 	}
 }
 
+func hasECNCE(ip []byte) bool {
+	if len(ip) < 20 {
+		return false
+	}
+	switch ip[0] >> 4 {
+	case 4:
+		return ip[1]&0x03 == 0x03
+	case 6:
+		return len(ip) >= 40 && (ip[1]>>4)&0x03 == 0x03
+	default:
+		return false
+	}
+}
+
 type codelAction uint8
 
 const (
 	codelPass codelAction = iota
-	codelDrop
+	codelDropTarget
+	codelDropMaxAge
 	codelMarkedECN
 )
 
@@ -196,18 +216,29 @@ func (c *codelAQM) decide(now, enqueuedAt time.Time, rtt time.Duration, payload 
 	if sojourn > maxAge {
 		// Stale packet: drop unconditionally even if ECN-capable so expired
 		// segments never waste outer wire bandwidth.
-		c.dropping = true
+		if !c.dropping {
+			c.dropping = true
+			c.count = 1
+			if c.firstAboveTime.IsZero() {
+				c.firstAboveTime = now
+			}
+		} else {
+			c.count++
+		}
+		c.lastCount = c.count
 		c.dropNext = c.controlLaw(now, interval)
-		return codelDrop
+		return codelDropMaxAge
 	}
 	okToDrop := c.checkSojourn(now, sojourn, target, interval)
 	if c.dropping {
 		if !okToDrop {
+			c.lastCount = c.count
 			c.dropping = false
 			return codelPass
 		}
 		if !now.Before(c.dropNext) {
 			c.count++
+			c.lastCount = c.count
 			c.dropNext = c.controlLaw(c.dropNext, interval)
 			if c.dropNext.Before(now) {
 				c.dropNext = c.controlLaw(now, interval)
@@ -215,7 +246,10 @@ func (c *codelAQM) decide(now, enqueuedAt time.Time, rtt time.Duration, payload 
 			if markECNCE(payload) {
 				return codelMarkedECN
 			}
-			return codelDrop
+			if hasECNCE(payload) {
+				return codelPass
+			}
+			return codelDropTarget
 		}
 		return codelPass
 	}
@@ -231,7 +265,10 @@ func (c *codelAQM) decide(now, enqueuedAt time.Time, rtt time.Duration, payload 
 		if markECNCE(payload) {
 			return codelMarkedECN
 		}
-		return codelDrop
+		if hasECNCE(payload) {
+			return codelPass
+		}
+		return codelDropTarget
 	}
 	return codelPass
 }

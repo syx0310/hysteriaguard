@@ -119,6 +119,13 @@ func configurePacketConn(packetConn net.PacketConn, settings socketSettings) err
 	return nil
 }
 
+func (m *Manager) currentSocketMark() uint32 {
+	m.socketMu.Lock()
+	mark := m.mark
+	m.socketMu.Unlock()
+	return mark
+}
+
 func (m *Manager) SetMark(mark uint32) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()

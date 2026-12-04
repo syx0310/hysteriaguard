@@ -6,6 +6,7 @@ package hysteria
 import (
 	"context"
 	"net"
+	"syscall"
 )
 
 type socketSettings struct {
@@ -27,5 +28,12 @@ func setPacketConnMark(_ net.PacketConn, mark uint32) error {
 }
 
 func bindPacketConnInterface(net.PacketConn, string) error {
+	return ErrSocketOptionUnsupported
+}
+
+func applyStreamSocketOptions(_ syscall.RawConn, settings socketSettings) error {
+	if settings.mark == 0 && settings.bindInterface == "" {
+		return nil
+	}
 	return ErrSocketOptionUnsupported
 }

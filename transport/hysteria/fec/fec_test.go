@@ -246,6 +246,148 @@ func TestDecoderNextDeadlineAndFlushExpired(t *testing.T) {
 	}
 }
 
+func TestPartialGroupStepDownToPassthroughEmitsClosingParityWithoutFalseLoss(t *testing.T) {
+	ctrl := NewController(DefaultDataShards)
+	ctrl.ObserveTransport(0, 0)
+	ctrl.ObserveTransport(100, 5) // 5% loss activates FEC
+	if ctrl.CurrentParity() == 0 {
+		t.Fatal("expected FEC parity > 0 after 5% transport loss")
+	}
+
+	enc := NewEncoder(DefaultDataShards, ctrl)
+	dec := NewDecoder()
+	t0 := time.Unix(200, 0)
+
+	// Send 3 data shards (< 16, partial open group).
+	for i := 0; i < 3; i++ {
+		pkt := make([]byte, 48)
+		pkt[0] = 0x45
+		pkt[3] = 48
+		pkt[47] = byte(i + 1)
+		frames, _, err := enc.Add(pkt)
+		if err != nil {
+			t.Fatalf("Add(%d) error = %v", i, err)
+		}
+		for _, frame := range frames {
+			switch uint64(frame[0]) {
+			case ContextIDData:
+				res, err := dec.HandleData(t0, frame[1:])
+				if err != nil || len(res.Packets) != 1 {
+					t.Fatalf("HandleData(%d) = (%d, %v)", i, len(res.Packets), err)
+				}
+			case ContextIDParity:
+				res, err := dec.HandleParity(t0, frame[1:])
+				if err != nil {
+					t.Fatalf("HandleParity(%d) error = %v", i, err)
+				}
+				for _, fb := range res.Feedback {
+					ctrl.ObserveFeedback(fb)
+				}
+			}
+		}
+	}
+
+	// Step controller all the way down to 0 parity (passthrough) while partial group is still open.
+	var sent uint64 = 100
+	for i := 0; i < 60; i++ {
+		sent += 128
+		ctrl.ObserveTransport(sent, 5)
+	}
+	if ctrl.CurrentParity() != 0 || enc.Active() {
+		t.Fatalf("expected controller at parity=0 before Flush, got %d", ctrl.CurrentParity())
+	}
+
+	parities, _, err := enc.Flush()
+	if err != nil {
+		t.Fatalf("Flush() error = %v", err)
+	}
+	if len(parities) != 1 {
+		t.Fatalf("Flush() emitted %d closing parity shards, want 1", len(parities))
+	}
+	res, err := dec.HandleParity(t0.Add(2*time.Millisecond), parities[0][1:])
+	if err != nil {
+		t.Fatalf("HandleParity(closing) error = %v", err)
+	}
+	for _, fb := range res.Feedback {
+		if fb.Missing != 0 {
+			t.Fatalf("closing parity feedback reported Missing=%d (Total=%d), want 0", fb.Missing, fb.Total)
+		}
+		ctrl.ObserveFeedback(fb)
+	}
+
+	// Advance well past decoderGroupTTL: no expired Missing=1 feedback may bounce parity back above 0.
+	expired := dec.FlushExpired(t0.Add(2 * decoderGroupTTL))
+	for _, fb := range expired.Feedback {
+		ctrl.ObserveFeedback(fb)
+	}
+	if got := ctrl.CurrentParity(); got != 0 {
+		t.Fatalf("CurrentParity bounced back to %d after partial group close, want 0", got)
+	}
+}
+
+func TestDecoderPrunesOutOfRangeShardsEvictsCleanlyAndCapsCodec(t *testing.T) {
+	if _, err := NewCodec(65, 1); err == nil {
+		t.Fatal("NewCodec(65, 1) succeeded; expected cap <= 64")
+	}
+
+	dec := NewDecoder()
+	t0 := time.Unix(300, 0)
+	mkPkt := func(marker byte) []byte {
+		p := make([]byte, 40)
+		p[0] = 0x45
+		p[3] = 40
+		p[39] = marker
+		return p
+	}
+
+	// Inject out-of-range data shard idx=5 while group k is still unknown (0), then announce K=2 via parity.
+	if _, err := dec.HandleData(t0, MarshalDataDatagram(nil, 1, 0, 5, mkPkt(0x55))[1:]); err != nil {
+		t.Fatalf("HandleData(idx=5) error = %v", err)
+	}
+	if _, err := dec.HandleData(t0, MarshalDataDatagram(nil, 1, 0, 0, mkPkt(0x01))[1:]); err != nil {
+		t.Fatalf("HandleData(idx=0) error = %v", err)
+	}
+	// Missing shard idx=1; parity announces K=2, R=1 (zero parity cannot reconstruct missing non-zero shard alone without valid parity).
+	codec, err := NewCodec(2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s0 := make([]byte, 2+40)
+	s0[0], s0[1] = 0, 40
+	copy(s0[2:], mkPkt(0x01))
+	s1 := make([]byte, 2+40)
+	s1[0], s1[1] = 0, 40
+	copy(s1[2:], mkPkt(0x02))
+	par := make([]byte, 2+40)
+	if err := codec.Encode([][]byte{s0, s1}, [][]byte{par}); err != nil {
+		t.Fatal(err)
+	}
+	pRes, err := dec.HandleParity(t0, MarshalParityDatagram(nil, 1, 0, 0, 2, 1, par)[1:])
+	if err != nil {
+		t.Fatalf("HandleParity(K=2) error = %v", err)
+	}
+	// Had idx=5 not been pruned from dataCount, dataCount would have equalled K=2 and skipped recovering s1!
+	if pRes.Recovered != 1 || len(pRes.Packets) != 1 || pRes.Packets[0][39] != 0x02 {
+		t.Fatalf("expected idx=1 recovery after pruning idx=5: recovered=%d pkts=%d", pRes.Recovered, len(pRes.Packets))
+	}
+
+	// Fill all 256 open group slots with held out-of-order shard idx=1, then open group 257 and verify eviction flushes the oldest held shard.
+	dec2 := NewDecoder()
+	for g := uint32(1); g <= decoderMaxOpenGroups; g++ {
+		res, err := dec2.HandleData(t0, MarshalDataDatagram(nil, g, 0, 1, mkPkt(byte(g)))[1:])
+		if err != nil || len(res.Packets) != 0 {
+			t.Fatalf("group %d setup = (%d, %v), want held", g, len(res.Packets), err)
+		}
+	}
+	evictRes, err := dec2.HandleData(t0, MarshalDataDatagram(nil, decoderMaxOpenGroups+1, 0, 1, mkPkt(0xFE))[1:])
+	if err != nil {
+		t.Fatalf("group 257 HandleData error = %v", err)
+	}
+	if len(evictRes.Packets) != 1 || evictRes.Packets[0][39] != 1 {
+		t.Fatalf("evicting oldest open group delivered %d packets, want 1 held packet from group 1", len(evictRes.Packets))
+	}
+}
+
 func BenchmarkRSEncode16x8(b *testing.B) {
 	codec, err := NewCodec(16, 8)
 	if err != nil {

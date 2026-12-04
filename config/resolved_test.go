@@ -650,6 +650,7 @@ func TestSchemaRoundTripAndRuntimeFields(t *testing.T) {
 Name = hg0
 Address = 10.0.0.1/24
 DisablePMTUD = true
+DatagramGSO = true
 IgnoreClientBandwidth = true
 MetricsListenAddress = 127.0.0.1:9090
 PostDown = delete interface %i
@@ -659,6 +660,7 @@ Token = env:ROUND_TRIP_TOKEN
 AllowedIPs = 10.1.0.0/16,2001:db8::/64
 MaxTx = 80 Mbps
 MaxRx = 40 Mbps
+FECWarmup = true
 `
 	t.Setenv("ROUND_TRIP_TOKEN", strongToken(5))
 	cfg, err := Load([]byte(data))
@@ -682,11 +684,11 @@ MaxRx = 40 Mbps
 		t.Fatal("round trip changed normalized configuration", err)
 	}
 	transport := resolved.Transport()
-	if !transport.IgnoreClientBandwidth() || !transport.DisablePMTUD() || transport.MetricsListenAddress() != "127.0.0.1:9090" {
+	if !transport.IgnoreClientBandwidth() || !transport.DisablePMTUD() || !transport.DatagramGSO() || transport.MetricsListenAddress() != "127.0.0.1:9090" {
 		t.Fatalf("unexpected transport: %+v", transport)
 	}
 	peer := resolved.Peers()[0]
-	if peer.PersistentKeepalive() != 0 || peer.ServerName() != "server.example" || peer.MaxTx() != 10_000_000 || peer.MaxRx() != 5_000_000 {
+	if peer.PersistentKeepalive() != 0 || peer.ServerName() != "server.example" || peer.MaxTx() != 10_000_000 || peer.MaxRx() != 5_000_000 || !peer.FECWarmup() {
 		t.Fatalf("unexpected peer: %+v", peer)
 	}
 	changes := cloneConfig(roundTrip)
@@ -977,6 +979,87 @@ func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInterfaceSalamanderNoneAndCommentedCABundle(t *testing.T) {
+	// [Interface] Salamander = none disables obfuscation instead of using literal "none" as a PSK.
+	raw := fmt.Sprintf("[Interface]\nName = hg0\nSalamander = none\n[Peer]\nEndpoint = server.example:443\nToken = %s\nAllowedIPs = 10.0.0.0/24\n", strongToken(3))
+	resolved, err := LoadAndResolve([]byte(raw), ResolveOptions{})
+	if err != nil {
+		t.Fatalf("LoadAndResolve(Salamander = none) error = %v", err)
+	}
+	if len(resolved.Interface().Salamander()) != 0 || len(resolved.Peers()[0].Salamander()) != 0 {
+		t.Fatalf("Salamander = none produced non-empty key: iface=%x peer=%x", resolved.Interface().Salamander(), resolved.Peers()[0].Salamander())
+	}
+
+	// Commented CA bundle + legacy self-signed X.509v1 root anchor.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Tmpl := &x509.Certificate{
+		Version:      1,
+		SerialNumber: big.NewInt(99),
+		Subject:      pkix.Name{CommonName: "legacy-v1-root"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+	v1DER, err := x509.CreateCertificate(rand.Reader, v1Tmpl, v1Tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(t.TempDir(), "commented-ca.pem")
+	var bundle bytes.Buffer
+	bundle.WriteString("# Enterprise Root Bundle\nSubject: CN=legacy-v1-root\n")
+	bundle.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: v1DER}))
+	bundle.WriteString("\n# Trailing note\n")
+	writeFile(t, bundlePath, bundle.Bytes())
+
+	caRaw := fmt.Sprintf("[Interface]\nName = hg0\n[Peer]\nEndpoint = server.example:443\nCAFile = %s\nToken = %s\nAllowedIPs = 10.0.0.0/24\n", bundlePath, strongToken(9))
+	if _, err := LoadAndResolve([]byte(caRaw), ResolveOptions{}); err != nil {
+		t.Fatalf("commented X.509v1 CA bundle rejected: %v", err)
+	}
+}
+
+func BenchmarkTLSCertificateGetter(b *testing.B) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "bench.example"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		b.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dir := b.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600)
+	raw := fmt.Sprintf("[Interface]\nName = hg0\nListenAddress = :443\nTLSCert = %s\nTLSKey = %s\n[Peer]\nToken = %s\nAllowedIPs = 10.0.0.0/24\n", certPath, keyPath, strongToken(1))
+	resolved, err := LoadAndResolve([]byte(raw), ResolveOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	iface := resolved.Interface()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = iface.ServerTLSConfig()
 	}
 }
 

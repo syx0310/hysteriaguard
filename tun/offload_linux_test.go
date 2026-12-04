@@ -7,6 +7,7 @@ package tun
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -690,5 +691,235 @@ func Test_handleGRO_invalidItemCsumClearsVirtioNetHdr(t *testing.T) {
 		if b != 0 {
 			t.Fatalf("pkts[0] virtioNetHdr[%d] = 0x%x, want 0", i, b)
 		}
+	}
+}
+
+func TestGSOSplitIPv6ExtensionHeaderSingleSlotAndBounds(t *testing.T) {
+	t.Run("ipv6 extension header preserves payload length", func(t *testing.T) {
+		const extLen = 8
+		const payloadLen = 100
+		const gsoSize = 50
+		udp := make([]byte, udphLen+payloadLen)
+		binary.BigEndian.PutUint16(udp[0:2], ip6PortA.Port())
+		binary.BigEndian.PutUint16(udp[2:4], ip6PortB.Port())
+		binary.BigEndian.PutUint16(udp[4:6], uint16(len(udp)))
+		for i := range payloadLen {
+			udp[udphLen+i] = byte(i + 1)
+		}
+		pkt := make([]byte, offset+40+extLen+len(udp))
+		ip := pkt[offset:]
+		ip[0] = 0x60
+		binary.BigEndian.PutUint16(ip[4:6], uint16(extLen+len(udp)))
+		ip[6] = 60 // Destination Options header
+		ip[7] = 64
+		copy(ip[8:24], ip6PortA.Addr().AsSlice())
+		copy(ip[24:40], ip6PortB.Addr().AsSlice())
+		ip[40] = unix.IPPROTO_UDP
+		ip[41] = 0 // 8-byte extension header
+		copy(ip[48:], udp)
+
+		hdr := virtioNetHdr{
+			flags:      unix.VIRTIO_NET_HDR_F_NEEDS_CSUM,
+			gsoType:    unix.VIRTIO_NET_HDR_GSO_UDP_L4,
+			gsoSize:    gsoSize,
+			hdrLen:     40 + extLen + udphLen,
+			csumStart:  40 + extLen,
+			csumOffset: 6,
+		}
+		hdr.encode(pkt)
+
+		out := [][]byte{make([]byte, 2048), make([]byte, 2048)}
+		sizes := make([]int, 2)
+		n, err := handleVirtioRead(pkt, out, sizes, offset)
+		if err != nil {
+			t.Fatalf("handleVirtioRead: %v", err)
+		}
+		if n != 2 {
+			t.Fatalf("got %d segments, want 2", n)
+		}
+		for segIdx := range 2 {
+			seg := out[segIdx][offset : offset+sizes[segIdx]]
+			wantTotal := 40 + extLen + udphLen + gsoSize
+			if len(seg) != wantTotal {
+				t.Fatalf("segment %d len = %d, want %d", segIdx, len(seg), wantTotal)
+			}
+			gotPayloadLen := int(binary.BigEndian.Uint16(seg[4:6]))
+			if gotPayloadLen != wantTotal-40 {
+				t.Fatalf("segment %d IPv6 Payload Length = %d, want %d", segIdx, gotPayloadLen, wantTotal-40)
+			}
+			if !checksumValid(seg, 40+extLen, unix.IPPROTO_UDP, true) {
+				t.Fatalf("segment %d UDP checksum invalid", segIdx)
+			}
+		}
+	})
+
+	t.Run("single output slot returns populated count with ErrTooManySegments", func(t *testing.T) {
+		pkt := udpPacket(ip4PortA, ip4PortB, 156)
+		hdr := virtioNetHdr{
+			flags:      unix.VIRTIO_NET_HDR_F_NEEDS_CSUM,
+			gsoType:    unix.VIRTIO_NET_HDR_GSO_UDP_L4,
+			gsoSize:    78,
+			hdrLen:     28,
+			csumStart:  20,
+			csumOffset: 6,
+		}
+		hdr.encode(pkt)
+		out := [][]byte{make([]byte, 2048)}
+		sizes := make([]int, 1)
+		n, err := handleVirtioRead(pkt, out, sizes, offset)
+		if !errors.Is(err, ErrTooManySegments) {
+			t.Fatalf("err = %v, want ErrTooManySegments", err)
+		}
+		if n != 1 || sizes[0] != 28+78 {
+			t.Fatalf("got n=%d size=%d, want n=1 size=106", n, sizes[0])
+		}
+	})
+
+	t.Run("malformed and oversized virtio inputs return ErrPacketDrop without panic", func(t *testing.T) {
+		pkt := udpPacket(ip4PortA, ip4PortB, 200)
+		hdr := virtioNetHdr{
+			flags:      unix.VIRTIO_NET_HDR_F_NEEDS_CSUM,
+			gsoType:    unix.VIRTIO_NET_HDR_GSO_UDP_L4,
+			gsoSize:    100,
+			hdrLen:     28,
+			csumStart:  20,
+			csumOffset: 6,
+		}
+		hdr.encode(pkt)
+		smallOut := [][]byte{make([]byte, offset+100), make([]byte, offset+100)}
+		sizes := make([]int, 2)
+		if _, err := handleVirtioRead(pkt, smallOut, sizes, offset); !errors.Is(err, ErrPacketDrop) {
+			t.Fatalf("oversized segment err = %v, want ErrPacketDrop", err)
+		}
+
+		var emptyGSO [virtioNetHdrLen]byte
+		emptyHdr := virtioNetHdr{gsoType: unix.VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 100}
+		emptyHdr.encode(emptyGSO[:])
+		if _, err := handleVirtioRead(emptyGSO[:], smallOut, sizes, offset); !errors.Is(err, ErrPacketDrop) {
+			t.Fatalf("empty GSO err = %v, want ErrPacketDrop", err)
+		}
+
+		csumPkt := udpPacket(ip4PortA, ip4PortB, 32)
+		csumHdr := virtioNetHdr{
+			flags:      unix.VIRTIO_NET_HDR_F_NEEDS_CSUM,
+			gsoType:    unix.VIRTIO_NET_HDR_GSO_NONE,
+			csumStart:  65530,
+			csumOffset: 10, // wraps uint16 to 4 if unchecked
+		}
+		csumHdr.encode(csumPkt)
+		if _, err := handleVirtioRead(csumPkt, [][]byte{make([]byte, 2048)}, make([]int, 1), offset); !errors.Is(err, ErrPacketDrop) {
+			t.Fatalf("wrapped gsoNoneChecksum err = %v, want ErrPacketDrop", err)
+		}
+	})
+}
+
+func BenchmarkHandleGROWideCapBatch16(b *testing.B) {
+	const batch = 16
+	templates := make([][]byte, batch)
+	for i := range batch {
+		templates[i] = tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 1380, uint32(1+i*1380))
+	}
+	bufs := make([][]byte, batch)
+	backing := make([][]byte, batch)
+	for i := range batch {
+		backing[i] = make([]byte, 65535)
+	}
+	tcpTable := newTCPGROTable()
+	udpTable := newUDPGROTable()
+	toWrite := make([]int, 0, batch)
+	b.SetBytes(batch * 1420)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range batch {
+			n := copy(backing[j], templates[j])
+			bufs[j] = backing[j][:n]
+		}
+		toWrite = toWrite[:0]
+		_ = handleGRO(bufs, offset, tcpTable, udpTable, true, &toWrite)
+		tcpTable.reset()
+		udpTable.reset()
+	}
+}
+
+func BenchmarkHandleGROTightCapBatch16(b *testing.B) {
+	const batch = 16
+	const headroom = 16
+	templates := make([][]byte, batch)
+	for i := range batch {
+		raw := tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 1380, uint32(1+i*1380))[offset:]
+		pkt := make([]byte, headroom+len(raw))
+		copy(pkt[headroom:], raw)
+		templates[i] = pkt
+	}
+	bufs := make([][]byte, batch)
+	backing := make([][]byte, batch)
+	for i := range batch {
+		// Exact PacketPool capacity: headroom (16) + MTU (1420) = 1436 bytes.
+		backing[i] = make([]byte, headroom+1420)
+	}
+	tcpTable := newTCPGROTable()
+	udpTable := newUDPGROTable()
+	toWrite := make([]int, 0, batch)
+	b.SetBytes(batch * 1420)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var totalWrites int
+	for i := 0; i < b.N; i++ {
+		for j := range batch {
+			n := copy(backing[j], templates[j])
+			bufs[j] = backing[j][:n]
+		}
+		toWrite = toWrite[:0]
+		_ = handleGRO(bufs, headroom, tcpTable, udpTable, true, &toWrite)
+		totalWrites += len(toWrite)
+		tcpTable.reset()
+		udpTable.reset()
+	}
+	b.ReportMetric(float64(totalWrites)/float64(b.N), "writes/batch")
+}
+
+func TestHandleGROCoalescesFullMTUTightBuffers(t *testing.T) {
+	const headroom = 16
+	makeTight := func(raw []byte) []byte {
+		ip := raw[offset:]
+		tight := make([]byte, headroom+len(ip)) // exact len == cap == headroom + 1420
+		copy(tight[headroom:], ip)
+		return tight
+	}
+
+	// Two 1420B UDP packets (20B IPv4 + 8B UDP + 1392B payload) in exact-capacity buffers.
+	u0 := makeTight(udpPacket(ip4PortA, ip4PortB, 1392))
+	u1 := makeTight(udpPacket(ip4PortA, ip4PortB, 1392))
+	udpBufs := [][]byte{u0, u1}
+	var toWrite []int
+	tcpTable := newTCPGROTable()
+	udpTable := newUDPGROTable()
+	if err := handleGRO(udpBufs, headroom, tcpTable, udpTable, true, &toWrite); err != nil {
+		t.Fatalf("handleGRO(UDP 1420B tight) error = %v", err)
+	}
+	if len(toWrite) != 1 || toWrite[0] != 0 {
+		t.Fatalf("UDP 1420B tight toWrite = %v, want [0] (1 TUN write instead of 2)", toWrite)
+	}
+	// Round-trip coalesced GSO super-packet back through handleVirtioRead.
+	splitOut := [][]byte{make([]byte, 2048), make([]byte, 2048)}
+	sizes := make([]int, 2)
+	n, err := handleVirtioRead(udpBufs[0][headroom-virtioNetHdrLen:], splitOut, sizes, offset)
+	if err != nil || n != 2 || sizes[0] != 1420 || sizes[1] != 1420 {
+		t.Fatalf("round-trip GSO split = (n=%d, sizes=%v, err=%v), want 2x1420", n, sizes, err)
+	}
+
+	// Two 1420B TCP packets (20B IPv4 + 20B TCP + 1380B payload) in exact-capacity buffers.
+	t0 := makeTight(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK, 1380, 1))
+	t1 := makeTight(tcpPacket(ip4PortA, ip4PortB, tcpFlagACK|tcpFlagPSH, 1380, 1381))
+	tcpBufs := [][]byte{t0, t1}
+	toWrite = toWrite[:0]
+	tcpTable.reset()
+	udpTable.reset()
+	if err := handleGRO(tcpBufs, headroom, tcpTable, udpTable, true, &toWrite); err != nil {
+		t.Fatalf("handleGRO(TCP 1420B tight) error = %v", err)
+	}
+	if len(toWrite) != 1 || toWrite[0] != 0 {
+		t.Fatalf("TCP 1420B tight toWrite = %v, want [0] (1 TUN write instead of 2)", toWrite)
 	}
 }

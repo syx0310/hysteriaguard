@@ -157,12 +157,13 @@ type Event struct {
 	// Generation is non-zero for peer-scoped events. Every SessionUp for the
 	// same PeerID must strictly increase it for the lifetime of a Manager,
 	// including across Start/Stop runs and RemovePeer/AddPeer cycles.
-	Generation uint64
-	Type       EventType
-	Packet     *Packet
-	Packets    []*Packet
-	InnerMTU   int
-	Err        error
+	Generation     uint64
+	Type           EventType
+	Packet         *Packet
+	Packets        []*Packet
+	InnerMTU       int
+	TargetInnerMTU int
+	Err            error
 }
 
 // ReleaseDeferred releases all packet ownership carried by an event without

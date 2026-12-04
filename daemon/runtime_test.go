@@ -19,6 +19,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -867,7 +869,7 @@ func TestRuntimePostUpPTBAndL3Passthrough(t *testing.T) {
 	}
 	ipv4 := func(src, dst string, size int) []byte {
 		p := make([]byte, size)
-		p[0], p[8], p[9] = 0x45, 64, 17
+		p[0], p[6], p[8], p[9] = 0x45, 0x40, 64, 17
 		binary.BigEndian.PutUint16(p[2:4], uint16(len(p)))
 		copy(p[12:16], netip.MustParseAddr(src).AsSlice())
 		copy(p[16:20], netip.MustParseAddr(dst).AsSlice())
@@ -903,5 +905,151 @@ func TestRuntimePostUpPTBAndL3Passthrough(t *testing.T) {
 		if got := receive(); !bytes.Equal(got, p) {
 			t.Fatalf("passthrough packet %x, want %x", got, p)
 		}
+	}
+}
+
+func TestRuntimeReloadRollbackHandlesPeerPrefixSwapOnRealRawDevice(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hg0.conf")
+	name := "hg0"
+	switch runtime.GOOS {
+	case "darwin":
+		name = "utun"
+	case "openbsd":
+		name = "tun"
+	}
+	writeConf := func(peerAAllowed, peerBAllowed string) {
+		t.Helper()
+		conf := fmt.Sprintf(`[Interface]
+Name = %s
+Address = 10.70.0.1/24
+MTU = 1420
+Table = off
+
+[Peer]
+Endpoint = 127.0.0.1:4433
+Token = peer-alpha-token
+AllowedIPs = %s
+
+[Peer]
+Endpoint = 127.0.0.1:4434
+Token = peer-bravo-token
+AllowedIPs = %s
+`, name, peerAAllowed, peerBAllowed)
+		if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeConf("10.70.0.2/32", "10.70.0.3/32")
+	var startFails atomic.Bool
+	channel := tuntest.NewChannelTUN()
+	var managers []*failingStartRuntimeManager
+	builder := Builder{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Dependencies: Dependencies{
+			NewManager: func(resolved *config.ResolvedConfig, _ hysteria.Options) (RuntimeManager, error) {
+				m := &failingStartRuntimeManager{
+					fakeRuntimeManager: newFakeRuntimeManager(resolved),
+					failStart:          &startFails,
+				}
+				managers = append(managers, m)
+				return m, nil
+			},
+			CreateTUN:          func(string, int) (tun.Device, error) { return channel.TUN(), nil },
+			ConfigureInterface: func(context.Context, string, []netip.Prefix, int) error { return nil },
+			RouteManager:       noopRouteManager{},
+		},
+	}
+
+	rt, err := builder.Start(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+
+	// Swap AllowedIPs between the two surviving peers and inject a failure in Up().
+	writeConf("10.70.0.3/32", "10.70.0.2/32")
+	startFails.Store(true)
+	err = rt.Reload(t.Context())
+	if err == nil || fatalReloadFailure(err) {
+		t.Fatalf("Reload after prefix swap failed fatally: %v", err)
+	}
+
+	// Verify old routing was cleanly restored without ErrRawRouteConflict.
+	writeConf("10.70.0.3/32", "10.70.0.2/32")
+	if err := rt.Reload(t.Context()); err != nil {
+		t.Fatalf("subsequent clean Reload failed: %v", err)
+	}
+}
+
+type failingStartRuntimeManager struct {
+	*fakeRuntimeManager
+	failStart *atomic.Bool
+	closeOnce sync.Once
+}
+
+func (m *failingStartRuntimeManager) Start(context.Context, transport.DeviceConfig) error {
+	if m.failStart != nil && m.failStart.CompareAndSwap(true, false) {
+		return errors.New("simulated transport listener bind failure")
+	}
+	return nil
+}
+
+func (m *failingStartRuntimeManager) Close() error {
+	m.closeOnce.Do(func() { close(m.events) })
+	return m.fakeRuntimeManager.Close()
+}
+
+func TestRuntimeReloadPrechecksImmutableInterfaceFieldsBeforeDown(t *testing.T) {
+	for _, field := range []string{"MTU", "Address", "Name"} {
+		t.Run(field, func(t *testing.T) {
+			f := newHookFixture(t)
+			f.setRoutes(t, "off", "10.0.0.0/8")
+			r, err := f.builder.Start(t.Context(), f.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = r.Close() })
+			f.raw.calls = nil
+
+			rawBytes, err := os.ReadFile(f.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(rawBytes)
+			switch field {
+			case "MTU":
+				text = strings.Replace(text, "MTU = 1420", "MTU = 1380", 1)
+			case "Address":
+				text = strings.Replace(text, "[Interface]", "[Interface]\nAddress = 10.99.0.1/24", 1)
+			case "Name":
+				nextName := f.name + "1"
+				text = strings.Replace(text, "Name = "+f.name, "Name = "+nextName, 1)
+			}
+			if err := os.WriteFile(f.path, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Reload(t.Context()); !errors.Is(err, hysteria.ErrIncompatibleReload) {
+				t.Fatalf("Reload(%s) = %v, want ErrIncompatibleReload", field, err)
+			}
+			if f.raw.downCalls != 0 {
+				t.Fatalf("Reload(%s) tore down active device (%d down calls) before rejecting", field, f.raw.downCalls)
+			}
+		})
+	}
+}
+
+func TestExecRunnerCapturesStderrForIPTablesNotFoundHelper(t *testing.T) {
+	if os.Getenv("HG_TEST_STDERR_HELPER") == "1" {
+		_, _ = os.Stderr.WriteString("iptables: Bad rule (does a matching rule exist in that chain?).\n")
+		os.Exit(1)
+	}
+	t.Setenv("HG_TEST_STDERR_HELPER", "1")
+	err := (ExecRunner{}).Run(t.Context(), os.Args[0], "-test.run=^TestExecRunnerCapturesStderrForIPTablesNotFoundHelper$")
+	if err == nil {
+		t.Fatal("expected helper exit error")
+	}
+	if !isIPTablesNotFound(err) {
+		t.Fatalf("isIPTablesNotFound(%v) = false; stderr was lost by ExecRunner.Run", err)
 	}
 }

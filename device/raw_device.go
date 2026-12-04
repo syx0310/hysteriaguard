@@ -12,12 +12,15 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/syx0310/hysteriaguard/transport"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/icmp"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/ipv4frag"
 	"github.com/syx0310/hysteriaguard/tun"
 )
 
@@ -50,7 +53,18 @@ type RawDeviceConfig struct {
 	ICMPLimiter        icmp.LimiterConfig
 }
 
-type rawLocalAddrs struct{ ipv4, ipv6 netip.Addr }
+type rawLocalAddrs struct {
+	ipv4, ipv6 netip.Addr
+	all        []netip.Addr
+}
+
+type peerICMPMetricRecorder interface {
+	RecordPeerICMPPacketTooBig(transport.PeerID)
+}
+
+type peerIPv4FragmentMetricRecorder interface {
+	RecordPeerIPv4TxFragments(transport.PeerID, int)
+}
 
 type RawPeerConfig struct {
 	// RequireSourceRoute checks inbound source ownership in the outbound routing table.
@@ -70,6 +84,11 @@ const (
 	rawDeviceUp
 	rawDeviceClosed
 )
+
+type rawClimbTarget struct {
+	mtu       int
+	untilNano int64
+}
 
 type rawPeerCatalogEntry struct {
 	incarnation uint64
@@ -105,7 +124,7 @@ func (b *rawOutboundPacketBatch) send(peerID transport.PeerID, identity transpor
 	if b.sender == nil {
 		return
 	}
-	if len(b.packets) != 0 && (b.peerID != peerID || b.identity != identity) {
+	if len(b.packets) != 0 && (b.peerID != peerID || b.identity != identity || (cap(b.packets) > 0 && len(b.packets) >= cap(b.packets))) {
 		b.flush()
 	}
 	if len(b.packets) == 0 {
@@ -155,6 +174,7 @@ type RawDevice struct {
 	generations            map[transport.PeerID]uint64
 	activeIncarnations     map[transport.PeerID]uint64
 	innerMTUs              map[transport.PeerID]int
+	climbTargets           map[transport.PeerID]rawClimbTarget
 	nextPeerIncarnation    atomic.Uint64
 	incarnationExhausted   bool
 	nextRunGeneration      atomic.Uint64
@@ -212,7 +232,7 @@ func newRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 	if err != nil {
 		return nil, err
 	}
-	localIPv4, localIPv6, err := rawLocalAddresses(config.InterfaceAddresses)
+	localAddrs, err := buildRawLocalAddrs(config.InterfaceAddresses)
 	if err != nil {
 		return nil, err
 	}
@@ -244,11 +264,12 @@ func newRawDevice(tunDevice tun.Device, manager transport.Manager, logger *Logge
 		generations:        make(map[transport.PeerID]uint64),
 		activeIncarnations: make(map[transport.PeerID]uint64),
 		innerMTUs:          make(map[transport.PeerID]int),
+		climbTargets:       make(map[transport.PeerID]rawClimbTarget),
 		ctx:                ctx,
 		cancel:             cancel,
 		closed:             make(chan struct{}),
 	}
-	device.localAddrs.Store(&rawLocalAddrs{localIPv4, localIPv6})
+	device.localAddrs.Store(localAddrs)
 	device.state.permitLinkUp = !config.ManagedStart
 	device.callbackCond = sync.NewCond(&device.callbackMu)
 	device.state.value.Store(uint32(rawDeviceDown))
@@ -394,30 +415,49 @@ func (d *RawDevice) takeCloseCallbacks() transport.PacketReleaseCallbacks {
 	return callbacks
 }
 
-// SetLocalAddresses atomically replaces the source addresses for synthetic ICMP.
+// SetLocalAddresses atomically replaces the source addresses for synthetic ICMP
+// and inbound local-interface source spoofing checks.
 func (d *RawDevice) SetLocalAddresses(prefixes []netip.Prefix) error {
-	ipv4, ipv6, err := rawLocalAddresses(prefixes)
+	localAddrs, err := buildRawLocalAddrs(prefixes)
 	if err != nil {
 		return err
 	}
-	d.localAddrs.Store(&rawLocalAddrs{ipv4, ipv6})
+	d.localAddrs.Store(localAddrs)
 	return nil
 }
 
-func rawLocalAddresses(prefixes []netip.Prefix) (netip.Addr, netip.Addr, error) {
+func buildRawLocalAddrs(prefixes []netip.Prefix) (*rawLocalAddrs, error) {
 	var ipv4, ipv6 netip.Addr
+	all := make([]netip.Addr, 0, len(prefixes))
 	for _, prefix := range prefixes {
 		if !prefix.IsValid() || prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() || !connectip.IsValidUnicastSource(prefix.Addr()) {
-			return netip.Addr{}, netip.Addr{}, fmt.Errorf("invalid raw interface address %s", prefix)
+			return nil, fmt.Errorf("invalid raw interface address %s", prefix)
 		}
-		if prefix.Addr().Is4() && !ipv4.IsValid() {
-			ipv4 = prefix.Addr()
+		addr := prefix.Addr()
+		if !slices.Contains(all, addr) {
+			all = append(all, addr)
 		}
-		if prefix.Addr().Is6() && !ipv6.IsValid() {
-			ipv6 = prefix.Addr()
+		if addr.Is4() && !ipv4.IsValid() {
+			ipv4 = addr
+		}
+		if addr.Is6() && !ipv6.IsValid() {
+			ipv6 = addr
 		}
 	}
-	return ipv4, ipv6, nil
+	return &rawLocalAddrs{ipv4: ipv4, ipv6: ipv6, all: all}, nil
+}
+
+func rawLocalAddresses(prefixes []netip.Prefix) (netip.Addr, netip.Addr, error) {
+	local, err := buildRawLocalAddrs(prefixes)
+	if err != nil {
+		return netip.Addr{}, netip.Addr{}, err
+	}
+	return local.ipv4, local.ipv6, nil
+}
+
+func (d *RawDevice) isLocalInterfaceAddress(addr netip.Addr) bool {
+	local := d.localAddrs.Load()
+	return local != nil && slices.Contains(local.all, addr)
 }
 
 // BatchSize is deliberately a TUN-only capability. Raw packets never pass
@@ -643,6 +683,7 @@ func (d *RawDevice) RemovePeer(id transport.PeerID) error {
 	delete(d.generations, id)
 	delete(d.activeIncarnations, id)
 	delete(d.innerMTUs, id)
+	delete(d.climbTargets, id)
 	d.generationMu.Unlock()
 	d.writeGate.Unlock()
 	d.catalogMu.Unlock()
@@ -835,12 +876,27 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 				appendPacketRelease(&callbacks, packet)
 				continue
 			}
+			if _, err := connectip.ParseIPPacket(packet.Bytes(), connectip.IPParseLimits{
+				MaxPacketBytes:      d.config.MaxInnerPacketSize,
+				MaxExtensionHeaders: 16,
+			}); err != nil {
+				appendPacketRelease(&callbacks, packet)
+				continue
+			}
+			packet.SetValidatedIP(true)
 			snapshot, ok := d.captureOutbound(destination, nil)
 			if !ok {
 				appendPacketRelease(&callbacks, packet)
 				continue
 			}
 			if snapshot.innerMTU > 0 && packet.Len() > snapshot.innerMTU {
+				if ipv4frag.CanFragment(packet.Bytes(), snapshot.innerMTU) {
+					if fragCallbacks, ok := d.sendFragmentedOutbound(snapshot.peerID, snapshot.identity, snapshot.innerMTU, packet.Bytes(), &outbound); ok {
+						callbacks.Append(fragCallbacks)
+						appendPacketRelease(&callbacks, packet)
+						continue
+					}
+				}
 				callbacks.Append(d.handleOutboundPacketTooLarge(
 					snapshot.peerID,
 					snapshot.identity.RunGeneration,
@@ -862,7 +918,7 @@ func (d *RawDevice) readTUN(worker *rawWorker) {
 			return
 		}
 		if readErr != nil {
-			if errors.Is(readErr, tun.ErrTooManySegments) {
+			if errors.Is(readErr, tun.ErrTooManySegments) || errors.Is(readErr, tun.ErrPacketDrop) {
 				continue
 			}
 			if !d.isClosing() && !errors.Is(readErr, os.ErrClosed) {
@@ -967,8 +1023,17 @@ func (d *RawDevice) acceptSessionUp(event transport.Event) {
 		d.activeIncarnations[event.PeerID] = event.Incarnation
 		if validInnerMTU(event.InnerMTU, d.config.MaxInnerPacketSize) {
 			d.innerMTUs[event.PeerID] = event.InnerMTU
+			if event.TargetInnerMTU > event.InnerMTU && validInnerMTU(event.TargetInnerMTU, d.config.MaxInnerPacketSize) {
+				d.climbTargets[event.PeerID] = rawClimbTarget{
+					mtu:       event.TargetInnerMTU,
+					untilNano: d.clockNow().Add(650 * time.Millisecond).UnixNano(),
+				}
+			} else {
+				delete(d.climbTargets, event.PeerID)
+			}
 		} else {
 			delete(d.innerMTUs, event.PeerID)
+			delete(d.climbTargets, event.PeerID)
 		}
 		d.generationMu.Unlock()
 	}
@@ -995,6 +1060,7 @@ func (d *RawDevice) acceptSessionDown(event transport.Event) {
 		delete(d.generations, event.PeerID)
 		delete(d.activeIncarnations, event.PeerID)
 		delete(d.innerMTUs, event.PeerID)
+		delete(d.climbTargets, event.PeerID)
 	}
 	d.generationMu.Unlock()
 	d.writeGate.Unlock()
@@ -1017,7 +1083,13 @@ func (d *RawDevice) updatePathMTU(event transport.Event) {
 	}
 	d.generationMu.Lock()
 	if d.activeIncarnations[event.PeerID] == event.Incarnation && event.Incarnation != 0 && d.generations[event.PeerID] == event.Generation && event.Generation != 0 {
+		prev := d.innerMTUs[event.PeerID]
 		d.innerMTUs[event.PeerID] = event.InnerMTU
+		if climb, hasClimb := d.climbTargets[event.PeerID]; hasClimb {
+			if event.InnerMTU >= climb.mtu || event.InnerMTU < prev || event.Type == transport.EventOutboundPacketTooLarge {
+				delete(d.climbTargets, event.PeerID)
+			}
+		}
 	}
 	d.generationMu.Unlock()
 }
@@ -1044,6 +1116,16 @@ func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGenerat
 	if len(bytes) == 0 {
 		return callbacks
 	}
+	if ipv4frag.CanFragment(bytes, innerMTU) {
+		identity := transport.SendIdentity{
+			RunGeneration: runGeneration,
+			Incarnation:   incarnation,
+		}
+		if fragCallbacks, sent := d.sendFragmentedOutbound(id, identity, innerMTU, bytes, nil); sent {
+			callbacks.Append(fragCallbacks)
+			return callbacks
+		}
+	}
 	local := d.localAddrs.Load()
 	localSource := local.ipv6
 	if bytes[0]>>4 == 4 {
@@ -1068,8 +1150,59 @@ func (d *RawDevice) handleOutboundPacketTooLarge(id transport.PeerID, runGenerat
 		packet:        control,
 	})
 	d.metrics.observeInboundQueue(mutation)
+	if mutation.AcceptedPackets > 0 {
+		if recorder, ok := d.transport.(peerICMPMetricRecorder); ok {
+			recorder.RecordPeerICMPPacketTooBig(id)
+		}
+	}
 	callbacks.Append(queueCallbacks)
 	return callbacks
+}
+
+func (d *RawDevice) sendFragmentedOutbound(
+	id transport.PeerID,
+	identity transport.SendIdentity,
+	innerMTU int,
+	ipPacket []byte,
+	outbound *rawOutboundPacketBatch,
+) (callbacks transport.PacketReleaseCallbacks, ok bool) {
+	frags, err := ipv4frag.Fragment(ipPacket, innerMTU)
+	if err != nil || len(frags) == 0 {
+		return callbacks, false
+	}
+	useRightSized := d.pool == nil || d.pool.MaxPacketSize() > 2*innerMTU
+	pooled := make([]*transport.Packet, 0, len(frags))
+	for _, f := range frags {
+		var pkt *transport.Packet
+		if useRightSized {
+			pkt = transport.NewPacketCopy(f)
+		} else {
+			var copyErr error
+			pkt, copyErr = d.pool.Copy(f)
+			if copyErr != nil {
+				for _, p := range pooled {
+					appendPacketRelease(&callbacks, p)
+				}
+				return callbacks, false
+			}
+		}
+		pooled = append(pooled, pkt)
+	}
+	if outbound != nil && outbound.sender != nil {
+		for _, pkt := range pooled {
+			outbound.send(id, identity, pkt)
+		}
+	} else if batchSender, hasBatch := d.transport.(transport.BatchSender); hasBatch {
+		batchSender.SendBatch(id, identity, pooled)
+	} else {
+		for _, pkt := range pooled {
+			d.transport.Send(id, identity, pkt)
+		}
+	}
+	if rec, hasRec := d.transport.(peerIPv4FragmentMetricRecorder); hasRec {
+		rec.RecordPeerIPv4TxFragments(id, len(pooled))
+	}
+	return callbacks, true
 }
 
 func (d *RawDevice) acceptTransportPacket(event transport.Event) (callbacks transport.PacketReleaseCallbacks) {
@@ -1115,7 +1248,7 @@ func (d *RawDevice) acceptTransportPackets(event transport.Event, packets []*tra
 			MaxPacketBytes:      d.config.MaxInnerPacketSize,
 			MaxExtensionHeaders: 16,
 		})
-		if err != nil || !d.policies.permitsPacket(event.PeerID, info) {
+		if err != nil || d.isLocalInterfaceAddress(info.Source) || !d.policies.permitsPacket(event.PeerID, info) {
 			appendPacketRelease(&callbacks, packet)
 			continue
 		}
@@ -1163,12 +1296,23 @@ func (d *RawDevice) generationActive(id transport.PeerID, generation uint64) boo
 	return active
 }
 
+func (d *RawDevice) clockNow() time.Time {
+	if d.config.ICMPLimiter.Clock != nil {
+		return d.config.ICMPLimiter.Clock()
+	}
+	return time.Now()
+}
+
 func (d *RawDevice) activeSession(id transport.PeerID) (uint64, uint64, int) {
 	d.generationMu.RLock()
 	generation := d.generations[id]
 	incarnation := d.activeIncarnations[id]
 	innerMTU := d.innerMTUs[id]
+	climb, hasClimb := d.climbTargets[id]
 	d.generationMu.RUnlock()
+	if hasClimb && climb.mtu > innerMTU && d.clockNow().UnixNano() < climb.untilNano {
+		innerMTU = climb.mtu
+	}
 	return generation, incarnation, innerMTU
 }
 
@@ -1179,6 +1323,7 @@ func (d *RawDevice) clearGenerationsLocked() {
 	clear(d.generations)
 	clear(d.activeIncarnations)
 	clear(d.innerMTUs)
+	clear(d.climbTargets)
 	d.generationMu.Unlock()
 }
 

@@ -156,8 +156,8 @@ func driveRound(sender *bbrSender, base monotime.Time, packetNumber *congestion.
 		sentAt := base.Add(time.Duration(i) * spacing)
 		pn := *packetNumber
 		(*packetNumber)++
-		sender.OnPacketSent(sentAt, inFlight, pn, size, true)
 		inFlight += size
+		sender.OnPacketSent(sentAt, inFlight, pn, size, true)
 		if loseLast && i == packetCount-1 {
 			lost = append(lost, congestion.LostPacketInfo{PacketNumber: pn, BytesLost: size})
 		} else {
@@ -179,6 +179,67 @@ func TestBandwidthConversions(t *testing.T) {
 	}
 	if got := timeDeltaFromBytesAndBandwidth(125_000, bandwidth); math.Abs(float64(got-time.Second)) > 0 {
 		t.Fatalf("duration = %v", got)
+	}
+}
+
+func TestBBROnPacketSentUsesPriorInFlightAndInitializesFirstSendBaseline(t *testing.T) {
+	clock := &testClock{now: monotime.Time(time.Second)}
+	sender := NewBbrSender(clock, 1200, ProfileStandard)
+	sender.SetRTTStatsProvider(&testRTTStats{min: 40 * time.Millisecond, latest: 40 * time.Millisecond, smoothed: 40 * time.Millisecond})
+
+	sentAt := clock.now
+	// quic-go increments bytesInFlight before invoking OnPacketSent.
+	sender.OnPacketSent(sentAt, 1200, 1, 1200, true)
+
+	if sender.sampler.lastAckedPacketSentTime != sentAt || sender.sampler.lastAckedPacketAckTime != sentAt {
+		t.Fatalf("first send baseline not initialized: sent=%v ack=%v, want %v",
+			sender.sampler.lastAckedPacketSentTime, sender.sampler.lastAckedPacketAckTime, sentAt)
+	}
+	entry := sender.sampler.connectionStateMap.GetEntry(1)
+	if entry == nil {
+		t.Fatal("missing sent packet state entry for packet 1")
+	}
+	if got := entry.sendTimeState.bytesInFlight; got != 1200 {
+		t.Fatalf("sendTimeState.bytesInFlight = %d, want 1200 (not double-counted)", got)
+	}
+}
+
+func TestBBRMaxAckHeightPreservesRoundAndChooseA0PopsOldCandidates(t *testing.T) {
+	tracker := newMaxAckHeightTracker(10)
+	tracker.reduceExtraAckedOnBandwidthIncrease = true
+	base := monotime.Time(time.Second)
+	bw := BandwidthFromDelta(1000, 10*time.Millisecond) // 100 KB/s
+
+	// Start epoch at round 15, then burst ACK 1 ms later so extraAcked > 0.
+	tracker.Update(bw, false, 15, 10, 1, base, 1200)
+	extra := tracker.Update(bw, false, 15, 10, 2, base.Add(time.Millisecond), 4800)
+	if extra <= 0 {
+		t.Fatalf("expected positive extraAcked at round 15, got %d", extra)
+	}
+	// Trigger reduceExtraAckedOnBandwidthIncrease at round 16, then advance to round 17.
+	tracker.Update(BandwidthFromDelta(1200, 10*time.Millisecond), true, 16, 20, 11, base.Add(40*time.Millisecond), 1200)
+	tracker.Update(BandwidthFromDelta(1200, 10*time.Millisecond), false, 17, 25, 21, base.Add(80*time.Millisecond), 1200)
+	if got := tracker.Get(); got == 0 {
+		t.Fatal("maxAckHeightFilter lost extraAcked entry across rounds (round field was not preserved)")
+	}
+
+	sampler := newBandwidthSampler(10)
+	sampler.EnableOverestimateAvoidance()
+	for i := 1; i <= 5; i++ {
+		sampler.a0Candidates.PushBack(ackPoint{
+			ackTime:         base.Add(time.Duration(i) * time.Millisecond),
+			totalBytesAcked: congestion.ByteCount(i * 1000),
+		})
+	}
+	var chosen ackPoint
+	if !sampler.chooseA0Point(6000, &chosen) {
+		t.Fatal("chooseA0Point returned false")
+	}
+	if chosen.totalBytesAcked != 5000 {
+		t.Fatalf("chosen.totalBytesAcked = %d, want 5000", chosen.totalBytesAcked)
+	}
+	if got := sampler.a0Candidates.Len(); got != 1 {
+		t.Fatalf("a0Candidates.Len() = %d, want 1 after pruning older candidates", got)
 	}
 }
 

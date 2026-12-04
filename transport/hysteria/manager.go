@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"syscall"
 	"time"
 
 	quic "github.com/apernet/quic-go"
@@ -69,14 +70,20 @@ type Options struct {
 	// configured global budget, making the two admission layers independent.
 	PerSourceAuthRate  int
 	PerSourceAuthBurst int
+
+	// Independent default-false experimental switches (Stages 4 & 5).
+	ExperimentalEnableDatagramGSO      bool
+	ExperimentalDatagramGSOMaxSegments int
+	ExperimentalEnableFECWarmup        bool
 }
 
 type runtimeConfig struct {
-	resolved   *config.ResolvedConfig
-	interface_ config.ResolvedInterface
-	transport  config.ResolvedTransport
-	peers      map[transport.PeerID]config.ResolvedPeer
-	masquerade http.Handler
+	resolved         *config.ResolvedConfig
+	interface_       config.ResolvedInterface
+	transport        config.ResolvedTransport
+	peers            map[transport.PeerID]config.ResolvedPeer
+	masquerade       http.Handler
+	masqueradeTarget *url.URL
 }
 
 type sendEpoch struct {
@@ -345,6 +352,17 @@ func NewManager(resolved *config.ResolvedConfig, options Options) (*Manager, err
 	return manager, nil
 }
 
+// ValidateConfig validates resolved and options using the exact rules of
+// NewManager without allocating runtime channels or background goroutines.
+func ValidateConfig(resolved *config.ResolvedConfig, options Options) error {
+	preparedOptions, err := normalizeManagerOptions(options)
+	if err != nil {
+		return err
+	}
+	_, err = prepareRuntimeConfig(resolved, preparedOptions)
+	return err
+}
+
 func normalizeManagerOptions(options Options) (Options, error) {
 	if options.Resolver == nil {
 		options.Resolver = net.DefaultResolver
@@ -436,6 +454,7 @@ func prepareRuntimeConfig(resolved *config.ResolvedConfig, options Options) (*ru
 		}
 	}
 	masquerade := options.Masquerade
+	var masqueradeTarget *url.URL
 	if masquerade == nil {
 		masquerade = http.NotFoundHandler()
 		if targetText := interfaceConfig.MasqueradeURL(); targetText != "" {
@@ -443,15 +462,16 @@ func prepareRuntimeConfig(resolved *config.ResolvedConfig, options Options) (*ru
 			if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
 				return nil, fmt.Errorf("%w: invalid masquerade URL", ErrInvalidManagerConfig)
 			}
-			masquerade = httputil.NewSingleHostReverseProxy(target)
+			masqueradeTarget = target
 		}
 	}
 	return &runtimeConfig{
-		resolved:   clone,
-		interface_: interfaceConfig,
-		transport:  transportConfig,
-		peers:      catalog,
-		masquerade: masquerade,
+		resolved:         clone,
+		interface_:       interfaceConfig,
+		transport:        transportConfig,
+		peers:            catalog,
+		masquerade:       masquerade,
+		masqueradeTarget: masqueradeTarget,
 	}, nil
 }
 
@@ -1290,13 +1310,20 @@ func (m *Manager) recordTXQueueDrops(metrics *PeerMetrics, result transport.Enqu
 	}
 	metrics.txQueueDrops.Add(uint64(result.DroppedPackets))
 	metrics.txQueueDropBytes.Add(uint64(result.DroppedBytes))
+	if result.Reason == transport.QueueDropOldest || result.Reason == transport.QueueDropTail {
+		metrics.txEnqueueOverflowDrops.Add(uint64(result.DroppedPackets))
+	}
 }
 
 func (m *Manager) recordTXBatchQueueDrops(metrics *PeerMetrics, result transport.BatchEnqueueResult) {
 	if metrics == nil {
 		return
 	}
-	droppedPackets := result.Oldest.Packets + result.Tail.Packets + result.PacketTooLarge.Packets + result.Closed.Packets
+	overflowPackets := result.Oldest.Packets + result.Tail.Packets
+	if overflowPackets > 0 {
+		metrics.txEnqueueOverflowDrops.Add(uint64(overflowPackets))
+	}
+	droppedPackets := overflowPackets + result.PacketTooLarge.Packets + result.Closed.Packets
 	if droppedPackets == 0 {
 		return
 	}
@@ -1478,6 +1505,81 @@ func (m *Manager) nextGeneration() (uint64, error) {
 	}
 	m.lastSessionGeneration++
 	return m.lastSessionGeneration, nil
+}
+
+func (m *Manager) newMasqueradeHandler(spec *runtimeConfig) (http.Handler, func()) {
+	if spec == nil {
+		return http.NotFoundHandler(), nil
+	}
+	if spec.masqueradeTarget == nil {
+		return spec.masquerade, nil
+	}
+	target := *spec.masqueradeTarget
+	bindInterface := spec.interface_.BindInterface()
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	var httpTransport *http.Transport
+	if ok {
+		httpTransport = baseTransport.Clone()
+	} else {
+		httpTransport = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
+	httpTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mark := m.currentSocketMark()
+		dialer := net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		if mark != 0 || bindInterface != "" {
+			dialer.Control = func(_, _ string, raw syscall.RawConn) error {
+				return applyStreamSocketOptions(raw, socketSettings{
+					mark:          mark,
+					bindInterface: bindInterface,
+				})
+			}
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(&target)
+		},
+		Transport: httpTransport,
+	}
+	return proxy, httpTransport.CloseIdleConnections
+}
+
+// RecordPeerICMPPacketTooBig increments the per-peer synthetic ICMP PTB counter
+// when RawDevice emits a Packet Too Big / Fragmentation Needed response.
+func (m *Manager) RecordPeerICMPPacketTooBig(id transport.PeerID) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	peer := m.peers[id]
+	m.mu.Unlock()
+	if peer != nil && peer.metrics != nil {
+		peer.metrics.icmpPacketTooBig.Add(1)
+	}
+}
+
+// RecordPeerIPv4TxFragments increments the per-peer outbound IPv4 software
+// fragmentation counter when RawDevice splits an oversized DF=0 datagram.
+func (m *Manager) RecordPeerIPv4TxFragments(id transport.PeerID, count int) {
+	if m == nil || count <= 0 {
+		return
+	}
+	m.mu.Lock()
+	peer := m.peers[id]
+	m.mu.Unlock()
+	if peer != nil && peer.metrics != nil {
+		peer.metrics.ipv4TxFragments.Add(uint64(count))
+	}
 }
 
 func (m *Manager) Close() error {

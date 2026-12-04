@@ -163,7 +163,7 @@ func (tun *NativeTun) routineNetlinkListener() {
 
 			hdr := *(*unix.NlMsghdr)(unsafe.Pointer(&remain[0]))
 
-			if int(hdr.Len) > len(remain) {
+			if int(hdr.Len) < unix.SizeofNlMsghdr || int(hdr.Len) > len(remain) {
 				break
 			}
 
@@ -172,6 +172,10 @@ func (tun *NativeTun) routineNetlinkListener() {
 				remain = []byte{}
 
 			case unix.RTM_NEWLINK:
+				if int(hdr.Len) < unix.SizeofNlMsghdr+unix.SizeofIfInfomsg {
+					remain = remain[hdr.Len:]
+					continue
+				}
 				info := *(*unix.IfInfomsg)(unsafe.Pointer(&remain[unix.SizeofNlMsghdr]))
 				remain = remain[hdr.Len:]
 
@@ -379,7 +383,10 @@ func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, e
 	var hdr virtioNetHdr
 	err := hdr.decode(in)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %v", ErrPacketDrop, err)
+	}
+	if len(bufs) == 0 || offset < 0 || offset > len(bufs[0]) {
+		return 0, fmt.Errorf("%w: invalid destination buffer", ErrPacketDrop)
 	}
 	in = in[virtioNetHdrLen:]
 	if hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_NONE {
@@ -393,28 +400,31 @@ func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, e
 			}
 		}
 		if len(in) > len(bufs[0][offset:]) {
-			return 0, fmt.Errorf("read len %d overflows bufs element len %d", len(in), len(bufs[0][offset:]))
+			return 0, fmt.Errorf("%w: read len %d overflows bufs element len %d", ErrPacketDrop, len(in), len(bufs[0][offset:]))
 		}
 		n := copy(bufs[0][offset:], in)
 		sizes[0] = n
 		return 1, nil
 	}
 	if hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV4 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV6 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
-		return 0, fmt.Errorf("unsupported virtio GSO type: %d", hdr.gsoType)
+		return 0, fmt.Errorf("%w: unsupported virtio GSO type: %d", ErrPacketDrop, hdr.gsoType)
+	}
+	if len(in) == 0 || hdr.gsoSize == 0 {
+		return 0, fmt.Errorf("%w: empty GSO packet or zero segment size", ErrPacketDrop)
 	}
 
 	ipVersion := in[0] >> 4
 	switch ipVersion {
 	case 4:
 		if hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV4 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
-			return 0, fmt.Errorf("ip header version: %d, GSO type: %d", ipVersion, hdr.gsoType)
+			return 0, fmt.Errorf("%w: ip header version: %d, GSO type: %d", ErrPacketDrop, ipVersion, hdr.gsoType)
 		}
 	case 6:
 		if hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_TCPV6 && hdr.gsoType != unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
-			return 0, fmt.Errorf("ip header version: %d, GSO type: %d", ipVersion, hdr.gsoType)
+			return 0, fmt.Errorf("%w: ip header version: %d, GSO type: %d", ErrPacketDrop, ipVersion, hdr.gsoType)
 		}
 	default:
-		return 0, fmt.Errorf("invalid ip header version: %d", ipVersion)
+		return 0, fmt.Errorf("%w: invalid ip header version: %d", ErrPacketDrop, ipVersion)
 	}
 
 	// Don't trust hdr.hdrLen from the kernel as it can be equal to the length
@@ -422,30 +432,36 @@ func handleVirtioRead(in []byte, bufs [][]byte, sizes []int, offset int) (int, e
 	// FORWARD path. Instead, parse the transport header length and add it onto
 	// csumStart, which is synonymous for IP header length.
 	if hdr.gsoType == unix.VIRTIO_NET_HDR_GSO_UDP_L4 {
+		if int(hdr.csumStart)+8 > int(maxUint16) {
+			return 0, fmt.Errorf("%w: UDP GSO header offset overflow", ErrPacketDrop)
+		}
 		hdr.hdrLen = hdr.csumStart + 8
 	} else {
-		if len(in) <= int(hdr.csumStart+12) {
-			return 0, errors.New("packet is too short")
+		if len(in) <= int(hdr.csumStart)+12 {
+			return 0, fmt.Errorf("%w: packet is too short", ErrPacketDrop)
 		}
 
-		tcpHLen := uint16(in[hdr.csumStart+12] >> 4 * 4)
+		tcpHLen := uint16(in[int(hdr.csumStart)+12] >> 4 * 4)
 		if tcpHLen < 20 || tcpHLen > 60 {
 			// A TCP header must be between 20 and 60 bytes in length.
-			return 0, fmt.Errorf("tcp header len is invalid: %d", tcpHLen)
+			return 0, fmt.Errorf("%w: tcp header len is invalid: %d", ErrPacketDrop, tcpHLen)
+		}
+		if int(hdr.csumStart)+int(tcpHLen) > int(maxUint16) {
+			return 0, fmt.Errorf("%w: TCP GSO header offset overflow", ErrPacketDrop)
 		}
 		hdr.hdrLen = hdr.csumStart + tcpHLen
 	}
 
 	if len(in) < int(hdr.hdrLen) {
-		return 0, fmt.Errorf("length of packet (%d) < virtioNetHdr.hdrLen (%d)", len(in), hdr.hdrLen)
+		return 0, fmt.Errorf("%w: length of packet (%d) < virtioNetHdr.hdrLen (%d)", ErrPacketDrop, len(in), hdr.hdrLen)
 	}
 
 	if hdr.hdrLen < hdr.csumStart {
-		return 0, fmt.Errorf("virtioNetHdr.hdrLen (%d) < virtioNetHdr.csumStart (%d)", hdr.hdrLen, hdr.csumStart)
+		return 0, fmt.Errorf("%w: virtioNetHdr.hdrLen (%d) < virtioNetHdr.csumStart (%d)", ErrPacketDrop, hdr.hdrLen, hdr.csumStart)
 	}
-	cSumAt := int(hdr.csumStart + hdr.csumOffset)
+	cSumAt := int(hdr.csumStart) + int(hdr.csumOffset)
 	if cSumAt+1 >= len(in) {
-		return 0, fmt.Errorf("end of checksum offset (%d) exceeds packet length (%d)", cSumAt+1, len(in))
+		return 0, fmt.Errorf("%w: end of checksum offset (%d) exceeds packet length (%d)", ErrPacketDrop, cSumAt+1, len(in))
 	}
 
 	return gsoSplit(in, hdr, bufs, sizes, offset, ipVersion == 6)
@@ -562,6 +578,7 @@ func CreateTUN(name string, mtu int) (Device, error) {
 
 	ifr, err := unix.NewIfreq(name)
 	if err != nil {
+		unix.Close(nfd)
 		return nil, err
 	}
 	// IFF_VNET_HDR enables the "tun status hack" via routineHackListener()
@@ -569,6 +586,7 @@ func CreateTUN(name string, mtu int) (Device, error) {
 	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_VNET_HDR)
 	err = unix.IoctlIfreq(nfd, unix.TUNSETIFF, ifr)
 	if err != nil {
+		unix.Close(nfd)
 		return nil, err
 	}
 
@@ -622,15 +640,17 @@ func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
 		return nil, err
 	}
 
+	err = tun.setMTU(mtu)
+	if err != nil {
+		tun.netlinkCancel.Close()
+		unix.Close(tun.netlinkSock)
+		return nil, err
+	}
+
 	tun.hackListenerClosed.Lock()
 	go tun.routineNetlinkListener()
 	go tun.routineHackListener() // cross namespace
 
-	err = tun.setMTU(mtu)
-	if err != nil {
-		unix.Close(tun.netlinkSock)
-		return nil, err
-	}
 	enableAcceptLocal(name)
 
 	return tun, nil

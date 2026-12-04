@@ -112,10 +112,11 @@ func (d *Decoder) HandleData(now time.Time, payload []byte) (DecodeResult, error
 	}
 	var res DecodeResult
 	d.advanceLatest(pkt.GroupID)
-	d.maybeExpire(now, &res)
+	d.maybeExpireExcept(now, pkt.GroupID, true, &res)
 
 	if done := d.completed[pkt.GroupID]; done != nil {
 		if done.epoch != pkt.Epoch {
+			d.maybeExpire(now, &res)
 			return res, nil
 		}
 		bit := uint32(1) << pkt.Index
@@ -128,6 +129,7 @@ func (d *Decoder) HandleData(now time.Time, payload []byte) (DecodeResult, error
 				done.recovered--
 			}
 			done.rebuilt &^= bit
+			d.maybeExpire(now, &res)
 			return res, nil
 		}
 		if done.delivered&bit == 0 {
@@ -141,14 +143,19 @@ func (d *Decoder) HandleData(now time.Time, payload []byte) (DecodeResult, error
 			}
 			res.Packets = append(res.Packets, append([]byte(nil), ipPkt...))
 		}
+		d.maybeExpire(now, &res)
 		return res, nil
 	}
 
-	g := d.getOrCreateGroup(now, pkt.GroupID, pkt.Epoch)
+	g := d.getOrCreateGroup(now, pkt.GroupID, pkt.Epoch, &res)
 	if g.epoch != pkt.Epoch {
+		d.maybeExpire(now, &res)
 		return res, nil
 	}
 	idx := int(pkt.Index)
+	if g.k > 0 && idx >= g.k {
+		return res, ErrMalformedFEC
+	}
 	if g.data[idx] == nil {
 		stored := make([]byte, len(pkt.Shard))
 		copy(stored, pkt.Shard)
@@ -164,6 +171,7 @@ func (d *Decoder) HandleData(now time.Time, payload []byte) (DecodeResult, error
 	// inner TCP does not emit spurious 3-dupACK fast-retransmit CWND cuts.
 	d.deliverContiguous(g, &res)
 	d.tryComplete(now, g, &res)
+	d.maybeExpire(now, &res)
 	return res, nil
 }
 
@@ -175,21 +183,48 @@ func (d *Decoder) HandleParity(now time.Time, payload []byte) (DecodeResult, err
 	}
 	var res DecodeResult
 	d.advanceLatest(pkt.GroupID)
-	d.maybeExpire(now, &res)
+	d.maybeExpireExcept(now, pkt.GroupID, true, &res)
 
 	if d.completed[pkt.GroupID] != nil {
+		d.maybeExpire(now, &res)
 		return res, nil
 	}
 
-	g := d.getOrCreateGroup(now, pkt.GroupID, pkt.Epoch)
+	g := d.getOrCreateGroup(now, pkt.GroupID, pkt.Epoch, &res)
 	if g.epoch != pkt.Epoch {
+		d.maybeExpire(now, &res)
 		return res, nil
 	}
 	k, r := int(pkt.K), int(pkt.R)
 	if g.k != 0 && (g.k != k || g.r != r) {
 		return res, ErrMalformedFEC
 	}
-	g.k, g.r = k, r
+	if g.k == 0 {
+		g.k, g.r = k, r
+		recomputeMax := false
+		for i := k; i < MaxDataShards; i++ {
+			if g.data[i] != nil {
+				if len(g.data[i]) == g.maxShardLen {
+					recomputeMax = true
+				}
+				g.data[i] = nil
+				g.dataCount--
+			}
+		}
+		if recomputeMax {
+			g.maxShardLen = 0
+			for i := 0; i < k; i++ {
+				if len(g.data[i]) > g.maxShardLen {
+					g.maxShardLen = len(g.data[i])
+				}
+			}
+			for i := 0; i < r; i++ {
+				if len(g.parity[i]) > g.maxShardLen {
+					g.maxShardLen = len(g.parity[i])
+				}
+			}
+		}
+	}
 
 	idx := int(pkt.Index)
 	if g.parity[idx] == nil {
@@ -202,6 +237,7 @@ func (d *Decoder) HandleParity(now time.Time, payload []byte) (DecodeResult, err
 		}
 	}
 	d.tryComplete(now, g, &res)
+	d.maybeExpire(now, &res)
 	return res, nil
 }
 
@@ -212,12 +248,15 @@ func (d *Decoder) advanceLatest(groupID uint32) {
 	}
 }
 
-func (d *Decoder) getOrCreateGroup(now time.Time, groupID uint32, epoch uint8) *rxGroup {
+func (d *Decoder) getOrCreateGroup(now time.Time, groupID uint32, epoch uint8, res *DecodeResult) *rxGroup {
 	if g := d.groups[groupID]; g != nil {
 		return g
 	}
 	if len(d.groups) >= decoderMaxOpenGroups && len(d.expiry) > 0 {
 		oldest := d.expiry[0]
+		if res != nil {
+			d.flushAllUndelivered(oldest, res)
+		}
 		d.removeOpenGroup(oldest)
 	}
 	g := &rxGroup{
@@ -436,6 +475,10 @@ func (d *Decoder) expireGroup(now time.Time, g *rxGroup, res *DecodeResult) {
 }
 
 func (d *Decoder) maybeExpire(now time.Time, res *DecodeResult) {
+	d.maybeExpireExcept(now, 0, false, res)
+}
+
+func (d *Decoder) maybeExpireExcept(now time.Time, skipGroupID uint32, hasSkip bool, res *DecodeResult) {
 	// Fast-expire open groups that have fallen behind latestGroupID AND waited
 	// past the reordering window, or exceeded the bounded hold time. Always flush
 	// any held shards in ascending order and record completed dedup state.
@@ -444,6 +487,9 @@ func (d *Decoder) maybeExpire(now time.Time, res *DecodeResult) {
 	if len(d.expiry) > 0 && now.Sub(d.expiry[0].created) >= decoderReorderingWait {
 		var expired []*rxGroup
 		for _, g := range d.expiry {
+			if hasSkip && g.groupID == skipGroupID {
+				continue
+			}
 			if !now.Before(d.groupDeadline(g)) {
 				expired = append(expired, g)
 			}

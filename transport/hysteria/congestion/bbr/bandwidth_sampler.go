@@ -213,6 +213,7 @@ func (m *maxAckHeightTracker) Update(
 		extraAcked: extraBytesAcked,
 		bytesAcked: m.aggregationEpochBytes,
 		timeDelta:  aggregationDelta,
+		round:      roundTripCount,
 	}
 	m.maxAckHeightFilter.Update(newEvent, roundTripCount)
 	return extraBytesAcked
@@ -764,7 +765,7 @@ func (b *bandwidthSampler) chooseA0Point(totalBytesAcked congestion.ByteCount, a
 	}
 
 	*a0 = *b.a0Candidates.Back()
-	for k := 0; k < b.a0Candidates.Len()-1; k++ {
+	for b.a0Candidates.Len() > 1 {
 		b.a0Candidates.PopFront()
 	}
 	return true

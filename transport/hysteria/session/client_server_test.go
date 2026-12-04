@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -1073,4 +1074,26 @@ func testTLSConfigs(t *testing.T) (*tls.Config, *tls.Config) {
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: privateKey}},
 	}
 	return server, client
+}
+
+func TestPlainConnectMasqueradeStripsBody(t *testing.T) {
+	bodyBytes := make(chan int, 1)
+	s := &Server{
+		config: ServerConfig{
+			Masquerade: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				bodyBytes <- len(data)
+				w.WriteHeader(http.StatusForbidden)
+			}),
+		},
+	}
+	req, err := http.NewRequest(http.MethodConnect, "https://example.com:443", strings.NewReader("tunnel-payload-must-not-leak"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.serveMasquerade(rec, req)
+	if got := <-bodyBytes; got != 0 {
+		t.Fatalf("plain CONNECT masquerade read %d body bytes, want 0", got)
+	}
 }

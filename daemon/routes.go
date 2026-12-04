@@ -386,14 +386,48 @@ func (m *OSRouteManager) change(ctx context.Context, entry routeEntry, add bool)
 	return nil
 }
 
-func (m *OSRouteManager) unusedMark(ctx context.Context) (uint32, error) {
+func isReservedLinuxTableID(table uint32) bool {
+	switch table {
+	case 0, 253, 254, 255:
+		return true
+	default:
+		return false
+	}
+}
+
+func isDisabledAddressFamilyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
+		msg += " " + strings.ToLower(string(exit.Stderr))
+	}
+	return strings.Contains(msg, "address family not supported") ||
+		strings.Contains(msg, "protocol not supported")
+}
+
+func (m *OSRouteManager) unusedMark(ctx context.Context, needV4, needV6 bool) (uint32, error) {
 	// Numeric output also identifies rules referring to a named table.
 	used := make(map[uint32]bool)
-	for _, family := range []string{"-4", "-6"} {
-		out, err := m.query(ctx, "ip", family, "-N", "rule", "show")
+	families := []struct {
+		flag     string
+		required bool
+	}{
+		{flag: "-4", required: needV4},
+		{flag: "-6", required: needV6},
+	}
+	var activeFamilies []string
+	for _, family := range families {
+		out, err := m.query(ctx, "ip", family.flag, "-N", "rule", "show")
 		if err != nil {
-			return 0, fmt.Errorf("list %s policy rules: %w", family, err)
+			if !family.required && isDisabledAddressFamilyError(err) {
+				continue
+			}
+			return 0, fmt.Errorf("list %s policy rules: %w", family.flag, err)
 		}
+		activeFamilies = append(activeFamilies, family.flag)
 		for line := range strings.Lines(string(out)) {
 			fields := strings.Fields(line)
 			for i := 1; i < len(fields); i++ {
@@ -408,16 +442,19 @@ func (m *OSRouteManager) unusedMark(ctx context.Context) (uint32, error) {
 		}
 	}
 	for mark := uint32(51820); mark != 0; mark++ {
-		if used[mark] {
+		if isReservedLinuxTableID(mark) || used[mark] {
 			continue
 		}
 		occupied := false
-		for _, family := range []string{"-4", "-6"} {
+		for _, family := range activeFamilies {
 			out, err := m.query(ctx, "ip", family, "route", "show", "table", strconv.FormatUint(uint64(mark), 10))
 			if err != nil {
 				// iproute2 reports an absent FIB as an error on modern kernels.
 				var exit *exec.ExitError
 				if errors.As(err, &exit) && bytes.Contains(exit.Stderr, []byte("FIB table does not exist")) {
+					continue
+				}
+				if ((family == "-4" && !needV4) || (family == "-6" && !needV6)) && isDisabledAddressFamilyError(err) {
 					continue
 				}
 				return 0, fmt.Errorf("probe %s routing table %d: %w", family, mark, err)
@@ -451,8 +488,15 @@ func (m *OSRouteManager) Apply(ctx context.Context, name string, c *config.Resol
 	if autoDefault && mark == 0 {
 		autoMark = m.autoMark
 		if autoMark == 0 {
+			var needV4, needV6 bool
+			for _, p := range prefixes {
+				if p.Bits() == 0 {
+					needV4 = needV4 || p.Addr().Is4()
+					needV6 = needV6 || p.Addr().Is6()
+				}
+			}
 			var err error
-			autoMark, err = m.unusedMark(ctx)
+			autoMark, err = m.unusedMark(ctx, needV4, needV6)
 			if err != nil {
 				return nil, err
 			}
@@ -512,6 +556,9 @@ func (m *OSRouteManager) Apply(ctx context.Context, name string, c *config.Resol
 			}
 			continue
 		case m.platform() != "linux" && slices.ContainsFunc(addrs, func(a netip.Prefix) bool {
+			if (m.platform() == "darwin" || m.platform() == "openbsd") && p.Addr().Is4() {
+				return a.Addr().Is4() && p.Bits() == 32 && a.Addr() == p.Addr()
+			}
 			return a.Bits() <= p.Bits() && a.Contains(p.Addr())
 		}):
 			continue
@@ -566,7 +613,7 @@ func (m *OSRouteManager) reconcile(ctx context.Context, wanted []routeEntry, pro
 			if err != nil {
 				return fmt.Errorf("query matching route for %s: %w", e.prefix, err)
 			}
-			if len(bytes.TrimSpace(out)) > 0 {
+			if hasUnownedCoveringRoute(out, e.prefix.Addr().Is6(), e.name, owned) {
 				continue
 			}
 		}
@@ -579,6 +626,43 @@ func (m *OSRouteManager) reconcile(ctx context.Context, wanted []routeEntry, pro
 		}
 	}
 	return ctx.Err()
+}
+
+func hasUnownedCoveringRoute(out []byte, isV6 bool, name string, owned map[routeEntry]bool) bool {
+	if len(bytes.TrimSpace(out)) == 0 {
+		return false
+	}
+	for line := range strings.Lines(string(out)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		dst := fields[0]
+		if dst == "unicast" && len(fields) > 1 {
+			dst = fields[1]
+		}
+		var parsed netip.Prefix
+		switch {
+		case dst == "default":
+			if isV6 {
+				parsed = netip.PrefixFrom(netip.IPv6Unspecified(), 0)
+			} else {
+				parsed = netip.PrefixFrom(netip.IPv4Unspecified(), 0)
+			}
+		default:
+			if p, err := netip.ParsePrefix(dst); err == nil {
+				parsed = p.Masked()
+			} else if addr, err := netip.ParseAddr(dst); err == nil {
+				parsed = netip.PrefixFrom(addr, addr.BitLen())
+			} else {
+				return true
+			}
+		}
+		if !owned[routeEntry{kind: prefixRoute, prefix: parsed, name: name}] {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *OSRouteManager) ensureSourceValidMark(ctx context.Context) {

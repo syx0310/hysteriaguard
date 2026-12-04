@@ -140,6 +140,8 @@ type Setter interface {
 type synchronizedController struct {
 	mu          sync.Mutex
 	controller  quiccongestion.CongestionControl
+	rttStats    quiccongestion.RTTStatsProvider
+	packetsSent uint64
 	packetsLost uint64
 	bytesLost   uint64
 }
@@ -153,6 +155,7 @@ type synchronizedExtendedController struct {
 // controller. Loss counters start at zero when the controller is installed.
 type ControllerStats struct {
 	CongestionWindow quiccongestion.ByteCount
+	PacketsSent      uint64
 	PacketsLost      uint64
 	BytesLost        uint64
 }
@@ -180,6 +183,7 @@ func synchronizeController(controller quiccongestion.CongestionControl) quiccong
 
 func (c *synchronizedController) SetRTTStatsProvider(provider quiccongestion.RTTStatsProvider) {
 	c.mu.Lock()
+	c.rttStats = provider
 	c.controller.SetRTTStatsProvider(provider)
 	c.mu.Unlock()
 }
@@ -200,6 +204,7 @@ func (c *synchronizedController) HasPacingBudget(now monotime.Time) bool {
 
 func (c *synchronizedController) OnPacketSent(sentTime monotime.Time, bytesInFlight quiccongestion.ByteCount, packetNumber quiccongestion.PacketNumber, bytes quiccongestion.ByteCount, isRetransmittable bool) {
 	c.mu.Lock()
+	c.packetsSent = saturatingAdd(c.packetsSent, 1)
 	c.controller.OnPacketSent(sentTime, bytesInFlight, packetNumber, bytes, isRetransmittable)
 	c.mu.Unlock()
 }
@@ -269,6 +274,7 @@ func (c *synchronizedController) Snapshot() ControllerStats {
 	c.mu.Lock()
 	snapshot := ControllerStats{
 		CongestionWindow: c.controller.GetCongestionWindow(),
+		PacketsSent:      c.packetsSent,
 		PacketsLost:      c.packetsLost,
 		BytesLost:        c.bytesLost,
 	}
@@ -394,4 +400,45 @@ func Install(setter Setter, config ControllerConfig) (quiccongestion.CongestionC
 	controller = synchronizeController(controller)
 	setter.SetCongestionControl(controller)
 	return controller, nil
+}
+
+// Reinstall restores a negotiated custom controller onto setter after QUIC path
+// migration (MigratedPath) replaced quic-go's active controller with default
+// Reno, preserving cumulative loss counters on existing.
+func Reinstall(setter Setter, existing quiccongestion.CongestionControl, config ControllerConfig) error {
+	if setter == nil || existing == nil {
+		return nil
+	}
+	inner, keepDefault, err := NewController(config)
+	if err != nil {
+		return err
+	}
+	if keepDefault {
+		return nil
+	}
+	switch wrapper := existing.(type) {
+	case *synchronizedExtendedController:
+		ext, ok := inner.(quiccongestion.CongestionControlEx)
+		if !ok {
+			return errors.New("replacement controller missing CongestionControlEx")
+		}
+		wrapper.mu.Lock()
+		if wrapper.rttStats != nil {
+			inner.SetRTTStatsProvider(wrapper.rttStats)
+		}
+		wrapper.controller = inner
+		wrapper.extended = ext
+		wrapper.mu.Unlock()
+	case *synchronizedController:
+		wrapper.mu.Lock()
+		if wrapper.rttStats != nil {
+			inner.SetRTTStatsProvider(wrapper.rttStats)
+		}
+		wrapper.controller = inner
+		wrapper.mu.Unlock()
+	default:
+		return errors.New("unsupported congestion wrapper type")
+	}
+	setter.SetCongestionControl(existing)
+	return nil
 }

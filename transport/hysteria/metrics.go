@@ -131,6 +131,20 @@ type PeerMetrics struct {
 	priorityDuplicatesSent atomic.Uint64
 	staleDrops             atomic.Uint64
 	ecnMarked              atomic.Uint64
+	txEnqueueOverflowDrops atomic.Uint64
+	txCoDelMaxAgeDrops     atomic.Uint64
+	txCoDelTargetDrops     atomic.Uint64
+	txWarmupHolds          atomic.Uint64
+	txWarmupOverflowDrops  atomic.Uint64
+	quicRcvOverflowDrops   atomic.Uint64
+	h3StreamOverflowDrops  atomic.Uint64
+	quicSndFullWaits       atomic.Uint64
+	quicPackerFitDrops     atomic.Uint64
+	quicPackerPeekDrops    atomic.Uint64
+	quicMTUTooLargeDrops   atomic.Uint64
+	rxPolicerDrops         atomic.Uint64
+	ipv4TxFragments        atomic.Uint64
+	rxOversizedPTB         atomic.Uint64
 	connectIPDatagram      connectIPDatagramCounters
 	gsoEnabled             atomic.Bool
 	active                 atomic.Bool
@@ -189,6 +203,20 @@ type PeerMetricsSnapshot struct {
 	PriorityDuplicatesSent uint64
 	StaleDrops             uint64
 	ECNMarked              uint64
+	TxEnqueueOverflowDrops uint64
+	TxCoDelMaxAgeDrops     uint64
+	TxCoDelTargetDrops     uint64
+	TxWarmupHolds          uint64
+	TxWarmupOverflowDrops  uint64
+	QUICRcvOverflowDrops   uint64
+	H3StreamOverflowDrops  uint64
+	QUICSndFullWaits       uint64
+	QUICPackerFitDrops     uint64
+	QUICPackerPeekDrops    uint64
+	QUICMTUTooLargeDrops   uint64
+	RxPolicerDrops         uint64
+	IPv4TxFragments        uint64
+	RxOversizedPTB         uint64
 	CONNECTIPDatagram      CONNECTIPDatagramMetricsSnapshot
 	Active                 bool
 }
@@ -368,6 +396,20 @@ func (p *PeerMetrics) counterSnapshot() PeerMetricsSnapshot {
 		PriorityDuplicatesSent: p.priorityDuplicatesSent.Load(),
 		StaleDrops:             p.staleDrops.Load(),
 		ECNMarked:              p.ecnMarked.Load(),
+		TxEnqueueOverflowDrops: p.txEnqueueOverflowDrops.Load(),
+		TxCoDelMaxAgeDrops:     p.txCoDelMaxAgeDrops.Load(),
+		TxCoDelTargetDrops:     p.txCoDelTargetDrops.Load(),
+		TxWarmupHolds:          p.txWarmupHolds.Load(),
+		TxWarmupOverflowDrops:  p.txWarmupOverflowDrops.Load(),
+		QUICRcvOverflowDrops:   p.quicRcvOverflowDrops.Load(),
+		H3StreamOverflowDrops:  p.h3StreamOverflowDrops.Load(),
+		QUICSndFullWaits:       p.quicSndFullWaits.Load(),
+		QUICPackerFitDrops:     p.quicPackerFitDrops.Load(),
+		QUICPackerPeekDrops:    p.quicPackerPeekDrops.Load(),
+		QUICMTUTooLargeDrops:   p.quicMTUTooLargeDrops.Load(),
+		RxPolicerDrops:         p.rxPolicerDrops.Load(),
+		IPv4TxFragments:        p.ipv4TxFragments.Load(),
+		RxOversizedPTB:         p.rxOversizedPTB.Load(),
 		CONNECTIPDatagram:      p.connectIPDatagramCounterSnapshot(),
 	}
 }
@@ -454,6 +496,20 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"priority_duplicates_sent_total", peer.PriorityDuplicatesSent},
 		{"stale_drops_total", peer.StaleDrops},
 		{"ecn_marked_total", peer.ECNMarked},
+		{"tx_enqueue_overflow_drops_total", peer.TxEnqueueOverflowDrops},
+		{"tx_codel_max_age_drops_total", peer.TxCoDelMaxAgeDrops},
+		{"tx_codel_target_drops_total", peer.TxCoDelTargetDrops},
+		{"tx_warmup_holds_total", peer.TxWarmupHolds},
+		{"tx_warmup_overflow_drops_total", peer.TxWarmupOverflowDrops},
+		{"quic_rcv_overflow_drops_total", peer.QUICRcvOverflowDrops},
+		{"h3_stream_overflow_drops_total", peer.H3StreamOverflowDrops},
+		{"quic_snd_full_waits_total", peer.QUICSndFullWaits},
+		{"quic_packer_fit_drops_total", peer.QUICPackerFitDrops},
+		{"quic_packer_peek_drops_total", peer.QUICPackerPeekDrops},
+		{"quic_mtu_too_large_drops_total", peer.QUICMTUTooLargeDrops},
+		{"rx_policer_drops_total", peer.RxPolicerDrops},
+		{"ipv4_tx_fragments_total", peer.IPv4TxFragments},
+		{"rx_oversized_ptb_total", peer.RxOversizedPTB},
 		{"connect_ip_malformed_packet_drops_total", peer.CONNECTIPDatagram.MalformedPacketDrops},
 		{"connect_ip_malformed_packet_drop_bytes_total", peer.CONNECTIPDatagram.MalformedPacketDropBytes},
 		{"connect_ip_unknown_context_drops_total", peer.CONNECTIPDatagram.UnknownContextDrops},

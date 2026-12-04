@@ -407,8 +407,11 @@ func TestActiveSessionReceiveBatchAggregatesPolicerDrops(t *testing.T) {
 	if !active.receivePacketBatch(receiver, borrowed[:], scratch[:]) {
 		t.Fatal("policer drop stopped the receive worker")
 	}
-	if got := active.peer.metrics.quicDrops.Load(); got != 1 {
-		t.Fatalf("QUIC drops = %d, want 1", got)
+	if got := active.peer.metrics.rxPolicerDrops.Load(); got != 1 {
+		t.Fatalf("RX policer drops = %d, want 1", got)
+	}
+	if got := active.peer.metrics.quicDrops.Load(); got != 0 {
+		t.Fatalf("QUIC drops = %d, want 0 (policer drops are tracked separately)", got)
 	}
 	packets := dequeueActiveReceivePackets(t, active.rxQueue, 1)
 	defer releaseActiveReceivePackets(packets)

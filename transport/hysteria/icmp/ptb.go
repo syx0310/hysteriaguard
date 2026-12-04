@@ -111,6 +111,9 @@ func suppressUnsafeResponse(packet []byte, info connectip.PacketInfo) error {
 	switch info.Version {
 	case 4:
 		fragment := binary.BigEndian.Uint16(packet[6:8])
+		if fragment&0x4000 == 0 {
+			return fmt.Errorf("%w: IPv4 DF bit not set", ErrSuppressed)
+		}
 		if fragment&0x1fff != 0 {
 			return fmt.Errorf("%w: non-initial IPv4 fragment", ErrSuppressed)
 		}

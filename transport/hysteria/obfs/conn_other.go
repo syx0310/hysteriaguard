@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//go:build !linux
+//go:build !linux && !darwin && !freebsd && !netbsd && !openbsd
 
 package obfs
 

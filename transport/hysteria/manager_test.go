@@ -9,7 +9,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -1410,5 +1413,43 @@ func managerAwaitSignal(t *testing.T, signal <-chan struct{}, description string
 	case <-signal:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for %s", description)
+	}
+}
+
+func TestMasqueradeURLRewritesHostHeader(t *testing.T) {
+	seenHost := make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost <- r.Host
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	t.Cleanup(backend.Close)
+
+	resolved, _ := managerTestConfig(t, nil)
+	manager, err := NewManager(resolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, closeFn := manager.newMasqueradeHandler(&runtimeConfig{
+		interface_:       resolved.Interface(),
+		masqueradeTarget: target,
+	})
+	if closeFn != nil {
+		defer closeFn()
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "https://spoofed-client-authority.example/index.html", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTeapot {
+		t.Fatalf("masquerade status = %d, want %d", rec.Code, http.StatusTeapot)
+	}
+	if got := <-seenHost; got != target.Host {
+		t.Fatalf("upstream Host = %q, want %q", got, target.Host)
 	}
 }

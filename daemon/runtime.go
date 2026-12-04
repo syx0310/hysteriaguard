@@ -63,11 +63,12 @@ type Dependencies struct {
 }
 
 type Builder struct {
-	Dependencies   Dependencies
-	ResolveOptions config.ResolveOptions
-	ManagerOptions hysteria.Options
-	Logger         *slog.Logger
-	Verbose        bool
+	Dependencies          Dependencies
+	ResolveOptions        config.ResolveOptions
+	ManagerOptions        hysteria.Options
+	Logger                *slog.Logger
+	Verbose               bool
+	defaultManagerFactory bool
 }
 
 type deployment struct {
@@ -107,6 +108,7 @@ func (b Builder) withDefaults() Builder {
 		b.Dependencies.LoadResolved = config.LoadFileAndResolve
 	}
 	if b.Dependencies.NewManager == nil {
+		b.defaultManagerFactory = true
 		b.Dependencies.NewManager = func(resolved *config.ResolvedConfig, options hysteria.Options) (RuntimeManager, error) {
 			return hysteria.NewManager(resolved, options)
 		}
@@ -161,6 +163,20 @@ func (b Builder) validateInterface(next deployment) error {
 		return err
 	}
 	return b.Dependencies.RouteManager.Validate(next.resolved)
+}
+
+func (b Builder) reloadPreflight(next deployment) error {
+	if !b.defaultManagerFactory {
+		return b.preflight(next)
+	}
+	if err := b.validateInterface(next); err != nil {
+		return err
+	}
+	options := b.ManagerOptions
+	if options.Logger == nil {
+		options.Logger = b.Logger
+	}
+	return hysteria.ValidateConfig(next.resolved, options)
 }
 
 func (b Builder) preflight(next deployment) error {
@@ -430,13 +446,13 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if next.resolved.Interface().Table() != r.current.resolved.Interface().Table() {
-		return fmt.Errorf("%w: Interface.Table changed", hysteria.ErrIncompatibleReload)
+	if err := validateReloadRuntimeCompatibility(r.current.resolved, next.resolved); err != nil {
+		return err
 	}
 	if next.resolved.Fingerprint() == r.current.resolved.Fingerprint() {
 		return nil
 	}
-	if err := r.builder.preflight(next); err != nil {
+	if err := r.builder.reloadPreflight(next); err != nil {
 		return fmt.Errorf("reload preflight: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -525,39 +541,65 @@ func (r *Runtime) replaceAllPeers(ctx context.Context, target PeerCatalog) error
 	return ctx.Err()
 }
 
+func validateReloadRuntimeCompatibility(current, next *config.ResolvedConfig) error {
+	if current == nil || next == nil {
+		return nil
+	}
+	if current.Interface().Name() != next.Interface().Name() {
+		return fmt.Errorf("%w: Interface.Name changed", hysteria.ErrIncompatibleReload)
+	}
+	if current.Interface().Table() != next.Interface().Table() {
+		return fmt.Errorf("%w: Interface.Table changed", hysteria.ErrIncompatibleReload)
+	}
+	if current.Interface().MTU() != next.Interface().MTU() {
+		return fmt.Errorf("%w: Interface.MTU changed", hysteria.ErrIncompatibleReload)
+	}
+	if !sameAddressPrefixSet(current.Interface().Addresses(), next.Interface().Addresses()) {
+		return fmt.Errorf("%w: Interface.Address changed", hysteria.ErrIncompatibleReload)
+	}
+	if current.Transport().InboundQueueBytes() != next.Transport().InboundQueueBytes() {
+		return fmt.Errorf("%w: Transport.InboundQueueBytes changed", hysteria.ErrIncompatibleReload)
+	}
+	return nil
+}
+
+func sameAddressPrefixSet(first, second []netip.Prefix) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	remaining := make(map[netip.Prefix]int, len(first))
+	for _, prefix := range first {
+		remaining[prefix]++
+	}
+	for _, prefix := range second {
+		count := remaining[prefix]
+		if count == 0 {
+			return false
+		}
+		if count == 1 {
+			delete(remaining, prefix)
+		} else {
+			remaining[prefix] = count - 1
+		}
+	}
+	return len(remaining) == 0
+}
+
 func (r *Runtime) restore(old deployment, undoRoutes func() error) error {
 	// Rollback is intentionally not context-bound: once the forward mutation
 	// starts, restoring a coherent stopped catalog takes priority over timeout.
 	var rollbackErr error
-	// First remove identities that cannot exist in the old manager catalog.
+	// Remove all currently installed peers before restoring old peers so
+	// prefix swaps or moves between surviving peers never trigger route conflicts.
 	for _, id := range sortedPeerIDs(r.actual) {
-		if _, wanted := old.peers[id]; wanted {
-			continue
-		}
 		if err := r.device.RemovePeer(id); err != nil {
-			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("remove new peer: %w", err))
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("remove peer during rollback: %w", err))
 			continue
 		}
 		delete(r.actual, id)
 	}
 	if err := r.manager.ReloadConfig(old.resolved); err != nil {
 		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore manager configuration: %w", err))
-	}
-	for _, id := range sortedPeerIDs(r.actual) {
-		peer, wanted := old.peers[id]
-		if !wanted {
-			if err := r.device.RemovePeer(id); err != nil {
-				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("remove residual peer: %w", err))
-				continue
-			}
-			delete(r.actual, id)
-			continue
-		}
-		if err := r.device.UpdatePeer(id, peer); err != nil {
-			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore peer: %w", err))
-			continue
-		}
-		r.actual[id] = cloneRawPeerConfig(peer)
 	}
 	for _, id := range sortedPeerIDs(old.peers) {
 		if _, exists := r.actual[id]; exists {
@@ -572,11 +614,13 @@ func (r *Runtime) restore(old deployment, undoRoutes func() error) error {
 	}
 	if undoRoutes != nil {
 		if err := undoRoutes(); err != nil {
-			return errors.Join(rollbackErr, fmt.Errorf("restore routes: %w", err))
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore routes: %w", err))
 		}
 	}
-	if err := r.device.Up(); err != nil {
-		rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restart old configuration: %w", err))
+	if rollbackErr == nil {
+		if err := r.device.Up(); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restart old configuration: %w", err))
+		}
 	}
 	if rollbackErr == nil {
 		r.current = old

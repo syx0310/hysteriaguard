@@ -48,6 +48,20 @@ func (p *Policer) Allow(now time.Time, size int) bool {
 	return p.allowLocked(size)
 }
 
+// CanAfford refills the bucket to now and reports whether at least size bytes
+// are currently available without consuming tokens. Used to reject floods
+// before pre-admission work when the downstream consumer will perform the
+// actual debit.
+func (p *Policer) CanAfford(now time.Time, size int) bool {
+	if p == nil || size <= 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refillAtLocked(now)
+	return p.rate == 0 || uint64(size) <= p.tokens
+}
+
 // AllowBatch applies the same ordered decisions as repeated Allow calls with
 // the same timestamp while taking the bucket lock once. allowed must have room
 // for every size; a short destination rejects the batch without changing the

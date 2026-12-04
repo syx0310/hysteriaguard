@@ -598,6 +598,47 @@ func (panicReader) Read([]byte) (int, error) {
 	panic("capsule decoder read oversized body")
 }
 
+func TestCapsuleDecoderStreamsLargeUnknownAndRejectsTruncatedLength(t *testing.T) {
+	limits := DefaultCapsuleLimits()
+	limits.MaxPayloadBytes = 64
+	limits.MaxUnknownPayload = 8
+
+	var stream bytes.Buffer
+	header, _ := appendVarint(nil, 0x55) // unknown capsule type
+	header, _ = appendVarint(header, 65536)
+	stream.Write(header)
+	stream.Write(make([]byte, 65536))
+
+	want := &AddressAssign{Addresses: []Address{{Prefix: netip.MustParsePrefix("10.0.0.0/8")}}}
+	encoded, err := MarshalCapsule(want, DefaultCapsuleLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Write(encoded)
+
+	decoder, err := NewDecoder(&stream, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decoder.Decode()
+	if err != nil {
+		t.Fatalf("Decode() after oversized unknown capsule failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Decode() = %#v, want %#v", got, want)
+	}
+
+	// Truncated header (type varint without length varint) must fail with ErrMalformed, not clean EOF.
+	truncType, _ := appendVarint(nil, uint64(CapsuleTypeAddressAssign))
+	truncDec, err := NewDecoder(bytes.NewReader(truncType), limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := truncDec.Decode(); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("truncated header Decode() = %v, want ErrMalformed", err)
+	}
+}
+
 func FuzzParseCapsule(f *testing.F) {
 	limits := DefaultCapsuleLimits()
 	for _, capsule := range []Capsule{

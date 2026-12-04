@@ -86,14 +86,14 @@ func TestRuntimeContractTransportDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := cfg.Transport()
-	if tr.HandshakeTimeout() != 10*time.Second || tr.IdleTimeout() != 90*time.Second ||
+	if tr.HandshakeTimeout() != 10*time.Second || tr.IdleTimeout() != 90*time.Second || tr.DatagramGSO() ||
 		tr.InboundQueueBytes() != 4<<20 || tr.MaxCapsuleStateBytes() != connectip.DefaultCapsuleLimits().MaxStateBytes ||
 		tr.MaxUnauthenticatedConnections() != 256 || tr.AuthAttemptsPerSecond() != 128 || tr.AuthBurst() != 256 ||
 		tr.ConnectIPPath() != connectip.DefaultPath {
 		t.Fatalf("default transport = %v", tr)
 	}
 	p := cfg.Peers()[0]
-	if p.PersistentKeepalive() != 0 || p.QueueBytes() != 4<<20 || p.BBRProfile() != "standard" || p.FallbackCongestion() != "bbr" ||
+	if p.PersistentKeepalive() != 0 || p.QueueBytes() != 4<<20 || p.BBRProfile() != "standard" || p.FECWarmup() || p.FallbackCongestion() != "bbr" ||
 		p.DisableLossCompensation() || p.ReconnectMin() != time.Second || p.ReconnectMax() != 30*time.Second ||
 		p.DuplicateSessionPolicy() != "replace-old" || !p.AllowLinkLocal() || !p.AllowUninspectableFragments() {
 		t.Fatalf("default peer = %v", p)

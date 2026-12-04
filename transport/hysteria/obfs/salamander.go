@@ -6,6 +6,7 @@ package obfs
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 
 	"golang.org/x/crypto/blake2b"
@@ -61,7 +62,12 @@ func (s *Salamander) Deobfuscate(in, out []byte) int {
 
 func (s *Salamander) xor(in, out, salt []byte) {
 	key := s.key(salt)
-	for i, b := range in {
-		out[i] = b ^ key[i%SalamanderKeyLen]
+	for len(in) >= SalamanderKeyLen {
+		subtle.XORBytes(out[:SalamanderKeyLen], in[:SalamanderKeyLen], key[:])
+		in = in[SalamanderKeyLen:]
+		out = out[SalamanderKeyLen:]
+	}
+	if len(in) > 0 {
+		subtle.XORBytes(out[:len(in)], in, key[:len(in)])
 	}
 }

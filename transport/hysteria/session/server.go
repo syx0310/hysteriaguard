@@ -25,23 +25,26 @@ type AuthenticateFunc func(context.Context, AuthenticationContext, connectip.Aut
 // AuthenticateFunc must derive PeerID from trusted credentials. It must equal
 // the PeerID claimed in the CONNECT request before the server accepts it.
 type Authentication struct {
-	PeerID           connectip.PeerID
-	ReceiveBandwidth connectip.BandwidthResponse
-	Padding          string
-	FEC              string
+	PeerID              connectip.PeerID
+	ReceiveBandwidth    connectip.BandwidthResponse
+	Padding             string
+	FEC                 string
+	MaxInnerPacketBytes int
 }
 
 // ServerConfig controls one HTTP/3 CONNECT-IP listener. Transport and its
 // PacketConn remain owned by the caller.
 type ServerConfig struct {
-	TLSConfig    *tls.Config
-	QUICConfig   *quic.Config
-	Authority    string // Empty accepts any non-empty request authority.
-	Path         string
-	Version      string
-	Limits       Limits
-	Authenticate AuthenticateFunc
-	Masquerade   http.Handler
+	TLSConfig                   *tls.Config
+	QUICConfig                  *quic.Config
+	Authority                   string // Empty accepts any non-empty request authority.
+	Path                        string
+	Version                     string
+	Limits                      Limits
+	MaxStreamDatagramQueueLen   int
+	MaxStreamDatagramQueueBytes int
+	Authenticate                AuthenticateFunc
+	Masquerade                  http.Handler
 }
 
 type connContextKey struct{}
@@ -182,13 +185,23 @@ func ListenServer(transport *quic.Transport, config ServerConfig) (*Server, erro
 		connections: make(map[*serverConnState]struct{}),
 		sessions:    make(map[*Session]struct{}),
 	}
+	streamQueueLen := config.MaxStreamDatagramQueueLen
+	if streamQueueLen <= 0 {
+		streamQueueLen = DefaultStreamDatagramQueueLen
+	}
+	streamQueueBytes := config.MaxStreamDatagramQueueBytes
+	if streamQueueBytes <= 0 {
+		streamQueueBytes = DefaultStreamDatagramQueueBytes
+	}
 	s.h3server = &http3.Server{
-		TLSConfig:       config.TLSConfig,
-		QUICConfig:      quicConfig,
-		Handler:         http.HandlerFunc(s.handleRequest),
-		EnableDatagrams: true,
-		MaxHeaderBytes:  limits.MaxHeaderBytes,
-		ConnContext:     s.connectionContext,
+		TLSConfig:                   config.TLSConfig,
+		QUICConfig:                  quicConfig,
+		Handler:                     http.HandlerFunc(s.handleRequest),
+		EnableDatagrams:             true,
+		MaxStreamDatagramQueueLen:   streamQueueLen,
+		MaxStreamDatagramQueueBytes: streamQueueBytes,
+		MaxHeaderBytes:              limits.MaxHeaderBytes,
+		ConnContext:                 s.connectionContext,
 	}
 	go s.serve()
 	return s, nil
@@ -402,10 +415,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	authResponse := connectip.AuthResponse{
-		ReceiveBandwidth: authentication.ReceiveBandwidth,
-		SessionMarker:    marker,
-		Padding:          authentication.Padding,
-		FEC:              authentication.FEC,
+		ReceiveBandwidth:    authentication.ReceiveBandwidth,
+		SessionMarker:       marker,
+		Padding:             authentication.Padding,
+		FEC:                 authentication.FEC,
+		MaxInnerPacketBytes: authentication.MaxInnerPacketBytes,
 	}
 	headers, err := connectip.BuildSuccessResponseHeaders(authResponse, s.config.Version, s.limits.Metadata)
 	if err != nil {
@@ -507,7 +521,7 @@ func (s *Server) serveMasquerade(w http.ResponseWriter, request *http.Request) {
 	}
 	stripSensitiveMasqueradeHeaders(masqueradeRequest.Header)
 	stripSensitiveMasqueradeHeaders(masqueradeRequest.Trailer)
-	if request.Method == http.MethodConnect && request.Proto == connectip.Protocol {
+	if request.Method == http.MethodConnect {
 		// A rejected tunnel stream must not become request content for a
 		// masquerade or reverse-proxy handler.
 		masqueradeRequest.Body = http.NoBody

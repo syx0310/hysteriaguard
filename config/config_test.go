@@ -53,6 +53,7 @@ MetricsListenAddress = 127.0.0.1:9090
 IgnoreClientBandwidth = true
 IdleTimeout = 40s
 DisablePMTUD = true
+DatagramGSO = true
 QLogDirectory = /logs
     # also a full-line comment
 [Peer]
@@ -76,13 +77,14 @@ AllowedIPs = ::/0
 PersistentKeepalive = 25
 Salamander = none
 BBRProfile = aggressive
+FECWarmup = true
 `
 	cfg, err := Load([]byte(strings.ReplaceAll(input, "\n", "\r\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	i := cfg.Interface
-	if i.Name != "hg0" || i.ListenAddress != ":8443" || i.FwMark != 26 || i.MTU != 1380 || i.IdleTimeout.Duration() != 40*time.Second || !i.DisablePMTUD || !i.IgnoreClientBandwidth || i.Salamander != "PSK#before;after" || len(i.Address) != 3 {
+	if i.Name != "hg0" || i.ListenAddress != ":8443" || i.FwMark != 26 || i.MTU != 1380 || i.IdleTimeout.Duration() != 40*time.Second || !i.DisablePMTUD || !i.DatagramGSO || !i.IgnoreClientBandwidth || i.Salamander != "PSK#before;after" || len(i.Address) != 3 {
 		t.Fatal("interface fields changed during parsing")
 	}
 	if !reflect.DeepEqual(i.PreUp, []string{"printf '%s' '#text;value = 1' >> /tmp/out", "echo second"}) || !reflect.DeepEqual(i.PostUp, []string{"one", "two"}) || !reflect.DeepEqual(i.PreDown, []string{"three", "four"}) || !reflect.DeepEqual(i.PostDown, []string{"five", "six"}) {
@@ -93,7 +95,7 @@ BBRProfile = aggressive
 		t.Fatal("incorrect peer metadata")
 	}
 	dial := cfg.Peers[2]
-	if dial.TLSCert != "/client-cert" || dial.TLSKey != "/client-key" || !dial.Insecure || dial.PersistentKeepalive.Duration() != 25*time.Second || dial.BBRProfile != "aggressive" {
+	if dial.TLSCert != "/client-cert" || dial.TLSKey != "/client-key" || !dial.Insecure || dial.PersistentKeepalive.Duration() != 25*time.Second || dial.BBRProfile != "aggressive" || !dial.FECWarmup {
 		t.Fatal("incorrect dialing peer metadata")
 	}
 	encoded, err := Marshal(cfg)
@@ -126,10 +128,10 @@ func TestWGFileNameAndDefaults(t *testing.T) {
 	case "openbsd":
 		want = "tun"
 	}
-	if cfg.Interface.Name != want || cfg.Interface.MTU != 1280 || cfg.Interface.IdleTimeout.Duration() != 90*time.Second {
+	if cfg.Interface.Name != want || cfg.Interface.MTU != 1280 || cfg.Interface.IdleTimeout.Duration() != 90*time.Second || cfg.Interface.DatagramGSO {
 		t.Fatalf("unexpected defaults: %s", cfg)
 	}
-	if p := cfg.Peers[0]; p.ServerName != "vpn.example" || p.PersistentKeepalive != 0 || p.BBRProfile != "standard" {
+	if p := cfg.Peers[0]; p.ServerName != "vpn.example" || p.PersistentKeepalive != 0 || p.BBRProfile != "standard" || p.FECWarmup {
 		t.Fatal("unexpected peer defaults")
 	}
 }
@@ -154,6 +156,8 @@ func TestWGConfigRejectsInvalidEntries(t *testing.T) {
 		{"keepalive overflow", base + "PersistentKeepalive = 9223372037\n"},
 		{"short PSK", base + "Salamander = x\n"},
 		{"bad BBR profile", base + "BBRProfile = default\n"},
+		{"bad DatagramGSO bool", strings.Replace(base, "[Peer]", "DatagramGSO = auto\n[Peer]", 1)},
+		{"bad FECWarmup bool", base + "FECWarmup = maybe\n"},
 		{"unterminated field", base + "do-not-leak\n"},
 		{"legacy transport", base + "[Transport]\n"},
 		{"legacy peers", strings.Replace(base, "[Peer]", "[[Peer]]", 1)},

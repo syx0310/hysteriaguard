@@ -96,3 +96,20 @@ func TestPacketConnRoundTrip(t *testing.T) {
 		t.Fatalf("read = %x %v %v", buf[:read], addr, err)
 	}
 }
+
+func BenchmarkSalamanderDeobfuscate1400(b *testing.B) {
+	s, err := NewSalamander([]byte("benchmark-salamander-psk"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	plain := make([]byte, 1400)
+	wire := make([]byte, 1400+SalamanderSaltLen)
+	out := make([]byte, 1400)
+	s.Obfuscate(plain, wire)
+	b.SetBytes(1400)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = s.Deobfuscate(wire, out)
+	}
+}

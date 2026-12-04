@@ -64,6 +64,7 @@ hysteriaguard -version
 | `IgnoreClientBandwidth` | 布尔 | `false` | 服务端开关：忽略客户端声明的 `MaxTx`/`MaxRx`，向客户端通告 `auto` 并强制双方向均使用 BBR 拥塞控制。 |
 | `IdleTimeout` | 时长 | `90s` | QUIC `MaxIdleTimeout`（如 `30s`、`2m`）。当 `PersistentKeepalive = 0` 的 dial Peer 触发该超时后，自动进入零流量的 `dormant` 休眠态。 |
 | `DisablePMTUD` | 布尔 | `false` | 禁用 QUIC DPLPMTUD（`quic.Config.DisablePathMTUDiscovery`）。常态请保持 `false`；若开启后初始 QUIC 数据报上限无法承载 RFC 9484 要求的 1280 字节 IPv6 最小包，会话会快速失败并报错 `ErrMinimumMTUUnavailable`。 |
+| `DatagramGSO` | 布尔 | `false` | 开启带 WAN 子突发节奏控制的外层 QUIC UDP GSO 多包合并发送（`EnableDatagramGSOBatching`）。适合千兆/万兆高带宽场景降低单包 `sendmsg` 系统调用开销；常态默认 `false`。 |
 | `QLogDirectory` | 目录路径 | *(未设置)* | 排障用 QUIC/HTTP/3 qlog 输出目录（敏感请求头 `HysteriaGuard-Auth` 自动脱敏）。生产常态建议留空。 |
 
 ## 4. `[Peer]` 配置项参考
@@ -95,6 +96,7 @@ Peer 的**角色**与**鉴权模式**全部自动推导，无需手动填写 `Ro
 | 键名 | 类型 | 默认值 | 适用角色 | 说明与校验规则 |
 | --- | --- | --- | --- | --- |
 | `BBRProfile` | 枚举 | `standard` | Dial / Accept | 启用 BBR 拥塞控制时的激进程度档位：`standard`、`conservative` 或 `aggressive`。 |
+| `FECWarmup` | 布尔 | `false` | Dial / Accept | 开启会话初段有界 RS-v1 FEC 冗余预热（首个有效传输层丢包采样到达前，按每组 1 个校验分片发送，上限 48 个数据分片或 12 个校验分片），用于保护高延迟高丢包链路上的 TCP 慢启动首轮突发；常态默认 `false`。 |
 
 ### 支持的带宽单位
 `MaxTx` 与 `MaxRx` 接受 `auto`（等价于 `0` / BBR 回退）或 `<数值>[ ]<单位>`（换算后必须为精确整数字节/秒）：

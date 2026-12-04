@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	quiccongestion "github.com/apernet/quic-go/congestion"
 	"github.com/apernet/quic-go/monotime"
@@ -337,5 +338,59 @@ func TestNewControllerRejectsInvalidConfiguration(t *testing.T) {
 	}
 	if _, err := Install(nil, ControllerConfig{Selection: Selection{Algorithm: AlgorithmReno}}); err == nil {
 		t.Fatal("Install accepted a nil setter")
+	}
+}
+
+type stubRTTStats struct{}
+
+func (stubRTTStats) MinRTT() time.Duration                  { return 40 * time.Millisecond }
+func (stubRTTStats) LatestRTT() time.Duration               { return 40 * time.Millisecond }
+func (stubRTTStats) SmoothedRTT() time.Duration             { return 40 * time.Millisecond }
+func (stubRTTStats) MeanDeviation() time.Duration           { return 0 }
+func (stubRTTStats) MaxAckDelay() time.Duration             { return 0 }
+func (stubRTTStats) PTO(bool) time.Duration                 { return 40 * time.Millisecond }
+func (stubRTTStats) UpdateRTT(time.Duration, time.Duration) {}
+func (stubRTTStats) SetMaxAckDelay(time.Duration)           {}
+func (stubRTTStats) SetInitialRTT(time.Duration)            {}
+
+func TestReinstallRestoresControllerAndPreservesCumulativeStats(t *testing.T) {
+	setter := new(recordingSetter)
+	cfg := ControllerConfig{
+		Selection:              Selection{Algorithm: AlgorithmBBR},
+		BBRProfile:             bbr.ProfileConservative,
+		InstallState:           InstallStateFreshDefaultReno,
+		CurrentMaxDatagramSize: 1400,
+	}
+	installed, err := Install(setter, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed.SetRTTStatsProvider(stubRTTStats{})
+	now := monotime.Now()
+	installed.OnPacketSent(now, 1400, 1, 1400, true)
+	installed.OnCongestionEvent(1, 1400, 1400)
+
+	before, observed := Snapshot(installed)
+	if !observed || before.PacketsSent != 1 || before.PacketsLost != 1 || before.BytesLost != 1400 {
+		t.Fatalf("Snapshot before migration = %+v, observed=%v", before, observed)
+	}
+
+	// Simulate QUIC MigratedPath overwriting setter's active controller and resetting MTU to 1280.
+	setter.controller = nil
+	cfg.CurrentMaxDatagramSize = 1280
+	if err := Reinstall(setter, installed, cfg); err != nil {
+		t.Fatalf("Reinstall failed: %v", err)
+	}
+	if setter.controller != installed || setter.calls != 2 {
+		t.Fatalf("setter.controller = %v calls = %d, want reinstalled wrapper", setter.controller, setter.calls)
+	}
+
+	installed.OnPacketSent(now, 1280, 2, 1280, true)
+	after, observed := Snapshot(installed)
+	if !observed || after.PacketsSent != 2 || after.PacketsLost != 1 || after.BytesLost != 1400 {
+		t.Fatalf("Snapshot after migration = %+v, observed=%v", after, observed)
+	}
+	if want := quiccongestion.ByteCount(32 * 1280); after.CongestionWindow != want {
+		t.Fatalf("reinstalled BBR window = %d, want %d", after.CongestionWindow, want)
 	}
 }

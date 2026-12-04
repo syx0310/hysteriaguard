@@ -245,9 +245,17 @@ func (s *MetricsServer) Close(ctx context.Context) error {
 		started := s.started
 		s.mu.Unlock()
 		if started {
-			s.closeErr = s.server.Shutdown(ctx)
-			if s.closeErr != nil {
-				s.closeErr = errors.Join(s.closeErr, s.server.Close())
+			shutdownErr := s.server.Shutdown(ctx)
+			if shutdownErr != nil {
+				closeErr := s.server.Close()
+				if errors.Is(closeErr, http.ErrServerClosed) || errors.Is(closeErr, net.ErrClosed) {
+					closeErr = nil
+				}
+				if closeErr != nil {
+					s.closeErr = errors.Join(shutdownErr, closeErr)
+				} else if !errors.Is(shutdownErr, context.DeadlineExceeded) && !errors.Is(shutdownErr, context.Canceled) {
+					s.closeErr = shutdownErr
+				}
 			}
 			return
 		}

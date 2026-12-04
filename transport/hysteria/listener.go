@@ -38,14 +38,15 @@ func (l *admissionLease) release() {
 }
 
 type listenerRuntime struct {
-	manager    *Manager
-	run        *managerRun
-	packetConn net.PacketConn
-	transport  *quic.Transport
-	server     *session.Server
-	limiter    *authLimiter
-	admission  chan struct{}
-	closeOnce  sync.Once
+	manager         *Manager
+	run             *managerRun
+	packetConn      net.PacketConn
+	transport       *quic.Transport
+	server          *session.Server
+	limiter         *authLimiter
+	admission       chan struct{}
+	closeMasquerade func()
+	closeOnce       sync.Once
 }
 
 func (l *listenerRuntime) close() {
@@ -55,6 +56,9 @@ func (l *listenerRuntime) close() {
 	l.closeOnce.Do(func() {
 		if l.server != nil {
 			_ = l.server.Close()
+		}
+		if l.closeMasquerade != nil {
+			l.closeMasquerade()
 		}
 		if l.transport != nil {
 			_ = l.transport.Close()
@@ -131,14 +135,19 @@ func (m *Manager) startRunNetwork(run *managerRun) error {
 			return nil
 		}
 	}
+	masquerade, closeMasquerade := m.newMasqueradeHandler(run.spec)
+	listener.closeMasquerade = closeMasquerade
+	qLimits := m.runDatagramQueueLimits(run)
 	server, err := session.ListenServer(quicTransport, session.ServerConfig{
-		TLSConfig:    tlsConfig,
-		QUICConfig:   m.quicConfig(run, 0),
-		Path:         run.spec.transport.ConnectIPPath(),
-		Version:      connectip.CurrentVersion,
-		Limits:       run.limits,
-		Authenticate: listener.authenticate,
-		Masquerade:   run.spec.masquerade,
+		TLSConfig:                   tlsConfig,
+		QUICConfig:                  m.quicConfig(run, 0),
+		Path:                        run.spec.transport.ConnectIPPath(),
+		Version:                     connectip.CurrentVersion,
+		Limits:                      run.limits,
+		MaxStreamDatagramQueueLen:   qLimits.h3StreamLen,
+		MaxStreamDatagramQueueBytes: qLimits.h3StreamBytes,
+		Authenticate:                listener.authenticate,
+		Masquerade:                  masquerade,
 	})
 	if err != nil {
 		listener.close()
@@ -301,7 +310,8 @@ func (l *listenerRuntime) authenticate(ctx context.Context, connection session.A
 			Auto:           decision.Response.Auto,
 			BytesPerSecond: decision.Response.Limit,
 		},
-		FEC: negotiatedFEC,
+		FEC:                 negotiatedFEC,
+		MaxInnerPacketBytes: l.run.device.MaxInnerPacketSize,
 	}, nil
 }
 

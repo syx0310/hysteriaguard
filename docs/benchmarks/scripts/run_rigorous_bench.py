@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 """
-Rigorous isolated-netns benchmark orchestrator for HysteriaGuard vs Kernel WireGuard.
+Rigorous isolated-netns benchmark orchestrator for HysteriaGuard vs multiple baselines:
+  - direct: Linux kernel unencapsulated veth routing baseline
+  - wg-kernel / wg-kernel-mtu1420: Linux native kernel WireGuard (wireguard.ko)
+  - wg-go: Official userspace WireGuard-Go (WireGuard/wireguard-go)
+  - wg-quic / wg-quic-sal: RC-CHN/wg-quic (WireGuard over QUIC + FEC + Salamander)
+  - hy2-bbr(-sal) / hy2-brutal(-sal): Official Hysteria 2 + client TUN (sing-tun)
+  - hg-bbr(-sal/-mtu1380) / hg-brutal(-sal): HysteriaGuard (HTTP/3 CONNECT-IP L3)
 
 Designed to run on a Linux host with passwordless sudo, producing reproducible
 per-second CSV curves, paired netem PRNG seeds (via kernel TCA_NETEM_PRNG_SEED),
-receiver-verified TCP_INFO bytes_acked, userspace & host-wide CPU-seconds/GB,
-peak RSS, outer wire bytes/GB, router queue backlog/drops, and HysteriaGuard
-/metrics deltas.
+receiver-verified TCP_INFO bytes_acked and server-delivered goodput, userspace &
+host-wide CPU-seconds/GB, peak RSS, outer wire bytes/GB, router queue backlog/drops,
+and HysteriaGuard /metrics deltas.
 
-Includes 4 preflight regression gates executed prior to the main benchmark matrix:
-  1. IPv6 1280-byte delivery (outer MTU 1500, normal & Salamander, KeepAlive=0),
-     outer MTU 1320 fail-close, and DisablePMTUD=true fail-fast.
-  2. Linux full-tunnel 0.0.0.0/0 under strict rp_filter=1 with CONNMARK cleanup.
-  3. Dormant wakeup first ordinary bulk UDP packet delivery over 650 ms RTT.
-  4. FEC silent-tail 25 ms hold-limit release under packet loss.
+Includes 12 preflight regression gates executed prior to the main benchmark matrix.
 
 Usage:
   sudo python3 run_rigorous_bench.py --work-dir /dev/shm/hg-bench \
-      --out-dir /dev/shm/hg-bench/results --repo-dir /dev/shm/hg-bench/src \
+      --out-dir /dev/shm/hg-bench/results --repo-dir /home/siyixuan/codes/hysteriaguard-dev \
       --suites preflight,calibration,unthrottled,main,specials
 """
 
 import argparse
+import base64
 import csv
 import fcntl
 import json
@@ -67,6 +69,13 @@ HG_METRIC_KEYS = [
     "fec_shards_sent_total", "fec_packets_recovered_total",
     "priority_packets_sent_total", "priority_duplicates_sent_total",
     "stale_drops_total", "ecn_marked_total",
+    "tx_enqueue_overflow_drops_total", "tx_codel_max_age_drops_total",
+    "tx_codel_target_drops_total", "tx_warmup_holds_total",
+    "tx_warmup_overflow_drops_total", "quic_rcv_overflow_drops_total",
+    "h3_stream_overflow_drops_total", "quic_snd_full_waits_total",
+    "quic_packer_fit_drops_total", "quic_packer_peek_drops_total",
+    "quic_mtu_too_large_drops_total", "rx_policer_drops_total",
+    "ipv4_tx_fragments_total", "rx_oversized_ptb_total",
     "inner_mtu_bytes", "cwnd_bytes", "rtt_nanos", "session_active",
 ]
 
@@ -206,18 +215,55 @@ assert got == seed_val, f"seed readback mismatch: got={{got}} want={{seed_val}}"
 # Kernel WireGuard Generic Netlink Helper (no external `wg` binary required)
 # ============================================================================
 
-def gen_x25519_keypair():
-    """Generate raw 32-byte X25519 (private, public) keypair via OpenSSL DER."""
+def gen_x25519_keypair(wg_quic_bin=None):
+    """Generate clamped Curve25519 (private_bytes, public_bytes) usable by kernel WG, wireguard-go, and wg-quic."""
+    if wg_quic_bin and os.path.exists(wg_quic_bin):
+        priv_b64 = sh([str(wg_quic_bin), "genkey"]).stdout.strip()
+        pub_b64 = subprocess.run(
+            [str(wg_quic_bin), "pubkey"],
+            input=priv_b64 + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        return base64.b64decode(priv_b64), base64.b64decode(pub_b64)
     priv_der = subprocess.check_output(
         ["openssl", "genpkey", "-algorithm", "X25519", "-outform", "DER"],
         stderr=subprocess.DEVNULL,
     )
+    priv_arr = bytearray(priv_der[-32:])
+    priv_arr[0] &= 248
+    priv_arr[31] &= 127
+    priv_arr[31] |= 64
+    clamped_der = priv_der[:-32] + bytes(priv_arr)
     pub_der = subprocess.check_output(
         ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
-        input=priv_der,
+        input=clamped_der,
         stderr=subprocess.DEVNULL,
     )
-    return priv_der[-32:], pub_der[-32:]
+    return bytes(priv_arr), pub_der[-32:]
+
+
+def configure_wg_uapi(ifname, cfg_text, timeout_s=6.0):
+    """Configure userspace wireguard-go via /var/run/wireguard/<ifname>.sock UAPI."""
+    sock_path = f"/var/run/wireguard/{ifname}.sock"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if os.path.exists(sock_path):
+            break
+        time.sleep(0.03)
+    if not os.path.exists(sock_path):
+        raise RuntimeError(f"wireguard-go UAPI socket not found: {sock_path}")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(3.0)
+        s.connect(sock_path)
+        s.sendall(("set=1\n" + cfg_text.strip() + "\n\n").encode())
+        resp = s.recv(4096).decode(errors="replace")
+    finally:
+        s.close()
+    if "errno=0" not in resp:
+        raise RuntimeError(f"wireguard-go UAPI set failed on {ifname}: {resp!r}")
 
 
 def configure_kernel_wg_in_ns(ns, ifname, priv_hex, listen_port, peer_pub_hex, endpoint_ip, endpoint_port, allowed_cidrs):
@@ -395,7 +441,7 @@ def diff_metrics(before, after):
 # Environment Setup: Certs, Keys, Modern .conf Config Generators
 # ============================================================================
 
-def prepare_credentials(work_dir):
+def prepare_credentials(work_dir, wg_quic_bin=None):
     cred_dir = Path(work_dir) / "creds"
     cred_dir.mkdir(parents=True, exist_ok=True)
     cert = cred_dir / "server.crt"
@@ -416,15 +462,19 @@ def prepare_credentials(work_dir):
     tok.write_text(BENCH_TOKEN + "\n")
     os.chmod(tok, 0o600)
 
-    wg_keys_path = cred_dir / "wg_kernel_keys.json"
+    wg_keys_path = cred_dir / "wg_all_keys.json"
     if not wg_keys_path.exists():
-        c_priv, c_pub = gen_x25519_keypair()
-        s_priv, s_pub = gen_x25519_keypair()
+        c_priv, c_pub = gen_x25519_keypair(wg_quic_bin)
+        s_priv, s_pub = gen_x25519_keypair(wg_quic_bin)
         wg_keys_path.write_text(json.dumps({
             "client_priv_hex": c_priv.hex(),
             "client_pub_hex": c_pub.hex(),
             "server_priv_hex": s_priv.hex(),
             "server_pub_hex": s_pub.hex(),
+            "client_priv_b64": base64.b64encode(c_priv).decode(),
+            "client_pub_b64": base64.b64encode(c_pub).decode(),
+            "server_priv_b64": base64.b64encode(s_priv).decode(),
+            "server_pub_b64": base64.b64encode(s_pub).decode(),
         }, indent=2))
     wg_keys = json.loads(wg_keys_path.read_text())
     return {
@@ -444,6 +494,8 @@ def render_hg_configs(
     salamander="",
     idle_timeout="90s",
     disable_pmtud=False,
+    datagram_gso=False,
+    fec_warmup=False,
     full_tunnel=False,
     sanitized=False,
 ):
@@ -456,8 +508,11 @@ def render_hg_configs(
     bw_lines = ""
     if mode == "brutal":
         bw_lines = f"MaxTx = {brutal_rate}\nMaxRx = {brutal_rate}\n"
+    if fec_warmup:
+        bw_lines += "FECWarmup = true\n"
     sal_line = f"Salamander = {sal_ref}\n" if sal_ref else ""
     pmtud_line = "DisablePMTUD = true\n" if disable_pmtud else ""
+    gso_line = "DatagramGSO = true\n" if datagram_gso else ""
     cli_allowed = "0.0.0.0/0, ::/0" if full_tunnel else "10.70.0.1/32, fd00:70::1/128"
 
     server_cfg = f"""[Interface]
@@ -469,7 +524,7 @@ TLSCert = {cert_ref}
 TLSKey = {key_ref}
 IdleTimeout = {idle_timeout}
 MetricsListenAddress = 127.0.0.1:9091
-{sal_line}{pmtud_line}
+{sal_line}{pmtud_line}{gso_line}
 [Peer]
 Token = {tok_ref}
 AllowedIPs = 10.70.0.2/32, fd00:70::2/128
@@ -481,7 +536,7 @@ Address = 10.70.0.2/24, fd00:70::2/64
 MTU = {mtu}
 IdleTimeout = {idle_timeout}
 MetricsListenAddress = 127.0.0.1:9090
-{sal_line}{pmtud_line}
+{sal_line}{pmtud_line}{gso_line}
 [Peer]
 Endpoint = 10.99.2.2:4433
 ServerName = bench.test
@@ -489,6 +544,96 @@ CAFile = {cert_ref}
 Token = {tok_ref}
 AllowedIPs = {cli_allowed}
 {bw_lines}"""
+    return server_cfg, client_cfg
+
+
+def render_wgq_configs(creds, obfs="none", mtu=1280, sanitized=False):
+    """Render RC-CHN/wg-quic v0.4.6 configs."""
+    k = creds["wg_keys"]
+    s_priv = "<REDACTED_SERVER_PRIVKEY>" if sanitized else k["server_priv_b64"]
+    c_priv = "<REDACTED_CLIENT_PRIVKEY>" if sanitized else k["client_priv_b64"]
+    s_pub = "<REDACTED_SERVER_PUBKEY>" if sanitized else k["server_pub_b64"]
+    c_pub = "<REDACTED_CLIENT_PUBKEY>" if sanitized else k["client_pub_b64"]
+
+    server_cfg = f"""# wg-quic: carrier = quic
+# wg-quic: congestion = auto
+# wg-quic: fec = auto
+# wg-quic: obfs = {obfs}
+[Interface]
+PrivateKey = {s_priv}
+ListenPort = 4433
+MTU = {mtu}
+
+[Peer]
+PublicKey = {c_pub}
+AllowedIPs = 10.70.0.2/32, fd00:70::2/128
+"""
+    client_cfg = f"""# wg-quic: carrier = quic
+# wg-quic: congestion = auto
+# wg-quic: fec = auto
+# wg-quic: obfs = {obfs}
+[Interface]
+PrivateKey = {c_priv}
+MTU = {mtu}
+
+[Peer]
+PublicKey = {s_pub}
+Endpoint = 10.99.2.2:4433
+AllowedIPs = 10.70.0.1/32, fd00:70::1/128
+PersistentKeepalive = 10
+"""
+    return server_cfg, client_cfg
+
+
+def render_hy2_configs(creds, mode="bbr", mtu=1280, brutal_rate="100 mbps", salamander="", sanitized=False):
+    """Render official Hysteria 2 (app/v2.9.3) server & client TUN YAML configs."""
+    cert_ref = "<REDACTED_CERT_PEM>" if sanitized else creds["cert"]
+    key_ref = "<REDACTED_KEY_PEM>" if sanitized else creds["key"]
+    auth_pw = "<REDACTED_AUTH_PASSWORD>" if sanitized else BENCH_TOKEN
+    sal_pw = "<REDACTED_SALAMANDER_PSK>" if (sanitized and salamander) else salamander
+
+    obfs_block = ""
+    if sal_pw:
+        obfs_block = f"""obfs:
+  type: salamander
+  salamander:
+    password: {sal_pw}
+"""
+    bw_block = ""
+    if mode == "brutal":
+        bw_norm = brutal_rate.lower()
+        bw_block = f"""bandwidth:
+  up: {bw_norm}
+  down: {bw_norm}
+"""
+
+    server_cfg = f"""listen: 10.99.2.2:4433
+tls:
+  cert: {cert_ref}
+  key: {key_ref}
+auth:
+  type: password
+  password: {auth_pw}
+{obfs_block}congestion:
+  type: bbr
+  bbrProfile: standard
+{bw_block}ignoreClientBandwidth: false
+"""
+    client_cfg = f"""server: 10.99.2.2:4433
+auth: {auth_pw}
+tls:
+  sni: bench.test
+  ca: {cert_ref}
+{obfs_block}congestion:
+  type: bbr
+  bbrProfile: standard
+{bw_block}tun:
+  name: hy0
+  mtu: {mtu}
+  address:
+    ipv4: 100.100.100.101/30
+    ipv6: 2001::ffff:ffff:ffff:fff1/126
+"""
     return server_cfg, client_cfg
 
 
@@ -506,6 +651,7 @@ class NetnsRig:
         self.outer_mtu = outer_mtu
         self.strict_rp_filter = strict_rp_filter
         self.procs = []
+        self.uapi_socks = []
 
     def __enter__(self):
         self._created_host_veths = []
@@ -573,9 +719,9 @@ class NetnsRig:
                 sh(netns_cmd(ns, ["sysctl", "-qw", f"net.ipv4.tcp_wmem={TUNED_TCP_WMEM}"]))
         return self
 
-    def spawn(self, ns, args, log_path=None):
+    def spawn(self, ns, args, log_path=None, env=None):
         f = open(log_path, "w") if log_path else subprocess.DEVNULL
-        p = subprocess.Popen(netns_cmd(ns, args), stdout=f, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.Popen(netns_cmd(ns, args), stdout=f, stderr=subprocess.STDOUT, text=True, env=env)
         self.procs.append((p, f))
         return p
 
@@ -606,6 +752,11 @@ class NetnsRig:
 
     def __exit__(self, exc_type, exc, tb):
         self.cleanup_procs()
+        for sock_p in self.uapi_socks:
+            try:
+                os.unlink(sock_p)
+            except OSError:
+                pass
         for ns in (self.ns_c, self.ns_r, self.ns_s):
             sh(["ip", "netns", "del", ns], check=False)
 
@@ -644,6 +795,36 @@ def wait_for_hg_active(ns, port, timeout_s=10.0):
     return None
 
 
+def wait_for_tcp_banner(ns_c, target_ip, port, timeout_s=20.0):
+    """Wait in a single ns_c Python process until TCP connect + 2-byte server banner succeeds."""
+    code = f"""
+import socket, time
+deadline = time.monotonic() + {float(timeout_s)}
+t0 = time.monotonic()
+while time.monotonic() < deadline:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.2)
+    try:
+        s.connect(({target_ip!r}, {int(port)}))
+        d = s.recv(4)
+        s.close()
+        if d.startswith(b"OK"):
+            print(round((time.monotonic() - t0) * 1000.0, 2))
+            raise SystemExit(0)
+    except Exception:
+        try:
+            s.close()
+        except Exception:
+            pass
+    time.sleep(0.04)
+raise SystemExit(1)
+"""
+    r = sh(netns_cmd(ns_c, ["python3", "-c", code]), check=False, timeout=timeout_s + 5.0)
+    if r.returncode == 0 and r.stdout.strip():
+        return float(r.stdout.strip())
+    return None
+
+
 def start_tunnel(rig, contender, bins, creds, tmp_dir, mtu=1280, brutal_rate="100 Mbps"):
     """Start server & client for contender. Returns (server_proc, client_proc, target_ip, is_hg, log_paths, ready_ms)."""
     if contender == "direct":
@@ -676,18 +857,143 @@ def start_tunnel(rig, contender, bins, creds, tmp_dir, mtu=1280, brutal_rate="10
         sh(netns_cmd(rig.ns_c, ["ip", "-6", "addr", "add", "fd00:70::2/64", "dev", "wg0"]))
         sh(netns_cmd(rig.ns_c, ["ip", "link", "set", "wg0", "mtu", str(wg_mtu), "up"]))
 
-        ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=25.0)
+        ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=35.0)
         ready_ms = round((time.time() - t0) * 1000.0, 2) if ready_delta is not None else None
         return None, None, "10.70.0.1", False, {}, ready_ms
 
     s_log = Path(tmp_dir) / "server.log"
     c_log = Path(tmp_dir) / "client.log"
 
+    if contender.startswith("wg-go"):
+        k = creds["wg_keys"]
+        uid = f"{os.getpid() % 10000}_{int(time.monotonic_ns()) & 0xfff:03x}"
+        if_s, if_c = f"wgs{uid}", f"wgc{uid}"
+        rig.uapi_socks.extend([f"/var/run/wireguard/{if_s}.sock", f"/var/run/wireguard/{if_c}.sock"])
+        env = dict(os.environ, WG_PROCESS_FOREGROUND="1")
+
+        s_proc = rig.spawn(rig.ns_s, [bins["wg-go"], "-f", if_s], s_log, env=env)
+        if not wait_for_iface(rig.ns_s, if_s):
+            return s_proc, None, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
+        configure_wg_uapi(
+            if_s,
+            f"private_key={k['server_priv_hex']}\nlisten_port=51820\n"
+            f"public_key={k['client_pub_hex']}\nallowed_ip=10.70.0.2/32\nallowed_ip=fd00:70::2/128",
+        )
+        sh(netns_cmd(rig.ns_s, ["ip", "addr", "add", "10.70.0.1/24", "dev", if_s]))
+        sh(netns_cmd(rig.ns_s, ["ip", "-6", "addr", "add", "fd00:70::1/64", "dev", if_s]))
+        sh(netns_cmd(rig.ns_s, ["ip", "link", "set", if_s, "mtu", str(mtu), "up"]))
+
+        t0 = time.time()
+        c_proc = rig.spawn(rig.ns_c, [bins["wg-go"], "-f", if_c], c_log, env=env)
+        if not wait_for_iface(rig.ns_c, if_c):
+            return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
+        configure_wg_uapi(
+            if_c,
+            f"private_key={k['client_priv_hex']}\n"
+            f"public_key={k['server_pub_hex']}\nendpoint=10.99.2.2:51820\n"
+            f"allowed_ip=10.70.0.1/32\nallowed_ip=fd00:70::1/128",
+        )
+        sh(netns_cmd(rig.ns_c, ["ip", "addr", "add", "10.70.0.2/24", "dev", if_c]))
+        sh(netns_cmd(rig.ns_c, ["ip", "-6", "addr", "add", "fd00:70::2/64", "dev", if_c]))
+        sh(netns_cmd(rig.ns_c, ["ip", "link", "set", if_c, "mtu", str(mtu), "up"]))
+
+        ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=35.0)
+        ready_ms = round((time.time() - t0) * 1000.0, 2) if ready_delta is not None else None
+        return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, ready_ms
+
+    if contender.startswith("wg-quic"):
+        obfs = "salamander" if "-sal" in contender else "none"
+        uid = f"{os.getpid() % 10000}_{int(time.monotonic_ns()) & 0xfff:03x}"
+        if_s, if_c = f"wgqs{uid}", f"wgqc{uid}"
+        rig.uapi_socks.extend([f"/var/run/wireguard/{if_s}.sock", f"/var/run/wireguard/{if_c}.sock"])
+
+        s_cfg, c_cfg = render_wgq_configs(creds, obfs=obfs, mtu=mtu)
+        s_conf = Path(tmp_dir) / "wgq_server.conf"
+        c_conf = Path(tmp_dir) / "wgq_client.conf"
+        s_conf.write_text(s_cfg)
+        c_conf.write_text(c_cfg)
+
+        s_proc = rig.spawn(rig.ns_s, [bins["wg-quic"], "run", str(s_conf), "--name", if_s], s_log)
+        if not wait_for_iface(rig.ns_s, if_s):
+            return s_proc, None, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
+        sh(netns_cmd(rig.ns_s, ["ip", "addr", "add", "10.70.0.1/24", "dev", if_s]))
+        sh(netns_cmd(rig.ns_s, ["ip", "-6", "addr", "add", "fd00:70::1/64", "dev", if_s]))
+        sh(netns_cmd(rig.ns_s, ["ip", "link", "set", if_s, "mtu", str(mtu), "up"]))
+
+        t0 = time.time()
+        c_proc = rig.spawn(rig.ns_c, [bins["wg-quic"], "run", str(c_conf), "--name", if_c], c_log)
+        if not wait_for_iface(rig.ns_c, if_c):
+            return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
+        sh(netns_cmd(rig.ns_c, ["ip", "addr", "add", "10.70.0.2/24", "dev", if_c]))
+        sh(netns_cmd(rig.ns_c, ["ip", "-6", "addr", "add", "fd00:70::2/64", "dev", if_c]))
+        sh(netns_cmd(rig.ns_c, ["ip", "link", "set", if_c, "mtu", str(mtu), "up"]))
+
+        ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=35.0)
+        ready_ms = round((time.time() - t0) * 1000.0, 2) if ready_delta is not None else None
+        return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, ready_ms
+
+    if contender.startswith("hy2-"):
+        mode = "brutal" if "brutal" in contender else "bbr"
+        sal = BENCH_SALAMANDER if "-sal" in contender else ""
+        hy_rate = "10 gbps" if "-10g" in contender else brutal_rate.lower()
+        s_cfg, c_cfg = render_hy2_configs(creds, mode=mode, mtu=mtu, brutal_rate=hy_rate, salamander=sal)
+        s_conf = Path(tmp_dir) / "hy2_server.yaml"
+        c_conf = Path(tmp_dir) / "hy2_client.yaml"
+        s_conf.write_text(s_cfg)
+        c_conf.write_text(c_cfg)
+
+        sh(netns_cmd(rig.ns_s, ["ip", "addr", "add", "10.70.0.1/32", "dev", "lo"]), check=False)
+        sh(netns_cmd(rig.ns_s, ["ip", "-6", "addr", "add", "fd00:70::1/128", "dev", "lo"]), check=False)
+
+        banner_srv_code = (
+            "import socket\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "s.bind(('10.70.0.1', 5209)); s.listen(8); s.settimeout(25.0)\n"
+            "while True:\n"
+            "    try:\n"
+            "        c, _ = s.accept(); c.sendall(b'OK\\n'); c.close()\n"
+            "    except Exception:\n"
+            "        break\n"
+        )
+        banner_proc = subprocess.Popen(
+            netns_cmd(rig.ns_s, ["python3", "-c", banner_srv_code]),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            s_proc = rig.spawn(
+                rig.ns_s,
+                [bins["hy2"], "--disable-update-check", "server", "-c", str(s_conf)],
+                s_log,
+            )
+            time.sleep(0.15)
+            t0 = time.time()
+            c_proc = rig.spawn(
+                rig.ns_c,
+                [bins["hy2"], "--disable-update-check", "client", "-c", str(c_conf)],
+                c_log,
+            )
+            if not wait_for_iface(rig.ns_c, "hy0", timeout_s=10.0):
+                return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, None
+            sh(netns_cmd(rig.ns_c, ["ip", "route", "replace", "10.70.0.1/32", "dev", "hy0"]))
+            sh(netns_cmd(rig.ns_c, ["ip", "-6", "route", "replace", "fd00:70::1/128", "dev", "hy0"]))
+            probe_ok = wait_for_tcp_banner(rig.ns_c, "10.70.0.1", 5209, timeout_s=20.0)
+            ready_ms = round((time.time() - t0) * 1000.0, 2) if probe_ok is not None else None
+        finally:
+            banner_proc.terminate()
+            try:
+                banner_proc.wait(timeout=1.0)
+            except Exception:
+                banner_proc.kill()
+        return s_proc, c_proc, "10.70.0.1", False, {"server": str(s_log), "client": str(c_log)}, ready_ms
+
     # HysteriaGuard variants: hg-bbr, hg-bbr-sal, hg-bbr-mtu1380, hg-brutal, hg-brutal-sal,
     # hg-brutal-10g, hg-brutal-10g-sal
     hg_bin = bins["hg"]
     mode = "brutal" if "brutal" in contender else "bbr"
     sal = BENCH_SALAMANDER if "-sal" in contender else ""
+    datagram_gso = "-gso" in contender
+    fec_warmup = "-fecwarmup" in contender
     hg_mtu = mtu
     if contender.endswith("-mtu1380"):
         hg_mtu = 1380
@@ -695,7 +1001,8 @@ def start_tunnel(rig, contender, bins, creds, tmp_dir, mtu=1280, brutal_rate="10
         brutal_rate = "10 Gbps"
 
     s_cfg, c_cfg = render_hg_configs(
-        creds, mode=mode, mtu=hg_mtu, brutal_rate=brutal_rate, salamander=sal
+        creds, mode=mode, mtu=hg_mtu, brutal_rate=brutal_rate, salamander=sal,
+        datagram_gso=datagram_gso, fec_warmup=fec_warmup,
     )
     s_conf = Path(tmp_dir) / "hg_server.conf"
     c_conf = Path(tmp_dir) / "hg_client.conf"
@@ -715,7 +1022,7 @@ def start_tunnel(rig, contender, bins, creds, tmp_dir, mtu=1280, brutal_rate="10
     if not wait_for_iface(rig.ns_c, "hg0"):
         return s_proc, c_proc, "10.70.0.1", True, {"server": str(s_log), "client": str(c_log)}, None
 
-    ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=15.0)
+    ready_delta = wait_for_ping(rig.ns_c, "10.70.0.1", timeout_s=35.0)
     ready_ms = round((time.time() - t0) * 1000.0, 2) if ready_delta is not None else None
     return s_proc, c_proc, "10.70.0.1", True, {"server": str(s_log), "client": str(c_log)}, ready_ms
 
@@ -740,8 +1047,11 @@ class BenchRunner:
         self.bins = {
             "benchtool": str(self.work_dir / "bin" / "benchtool"),
             "hg": str(self.work_dir / "bin" / "hysteriaguard"),
+            "wg-go": str(self.work_dir / "bin" / "wireguard-go"),
+            "wg-quic": str(self.work_dir / "bin" / "wg-quic"),
+            "hy2": str(self.work_dir / "bin" / "hysteria"),
         }
-        self.creds = prepare_credentials(self.work_dir)
+        self.creds = prepare_credentials(self.work_dir, self.bins["wg-quic"])
         self.runs_jsonl = self.raw_dir / "runs.jsonl"
         self.completed = set()
         if self.runs_jsonl.exists():
@@ -767,6 +1077,19 @@ class BenchRunner:
             s, c = render_hg_configs(self.creds, mode=mode, mtu=1280, salamander=sal, sanitized=True)
             (self.cfg_dir / f"{label}_server.conf").write_text(s)
             (self.cfg_dir / f"{label}_client.conf").write_text(c)
+        for label, obfs in [("wg_quic", "none"), ("wg_quic_sal", "salamander")]:
+            s, c = render_wgq_configs(self.creds, obfs=obfs, mtu=1280, sanitized=True)
+            (self.cfg_dir / f"{label}_server.conf").write_text(s)
+            (self.cfg_dir / f"{label}_client.conf").write_text(c)
+        for label, mode, sal in [
+            ("hy2_bbr", "bbr", ""),
+            ("hy2_bbr_sal", "bbr", BENCH_SALAMANDER),
+            ("hy2_brutal", "brutal", ""),
+            ("hy2_brutal_sal", "brutal", BENCH_SALAMANDER),
+        ]:
+            s, c = render_hy2_configs(self.creds, mode=mode, mtu=1280, salamander=sal, sanitized=True)
+            (self.cfg_dir / f"{label}_server.yaml").write_text(s)
+            (self.cfg_dir / f"{label}_client.yaml").write_text(c)
         (self.cfg_dir / "seeds.json").write_text(json.dumps(
             {str(k): {"fwd_seed": hex(v[0]), "rev_seed": hex(v[1])} for k, v in SEED_PAIRS.items()},
             indent=2,
@@ -779,6 +1102,8 @@ class BenchRunner:
             if r.returncode == 0:
                 hg_commit = r.stdout.strip()
         wg_ver = sh("modinfo -F version wireguard 2>/dev/null || echo builtin", check=False).stdout.strip()
+        wggo_ver = sh([self.bins["wg-go"], "--version"], check=False).stdout.splitlines()[0] if os.path.exists(self.bins["wg-go"]) else "absent"
+        wgq_ver = sh([self.bins["wg-quic"], "version"], check=False).stdout.strip() if os.path.exists(self.bins["wg-quic"]) else "absent"
         info = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "uname": sh("uname -a").stdout.strip(),
@@ -786,6 +1111,9 @@ class BenchRunner:
             "benchtool_version": sh([self.bins["benchtool"], "version"]).stdout.strip(),
             "hg_commit": hg_commit,
             "kernel_wireguard_version": wg_ver,
+            "wireguard_go_version": wggo_ver,
+            "wg_quic_version": wgq_ver,
+            "hysteria2_version": "app/v2.9.3" if os.path.exists(self.bins["hy2"]) else "absent",
             "host_defaults": {
                 "tcp_congestion_control": read_sysctl("net.ipv4.tcp_congestion_control"),
                 "tcp_rmem": read_sysctl("net.ipv4.tcp_rmem"),
@@ -813,12 +1141,13 @@ class BenchRunner:
         if rec.get("status") == "ok":
             self.completed.add(rec["run_id"])
         status = rec.get("status", "?")
-        mbps = rec.get("full_mbps", rec.get("mbps", "-"))
+        mbps = rec.get("delivered_mbps", rec.get("full_mbps", rec.get("mbps", "-")))
         rtt = rec.get("avg_rtt_ms", "-")
         extra = ""
         if "last_8s_mbps" in rec:
             extra = (
-                f" last8s={rec['last_8s_mbps']} rx_tx={rec.get('rx_tx_ratio','-')}"
+                f" sender={rec.get('full_mbps','-')} rx_mbps={rec.get('receiver_mbps','-')}"
+                f" rx_tx={rec.get('rx_tx_ratio','-')}"
                 f" cpu/GB={rec.get('cpu_sec_per_gb','-')} hostCPU/GB={rec.get('host_cpu_sec_per_gb','-')}"
                 f" wire/GB={rec.get('outer_gb_per_gb','-')}"
             )
@@ -1188,6 +1517,15 @@ print(ok)
                 stop_mon = threading.Event()
                 peak_backlog = {"fwd_pkts": 0, "rev_pkts": 0}
                 metrics_trace = []
+                phase_rx_snaps = {}
+
+                def read_server_rx_bytes():
+                    code = "import json,urllib.request; print(json.loads(urllib.request.urlopen('http://127.0.0.1:5202/stats',timeout=1).read().decode()).get('rx_bytes',0))"
+                    r = sh(netns_cmd(rig.ns_s, ["python3", "-c", code]), check=False)
+                    try:
+                        return int(r.stdout.strip())
+                    except Exception:
+                        return 0
 
                 def monitor_loop():
                     t_start = time.time()
@@ -1204,12 +1542,16 @@ print(ok)
                         if time_varying:
                             if phase == 0 and elapsed >= 15.0:
                                 phase = 1
+                                phase_rx_snaps["t15_bytes"] = read_server_rx_bytes()
+                                phase_rx_snaps["t15_s"] = elapsed
                                 configure_netem(rig.ns_r, "veth_rs", delay_ms=half_delay, rate_mbit=rate_mbit,
                                                 limit_pkts=limit_pkts, loss_spec="loss random 10%", seed=fwd_seed)
                                 configure_netem(rig.ns_r, "veth_rc", delay_ms=half_delay, rate_mbit=rate_mbit,
                                                 limit_pkts=limit_pkts, loss_spec="loss random 10%", seed=rev_seed)
                             elif phase == 1 and elapsed >= 30.0:
                                 phase = 2
+                                phase_rx_snaps["t30_bytes"] = read_server_rx_bytes()
+                                phase_rx_snaps["t30_s"] = elapsed
                                 configure_netem(rig.ns_r, "veth_rs", delay_ms=half_delay, rate_mbit=rate_mbit,
                                                 limit_pkts=limit_pkts, loss_spec=None, seed=None)
                                 configure_netem(rig.ns_r, "veth_rc", delay_ms=half_delay, rate_mbit=rate_mbit,
@@ -1337,7 +1679,20 @@ print(ok)
 
                 tsum = json.loads(sum_json.read_text())
                 bytes_acked = tsum.get("sender_bytes_acked", 0)
+                receiver_bytes = tsum.get("receiver_bytes", 0)
+                receiver_stats_ok = bool(tsum.get("receiver_stats_ok", receiver_bytes > 0))
+                if not receiver_stats_ok:
+                    local_rx = read_server_rx_bytes()
+                    if local_rx > 0 or bytes_acked == 0 or mid_pmtu_downgrade:
+                        receiver_bytes = local_rx
+                        receiver_stats_ok = True
+                is_l4_proxy = contender.startswith("hy2-")
                 gb_acked = bytes_acked / 1e9 if bytes_acked > 0 else 0.0
+                gb_received = receiver_bytes / 1e9 if receiver_bytes > 0 else 0.0
+                effective_gb = gb_received if (is_l4_proxy and gb_received > 0) else gb_acked
+                receiver_mbps = round(receiver_bytes * 8.0 / (float(duration_s) * 1e6), 3) if duration_s > 0 else 0.0
+                full_mbps = tsum.get("full_mbps", 0)
+                delivered_mbps = receiver_mbps if is_l4_proxy else full_mbps
 
                 outer_fwd_bytes = max(0, if_fwd_1["tx_bytes"] - if_fwd_0["tx_bytes"])
                 outer_rev_bytes = max(0, if_rev_1["tx_bytes"] - if_rev_0["tx_bytes"])
@@ -1348,27 +1703,26 @@ print(ok)
 
                 effective_mtu = 1420 if contender.endswith("-mtu1420") else (1380 if contender.endswith("-mtu1380") else mtu)
                 connected = (tsum.get("connected_streams", 0) == streams)
-                receiver_stats_ok = bool(tsum.get("receiver_stats_ok", tsum.get("receiver_bytes", 0) > 0))
-                stats_complete = receiver_stats_ok and (bytes_acked == 0 or tsum.get("receiver_bytes", 0) > 0)
+                stats_complete = receiver_stats_ok and (bytes_acked == 0 or receiver_bytes > 0 or mid_pmtu_downgrade)
                 assertion_passed = True
                 assertion_reason = ""
                 if bytes_acked == 0:
                     assertion_passed = False
                     assertion_reason = "zero_sender_bytes_acked"
-                elif mid_pmtu_downgrade:
+                elif mid_pmtu_downgrade and is_hg:
                     iv = tsum.get("interval_mbps", [])
                     tail4 = sum(iv[-4:]) / max(1, len(iv[-4:])) if iv else 0.0
                     trace_mtus = [
                         t["inner_mtu"] for t in metrics_trace
                         if t.get("pmtu_dropped") and t.get("inner_mtu", 0) > 0
                     ]
-                    if is_hg and m_c_1.get("inner_mtu_bytes", 0) > 0:
+                    if m_c_1.get("inner_mtu_bytes", 0) > 0:
                         trace_mtus.append(m_c_1["inner_mtu_bytes"])
                     min_inner = min(trace_mtus) if trace_mtus else effective_mtu
                     if tail4 < 5.0:
                         assertion_passed = False
                         assertion_reason = f"mid_pmtu_downgrade_not_recovered(tail4={tail4:.2f}Mbps)"
-                    elif is_hg and min_inner >= effective_mtu:
+                    elif min_inner >= effective_mtu:
                         assertion_passed = False
                         assertion_reason = f"mid_pmtu_downgrade_inner_mtu_unchanged({min_inner})"
                 if connected and stats_complete and assertion_passed:
@@ -1384,6 +1738,7 @@ print(ok)
                     "run_id": run_id,
                     "suite": suite,
                     "contender": contender,
+                    "is_l4_proxy": is_l4_proxy,
                     "rate_mbit": rate_mbit,
                     "rtt_ms": rtt_ms,
                     "fwd_loss": fwd_loss_spec or "0%",
@@ -1408,15 +1763,18 @@ print(ok)
                     "tcp_connect_max_ms": tsum.get("connect_max_ms", 0),
                     "failed_streams": tsum.get("failed_streams", 0),
                     "sender_bytes_acked": bytes_acked,
-                    "receiver_bytes": tsum.get("receiver_bytes", 0),
+                    "receiver_bytes": receiver_bytes,
                     "rx_tx_ratio": tsum.get("rx_tx_ratio", 0),
-                    "full_mbps": tsum.get("full_mbps", 0),
+                    "full_mbps": full_mbps,
+                    "receiver_mbps": receiver_mbps,
+                    "delivered_mbps": delivered_mbps,
                     "first_8s_mbps": tsum.get("first_8s_mbps", 0),
                     "last_half_mbps": tsum.get("last_half_mbps", 0),
                     "last_8s_mbps": tsum.get("last_8s_mbps", 0),
                     "total_retrans": tsum.get("total_retrans", 0),
-                    "avg_rtt_ms": tsum.get("avg_rtt_ms", 0),
-                    "p95_rtt_ms": tsum.get("p95_rtt_ms", 0),
+                    "avg_rtt_ms": None if is_l4_proxy else tsum.get("avg_rtt_ms", 0),
+                    "local_tcp_rtt_ms": tsum.get("avg_rtt_ms", 0) if is_l4_proxy else None,
+                    "p95_rtt_ms": None if is_l4_proxy else tsum.get("p95_rtt_ms", 0),
                     "avg_cwnd_pkts": tsum.get("avg_cwnd_pkts", 0),
                     "max_cwnd_pkts": tsum.get("max_cwnd_pkts", 0),
                     "avg_mss_bytes": tsum.get("avg_mss_bytes", 0),
@@ -1427,17 +1785,28 @@ print(ok)
                     "host_cpu_s": round(host_cpu_delta, 3),
                     "client_peak_rss_kib": c_rss_kib,
                     "server_peak_rss_kib": s_rss_kib,
-                    "cpu_sec_per_gb": round((c_cpu_delta + s_cpu_delta) / gb_acked, 2) if (gb_acked > 1e-4 and (c_proc or s_proc)) else None,
-                    "host_cpu_sec_per_gb": round(host_cpu_delta / gb_acked, 2) if gb_acked > 1e-4 else None,
+                    "cpu_sec_per_gb": round((c_cpu_delta + s_cpu_delta) / effective_gb, 2) if (effective_gb > 1e-4 and (c_proc or s_proc)) else None,
+                    "host_cpu_sec_per_gb": round(host_cpu_delta / effective_gb, 2) if effective_gb > 1e-4 else None,
                     "outer_fwd_bytes": outer_fwd_bytes,
                     "outer_rev_bytes": outer_rev_bytes,
-                    "outer_gb_per_gb": round((outer_total_bytes / 1e9) / gb_acked, 3) if gb_acked > 1e-4 else None,
+                    "outer_gb_per_gb": round((outer_total_bytes / 1e9) / effective_gb, 3) if effective_gb > 1e-4 else None,
                     "router_fwd_dropped": max(0, tc_fwd_1["dropped"] - tc_fwd_0["dropped"]),
                     "router_rev_dropped": max(0, tc_rev_1["dropped"] - tc_rev_0["dropped"]),
                     "router_fwd_peak_backlog_pkts": peak_backlog["fwd_pkts"],
                     "router_rev_peak_backlog_pkts": peak_backlog["rev_pkts"],
                     "per_sec_csv": f"raw/per_sec/{run_id}.csv",
                 }
+                if time_varying and "t15_bytes" in phase_rx_snaps and "t30_bytes" in phase_rx_snaps:
+                    b15 = phase_rx_snaps["t15_bytes"]
+                    b30 = phase_rx_snaps["t30_bytes"]
+                    t15 = max(1.0, phase_rx_snaps.get("t15_s", 15.0))
+                    t30 = max(t15 + 1.0, phase_rx_snaps.get("t30_s", 30.0))
+                    t45 = max(t30 + 1.0, float(duration_s))
+                    rec["timevar_rx_phases"] = {
+                        "phase0_mbps": round(b15 * 8.0 / (t15 * 1e6), 2),
+                        "phase1_mbps": round(max(0, b30 - b15) * 8.0 / ((t30 - t15) * 1e6), 2),
+                        "phase2_mbps": round(max(0, receiver_bytes - b30) * 8.0 / ((t45 - t30) * 1e6), 2),
+                    }
                 if is_hg:
                     rec["hg_client_metrics"] = diff_metrics(m_c_0, m_c_1)
                     rec["hg_server_metrics"] = diff_metrics(m_s_0, m_s_1)
@@ -1492,7 +1861,7 @@ print(ok)
                 ]), check=False)
                 tsum = json.loads(tail_json.read_text()) if tail_json.exists() else {}
                 stats_ok = bool(tsum) and tsum.get("sent", 0) > 0
-                assert_ok = stats_ok and tsum.get("received", 0) > 0
+                assert_ok = stats_ok and tsum.get("unique_received", tsum.get("received", 0)) > 0
                 rec = {
                     "run_id": run_id, "suite": "special_tail", "contender": contender,
                     "rtt_ms": rtt_ms, "loss_pct": loss_pct, "seed_id": seed_id,
@@ -1534,31 +1903,48 @@ print(ok)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
 
         contenders_0ms = [
-            "direct", "wg-kernel", "wg-kernel-mtu1420",
-            "hg-bbr", "hg-bbr-sal", "hg-bbr-mtu1380",
+            "direct", "wg-kernel", "wg-kernel-mtu1420", "wg-go",
+            "wg-quic", "wg-quic-sal",
+            "hy2-bbr", "hy2-bbr-sal", "hy2-brutal-10g", "hy2-brutal-10g-sal",
+            "hg-bbr", "hg-bbr-sal", "hg-bbr-mtu1380", "hg-bbr-gso",
             "hg-brutal-10g", "hg-brutal-10g-sal",
         ]
+        seed2_skip = {
+            "wg-kernel-mtu1420", "wg-quic-sal",
+            "hy2-bbr-sal", "hy2-brutal-10g-sal",
+            "hg-bbr-mtu1380", "hg-brutal-10g-sal",
+        }
         for seed in (1, 2):
             order = list(contenders_0ms)
             random.Random(9000 + seed).shuffle(order)
             for c in order:
                 for st in (1, 4):
-                    if seed == 2 and c in ("wg-kernel-mtu1420", "hg-bbr-mtu1380", "hg-brutal-10g-sal"):
+                    if seed == 2 and c in seed2_skip:
                         continue
                     self.run_tcp_case(f"peak_0ms_{c}_{st}S_s{seed}", "unthrottled", c,
                                       0, 0, None, None, st, 7, seed_id=seed, mtu=1280)
 
-        for c in ["direct", "wg-kernel", "wg-kernel-mtu1420", "hg-bbr", "hg-bbr-sal", "hg-brutal-10g"]:
+        contenders_40ms = [
+            "direct", "wg-kernel", "wg-kernel-mtu1420", "wg-go",
+            "wg-quic", "hy2-bbr", "hy2-brutal-10g",
+            "hg-bbr", "hg-bbr-sal", "hg-bbr-gso", "hg-brutal-10g",
+        ]
+        for c in contenders_40ms:
             for st in (1, 4):
                 self.run_tcp_case(f"peak_40ms_{c}_{st}S_s1", "unthrottled", c,
                                   0, 40, None, None, st, 9, seed_id=1, mtu=1280)
 
     def run_main_matrix(self):
-        print("\n=== SUITE 3: WAN Loss & Latency Matrix (HysteriaGuard vs Kernel WireGuard) ===", flush=True)
+        print("\n=== SUITE 3: WAN Loss & Latency Matrix (HysteriaGuard vs All Baselines) ===", flush=True)
         write_sysctl("net.core.rmem_max", TUNED_CORE_MAX)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
 
-        core_contenders = ["wg-kernel", "hg-bbr", "hg-bbr-sal", "hg-brutal", "hg-brutal-sal"]
+        core_contenders = [
+            "wg-kernel", "wg-go", "wg-quic",
+            "hy2-bbr", "hy2-brutal",
+            "hg-bbr", "hg-bbr-sal", "hg-brutal", "hg-brutal-sal",
+        ]
+        extra_sal_contenders = ["wg-quic-sal", "hy2-bbr-sal", "hy2-brutal-sal"]
         conditions = [
             # (rate, rtt, loss_pct, dur_1s, dur_4s)
             (150, 40, 0, 10, 8),
@@ -1571,7 +1957,7 @@ print(ok)
             (150, 200, 10, 12, 9),
             (150, 200, 15, 12, 9),
         ]
-        sal_4s_cells = {(40, 0), (40, 5), (40, 15), (200, 0), (200, 10)}
+        sal_cells = {(40, 0), (40, 5), (40, 15), (200, 0), (200, 10)}
         wg1420_cells = {(40, 0), (40, 5), (40, 10), (200, 0), (200, 5)}
 
         # 1-Stream paired runs
@@ -1579,11 +1965,17 @@ print(ok)
             loss_spec = f"loss random {loss}%" if loss > 0 else None
             for seed in (1, 2):
                 order = list(core_contenders)
+                if seed == 1 and (rtt, loss) in sal_cells:
+                    order.extend(extra_sal_contenders)
                 if seed == 1 and (rtt, loss) in wg1420_cells:
                     order.append("wg-kernel-mtu1420")
+                if seed == 1 and loss == 0:
+                    order.append("hg-bbr-gso")
+                if loss in (10, 15):
+                    order.append("hg-bbr-fecwarmup")
                 random.Random(rate * 1000 + rtt * 10 + loss + seed * 97).shuffle(order)
                 for c in order:
-                    if seed == 2 and c in ("hg-bbr-sal", "hg-brutal-sal"):
+                    if seed == 2 and c.endswith("-sal"):
                         continue
                     rid = f"main_{rate}M_{rtt}ms_L{loss}_{c}_1S_s{seed}"
                     self.run_tcp_case(rid, "main_1s", c, rate, rtt, loss_spec, loss_spec, 1, dur1, seed_id=seed)
@@ -1592,11 +1984,17 @@ print(ok)
         for rate, rtt, loss, _, dur4 in conditions:
             loss_spec = f"loss random {loss}%" if loss > 0 else None
             order = list(core_contenders)
+            if (rtt, loss) in sal_cells:
+                order.extend(extra_sal_contenders)
             if (rtt, loss) in wg1420_cells:
                 order.append("wg-kernel-mtu1420")
+            if loss == 0:
+                order.append("hg-bbr-gso")
+            if loss in (10, 15):
+                order.append("hg-bbr-fecwarmup")
             random.Random(rate * 2000 + rtt * 20 + loss + 1).shuffle(order)
             for c in order:
-                if c in ("hg-bbr-sal", "hg-brutal-sal") and (rtt, loss) not in sal_4s_cells:
+                if c in ("hg-bbr-sal", "hg-brutal-sal") and (rtt, loss) not in sal_cells:
                     continue
                 rid = f"main_{rate}M_{rtt}ms_L{loss}_{c}_4S_s1"
                 self.run_tcp_case(rid, "main_4s", c, rate, rtt, loss_spec, loss_spec, 4, dur4, seed_id=1)
@@ -1606,7 +2004,7 @@ print(ok)
         write_sysctl("net.core.wmem_max", TUNED_CORE_MAX)
 
         print("\n=== SUITE 4: Special Scenarios (Asymmetric, Burst, Dynamic, RPC, Shared CUBIC, Tail UDP, MTU 1360) ===", flush=True)
-        active = ["wg-kernel", "hg-bbr", "hg-brutal"]
+        active = ["wg-kernel", "wg-go", "wg-quic", "hy2-bbr", "hy2-brutal", "hg-bbr", "hg-brutal"]
 
         # Asymmetric loss & Burst loss (gemodel ~5%, avg burst 4)
         for label, fl, rl in [("fwd5_rev0", "loss random 5%", None), ("fwd0_rev5", None, "loss random 5%")]:
@@ -1627,7 +2025,7 @@ print(ok)
         # Interactive RPC under load (0% and 5% loss)
         for loss in (0, 5):
             loss_spec = f"loss random {loss}%" if loss > 0 else None
-            for c in ["wg-kernel", "hg-bbr", "hg-bbr-sal", "hg-brutal"]:
+            for c in ["wg-kernel", "wg-go", "wg-quic", "hy2-bbr", "hy2-brutal", "hg-bbr", "hg-bbr-sal", "hg-brutal"]:
                 self.run_tcp_case(f"sp_rpc_fullload_L{loss}_{c}_s1", "special_rpc", c,
                                   150, 40, loss_spec, loss_spec, 1, 10, seed_id=1, tcp_rate_mbps=0.0, run_rpc=True)
                 if loss == 0:
@@ -1643,7 +2041,7 @@ print(ok)
 
         # Short UDP burst -> silence (tail packet delivery verifying active 25ms FEC flush)
         for loss in (0, 5, 10):
-            for c in ["wg-kernel", "hg-bbr", "hg-bbr-sal"]:
+            for c in ["wg-kernel", "wg-go", "wg-quic", "hy2-bbr", "hy2-bbr-sal", "hg-bbr", "hg-bbr-sal"]:
                 self.run_udp_tail_case(f"sp_tail_L{loss}_{c}_s1", c, 40, loss, seed_id=1)
 
         # MTU 1360 & Mid-transfer outer path MTU drop (1500 -> 1380)
@@ -1651,21 +2049,22 @@ print(ok)
             loss_spec = f"loss random {loss}%" if loss > 0 else None
             self.run_tcp_case(f"sp_mtu1360_L{loss}_hg-brutal_1S_s1", "special_mtu", "hg-brutal",
                               150, 40, loss_spec, loss_spec, 1, 10, seed_id=1, mtu=1360, capture_ptb=True)
-        self.run_tcp_case("sp_mid_pmtu_downgrade_hg-bbr_s1", "special_pmtu_drop", "hg-bbr",
-                          150, 40, None, None, 1, 16, seed_id=1, mtu=1360, mid_pmtu_downgrade=True)
+        for c in ["hg-bbr", "wg-kernel", "wg-quic", "hy2-bbr"]:
+            self.run_tcp_case(f"sp_mid_pmtu_downgrade_{c}_s1", "special_pmtu_drop", c,
+                              150, 40, None, None, 1, 16, seed_id=1, mtu=1360, mid_pmtu_downgrade=True)
 
     def write_summary_csv(self):
         if not self.runs_jsonl.exists():
             return
         rows = [json.loads(l) for l in self.runs_jsonl.read_text().splitlines() if l.strip()]
         fields = [
-            "run_id", "suite", "contender", "rate_mbit", "rtt_ms", "fwd_loss", "rev_loss",
+            "run_id", "suite", "contender", "is_l4_proxy", "rate_mbit", "rtt_ms", "fwd_loss", "rev_loss",
             "streams", "duration_s", "seed_id", "mtu",
             "connected", "stats_complete", "assertion_passed", "assertion_reason", "status",
             "tunnel_ready_ms", "tcp_connect_median_ms", "failed_streams",
             "sender_bytes_acked", "receiver_bytes", "rx_tx_ratio",
-            "full_mbps", "first_8s_mbps", "last_half_mbps", "last_8s_mbps",
-            "total_retrans", "avg_rtt_ms", "p95_rtt_ms",
+            "full_mbps", "receiver_mbps", "delivered_mbps", "first_8s_mbps", "last_half_mbps", "last_8s_mbps",
+            "total_retrans", "avg_rtt_ms", "local_tcp_rtt_ms", "p95_rtt_ms",
             "avg_cwnd_pkts", "max_cwnd_pkts", "avg_mss_bytes", "min_mss_bytes",
             "client_cpu_s", "server_cpu_s", "host_cpu_s",
             "client_peak_rss_kib", "server_peak_rss_kib",

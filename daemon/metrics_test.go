@@ -433,3 +433,55 @@ func TestPrepareMetricsServerReturnsListenerCleanupFailure(t *testing.T) {
 		t.Fatalf("server=%v error=%v", server, err)
 	}
 }
+
+func TestMetricsServerCloseForcesShutdownOnSlowClientWithoutError(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	writer := &blockingFirstMetricWriter{
+		started: started,
+		release: release,
+	}
+	server, err := prepareMetricsServer("127.0.0.1:0", metricsExporter{
+		transport: hysteria.NewMetrics(),
+		raw: &atomicRawMetricsSource{
+			value:    new(atomic.Uint64),
+			captured: make(chan struct{}),
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace handler with a stalled response after headers so Shutdown hits deadline.
+	blockReq := make(chan struct{})
+	unblockReq := make(chan struct{})
+	server.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(blockReq)
+		<-unblockReq
+	})
+	_ = writer
+	server.Start()
+
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		resp, reqErr := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + server.Addr().String() + "/metrics")
+		if reqErr == nil {
+			_, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+	}()
+
+	<-blockReq
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	closeErr := server.Close(ctx)
+	close(unblockReq)
+	<-clientDone
+	if closeErr != nil {
+		t.Fatalf("MetricsServer.Close returned error after successful forced close: %v", closeErr)
+	}
+}

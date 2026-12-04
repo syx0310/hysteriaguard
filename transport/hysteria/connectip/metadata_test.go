@@ -33,10 +33,11 @@ func bytesRepeat(v byte, n int) []byte {
 func TestRequestMetadataRoundTrip(t *testing.T) {
 	limits := DefaultMetadataLimits()
 	want := AuthRequest{
-		PeerID:           testPeerID(),
-		Auth:             "high-entropy-token",
-		ReceiveBandwidth: 12_345_678,
-		Padding:          "padding",
+		PeerID:              testPeerID(),
+		Auth:                "high-entropy-token",
+		ReceiveBandwidth:    12_345_678,
+		Padding:             "padding",
+		MaxInnerPacketBytes: 1380,
 	}
 	header, err := BuildRequestHeaders(want, CurrentVersion, limits)
 	if err != nil {

@@ -84,7 +84,28 @@ func (s *hookStderr) diagnostic() string {
 		return ""
 	}
 	message := bytes.ToLower(s.prefix)
-	for _, phrase := range []string{"permission denied", "operation not permitted", "no such file or directory", "command not found", "not found", "file exists", "invalid argument", "syntax error", "access is denied"} {
+	for _, phrase := range []string{
+		"permission denied",
+		"operation not permitted",
+		"operation not supported",
+		"no such file or directory",
+		"no such device",
+		"no such process",
+		"command not found",
+		"not found",
+		"file exists",
+		"invalid argument",
+		"syntax error",
+		"access is denied",
+		"network is unreachable",
+		"address already in use",
+		"cannot assign requested address",
+		"device or resource busy",
+		"connection refused",
+		"timed out",
+		"read-only file system",
+		"table does not exist",
+	} {
 		if bytes.Contains(message, []byte(phrase)) {
 			return " (stderr: " + phrase + ")"
 		}

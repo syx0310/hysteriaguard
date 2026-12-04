@@ -848,6 +848,7 @@ type fakeStream struct {
 	sendStarted    chan struct{}
 	sendFinished   chan struct{}
 	closeCalls     atomic.Int32
+	batchRecvCalls atomic.Int32
 }
 
 type statusRecorder struct {
@@ -918,6 +919,151 @@ func (s *fakeStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	case <-s.ctx.Done():
 		return nil, io.EOF
 	}
+}
+
+type batchFakeStream struct {
+	*fakeStream
+}
+
+func newBatchFakeStream(buf int) *batchFakeStream {
+	fs := newFakeStream()
+	if buf > 0 {
+		fs.received = make(chan []byte, buf)
+	}
+	return &batchFakeStream{fakeStream: fs}
+}
+
+func (s *batchFakeStream) ReceiveDatagramBatch(ctx context.Context, dst [][]byte) (int, error) {
+	s.batchRecvCalls.Add(1)
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	first, err := s.ReceiveDatagram(ctx)
+	if err != nil {
+		return 0, err
+	}
+	dst[0] = first
+	n := 1
+	for n < len(dst) {
+		select {
+		case data := <-s.received:
+			dst[n] = data
+			n++
+		default:
+			return n, nil
+		}
+	}
+	return n, nil
+}
+
+func TestSessionReceivePacketsBorrowedBatchDrainsContext0AndFEC(t *testing.T) {
+	t.Run("context0 batch single wakeup", func(t *testing.T) {
+		stream := newBatchFakeStream(16)
+		sess, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, connectip.AuthRequest{}, connectip.AuthResponse{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.start()
+		defer sess.Close()
+
+		for i := range 6 {
+			pkt := testIPv4Packet([]byte{byte(i + 1), 9, 9, 9})
+			wire, err := connectip.AppendIPDatagram(nil, pkt, DefaultMaxPacketBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream.received <- wire
+		}
+
+		var dst [8][]byte
+		n, err := sess.ReceivePacketsBorrowedBatch(context.Background(), dst[:])
+		if err != nil {
+			t.Fatalf("ReceivePacketsBorrowedBatch error = %v", err)
+		}
+		if n != 6 {
+			t.Fatalf("received %d packets, want 6", n)
+		}
+		if calls := stream.batchRecvCalls.Load(); calls != 1 {
+			t.Fatalf("batchRecvCalls = %d, want 1", calls)
+		}
+		for i := range 6 {
+			if dst[i][20] != byte(i+1) {
+				t.Fatalf("packet %d tag = %d, want %d", i, dst[i][20], i+1)
+			}
+		}
+	})
+
+	t.Run("fec data parity recovery and spillover", func(t *testing.T) {
+		stream := newBatchFakeStream(32)
+		req := connectip.AuthRequest{FEC: connectip.FECProtocolRSv1}
+		resp := connectip.AuthResponse{FEC: connectip.FECProtocolRSv1}
+		sess, err := newSession(nil, stream, DefaultLimits(), connectip.PeerID{}, req, resp, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var feedbackCount atomic.Int32
+		var recoveredTotal atomic.Int32
+		sess.EnableFECReceive(
+			fec.NewDecoder(),
+			time.Now,
+			func(fec.Feedback) { feedbackCount.Add(1) },
+			nil,
+			func(r int) { recoveredTotal.Add(int32(r)) },
+		)
+		sess.start()
+		defer sess.Close()
+
+		ctrl := fec.NewController(4)
+		// Force parity > 0 by initializing baseline then observing simulated loss.
+		ctrl.ObserveTransport(0, 0)
+		ctrl.ObserveTransport(100, 15)
+		enc := fec.NewEncoder(4, ctrl)
+
+		// Interleave a feedback frame first to verify consumed frames don't abort batching.
+		stream.received <- fec.MarshalFeedbackDatagram(fec.Feedback{GroupID: 1, Total: 4})
+
+		for i := range 4 {
+			pkt := testIPv4Packet([]byte{byte(10 + i), 1, 2, 3})
+			frames, _, err := enc.Add(pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range frames {
+				// Drop data shard index 0 (tag 10), let parity reconstruct it!
+				if i == 0 && f[0] == byte(fec.ContextIDData) {
+					continue
+				}
+				stream.received <- f
+			}
+		}
+		parities, _, err := enc.Flush()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range parities {
+			stream.received <- p
+		}
+
+		// Request with small dst (len 2) to exercise s.fecPending spillover in FIFO order.
+		var smallDst [2][]byte
+		n1, err := sess.ReceivePacketsBorrowedBatch(context.Background(), smallDst[:])
+		if err != nil || n1 != 2 {
+			t.Fatalf("first batch = (%d, %v), want (2, nil)", n1, err)
+		}
+		if smallDst[0][20] != 10 || smallDst[1][20] != 11 {
+			t.Fatalf("first batch tags = [%d, %d], want [10, 11]", smallDst[0][20], smallDst[1][20])
+		}
+		n2, err := sess.ReceivePacketsBorrowedBatch(context.Background(), smallDst[:])
+		if err != nil || n2 != 2 {
+			t.Fatalf("spillover batch = (%d, %v), want (2, nil)", n2, err)
+		}
+		if smallDst[0][20] != 12 || smallDst[1][20] != 13 {
+			t.Fatalf("spillover batch tags = [%d, %d], want [12, 13]", smallDst[0][20], smallDst[1][20])
+		}
+		if feedbackCount.Load() != 1 || recoveredTotal.Load() != 1 {
+			t.Fatalf("feedback=%d recovered=%d, want 1 and 1", feedbackCount.Load(), recoveredTotal.Load())
+		}
+	})
 }
 
 func testIPv4Packet(payload []byte) []byte {

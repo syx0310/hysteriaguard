@@ -87,6 +87,7 @@ type InterfaceConfig struct {
 	IgnoreClientBandwidth bool
 	IdleTimeout           Duration
 	DisablePMTUD          bool
+	DatagramGSO           bool
 	QLogDirectory         string
 }
 
@@ -103,6 +104,7 @@ type PeerConfig struct {
 	TLSCert, TLSKey     string
 	Salamander          SalamanderPassword
 	BBRProfile          string
+	FECWarmup           bool
 }
 
 func (p PeerConfig) role() Role {

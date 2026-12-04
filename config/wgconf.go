@@ -32,7 +32,7 @@ func interfaceFields(i *InterfaceConfig) []confField {
 		{"PreUp", &i.PreUp}, {"PostUp", &i.PostUp}, {"PreDown", &i.PreDown}, {"PostDown", &i.PostDown},
 		{"BindInterface", &i.BindInterface}, {"MetricsListenAddress", &i.MetricsListenAddress},
 		{"IgnoreClientBandwidth", &i.IgnoreClientBandwidth}, {"IdleTimeout", &i.IdleTimeout},
-		{"DisablePMTUD", &i.DisablePMTUD}, {"QLogDirectory", &i.QLogDirectory},
+		{"DisablePMTUD", &i.DisablePMTUD}, {"DatagramGSO", &i.DatagramGSO}, {"QLogDirectory", &i.QLogDirectory},
 	}
 }
 
@@ -41,7 +41,7 @@ func peerFields(p *PeerConfig) []confField {
 		{"Endpoint", &p.Endpoint}, {"Token", &p.Token}, {"AllowedIPs", &p.AllowedIPs},
 		{"MaxTx", &p.MaxTx}, {"MaxRx", &p.MaxRx}, {"PersistentKeepalive", &p.PersistentKeepalive},
 		{"ServerName", &p.ServerName}, {"CAFile", &p.CAFile}, {"SPKIPin", &p.SPKIPin}, {"Insecure", &p.Insecure},
-		{"TLSCert", &p.TLSCert}, {"TLSKey", &p.TLSKey}, {"Salamander", &p.Salamander}, {"BBRProfile", &p.BBRProfile},
+		{"TLSCert", &p.TLSCert}, {"TLSKey", &p.TLSKey}, {"Salamander", &p.Salamander}, {"BBRProfile", &p.BBRProfile}, {"FECWarmup", &p.FECWarmup},
 	}
 }
 

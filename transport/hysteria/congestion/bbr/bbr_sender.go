@@ -485,16 +485,26 @@ func (b *bbrSender) OnPacketSent(
 	bytes congestion.ByteCount,
 	isRetransmittable bool,
 ) {
+	// quic-go increments its bytesInFlight before invoking OnPacketSent on
+	// ack-eliciting packets; recover priorInFlight for quiescence and A_0 logic.
+	priorInFlight := bytesInFlight
+	if isRetransmittable {
+		if priorInFlight >= bytes {
+			priorInFlight -= bytes
+		} else {
+			priorInFlight = 0
+		}
+	}
 	b.pacer.SentPacket(sentTime, bytes)
 
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 {
+	if priorInFlight == 0 {
 		b.exitingQuiescence = true
 	}
 
-	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, priorInFlight, isRetransmittable)
 }
 
 // CanSend implements the SendAlgorithm interface.

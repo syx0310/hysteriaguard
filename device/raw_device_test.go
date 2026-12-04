@@ -584,6 +584,7 @@ func ipv4UDPPacket(source, destination netip.Addr, size int) []byte {
 	packet := make([]byte, size)
 	packet[0] = 0x45
 	binary.BigEndian.PutUint16(packet[2:4], uint16(size))
+	packet[6] = 0x40
 	packet[8] = 64
 	packet[9] = 17
 	copy(packet[12:16], source.AsSlice())
@@ -2682,5 +2683,157 @@ func TestRawPTBDuringAddressRefresh(t *testing.T) {
 		if len(p) < 28 || netip.AddrFrom4([4]byte(p[12:16])) != addr.Addr() {
 			t.Fatalf("refreshed PTB: %x", p)
 		}
+	}
+}
+
+type packetDropOnceTUN struct {
+	*rawTestTUN
+	dropOnce atomic.Bool
+}
+
+func (t *packetDropOnceTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if t.dropOnce.CompareAndSwap(false, true) {
+		return 0, fmt.Errorf("%w: simulated single-packet virtio error", tun.ErrPacketDrop)
+	}
+	return t.rawTestTUN.Read(bufs, sizes, offset)
+}
+
+func TestRawDeviceIsolatesSinglePacketTUNDropErrors(t *testing.T) {
+	dropTUN := &packetDropOnceTUN{rawTestTUN: newRawTestTUN(4)}
+	peerTUN := newRawTestTUN(4)
+	m0 := transporttest.NewManager(transporttest.Options{})
+	m1 := transporttest.NewManager(transporttest.Options{})
+	d0, err := NewRawDevice(dropTUN, m0, NewLogger(LogLevelSilent, ""), RawDeviceConfig{
+		MaxInnerPacketSize: 1500,
+		InboundQueueBytes:  8192,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d0.Close()
+	d1, err := NewRawDevice(peerTUN, m1, NewLogger(LogLevelSilent, ""), RawDeviceConfig{
+		MaxInnerPacketSize: 1500,
+		InboundQueueBytes:  8192,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d1.Close()
+
+	id0, id1 := rawPeerID(1), rawPeerID(2)
+	if err := d0.AddPeer(id1, RawPeerConfig{
+		Transport:      transport.PeerConfig{TxQueueBytes: 8192},
+		OutboundRoutes: []netip.Prefix{mustPrefix("192.0.2.2/32")},
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.2/32")},
+		InboundRoutes:  []RawInboundRoute{{Prefix: mustPrefix("192.0.2.1/32")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d1.AddPeer(id0, RawPeerConfig{
+		Transport:      transport.PeerConfig{TxQueueBytes: 8192},
+		OutboundRoutes: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+		InboundSources: []netip.Prefix{mustPrefix("192.0.2.1/32")},
+		InboundRoutes:  []RawInboundRoute{{Prefix: mustPrefix("192.0.2.2/32")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m0.LinkPeer(id1, m1, id0); err != nil {
+		t.Fatal(err)
+	}
+	if err := d0.Up(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d1.Up(); err != nil {
+		t.Fatal(err)
+	}
+	waitGeneration(t, d0, id1, 1)
+	waitGeneration(t, d1, id0, 1)
+
+	valid := tuntest.Ping(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"))
+	dropTUN.outbound <- valid
+	if got := receiveRawPacket(t, peerTUN); !bytes.Equal(got, valid) {
+		t.Fatalf("forwarded packet after ErrPacketDrop = %x, want %x", got, valid)
+	}
+	if d0.isClosing() || d0.deviceState() != rawDeviceUp {
+		t.Fatalf("device closed after single-packet TUN drop: closing=%v state=%v", d0.isClosing(), d0.deviceState())
+	}
+}
+
+type ptbCountingManager struct {
+	*transporttest.Manager
+	ptbCount atomic.Uint64
+}
+
+func (m *ptbCountingManager) RecordPeerICMPPacketTooBig(transport.PeerID) {
+	m.ptbCount.Add(1)
+}
+
+func TestRawDeviceRejectsInboundLocalSourceSpoofAndRecordsPTBMetric(t *testing.T) {
+	tunDev := newRawTestTUN(4)
+	baseMgr := transporttest.NewManager(transporttest.Options{})
+	mgr := &ptbCountingManager{Manager: baseMgr}
+	dev, err := NewRawDevice(tunDev, mgr, NewLogger(LogLevelSilent, ""), RawDeviceConfig{
+		MaxInnerPacketSize: 1500,
+		InboundQueueBytes:  8192,
+		InterfaceAddresses: []netip.Prefix{mustPrefix("192.0.2.2/24")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+
+	peer := rawPeerID(7)
+	if err := dev.AddPeer(peer, RawPeerConfig{
+		Transport:      transport.PeerConfig{TxQueueBytes: 8192},
+		OutboundRoutes: []netip.Prefix{mustPrefix("0.0.0.0/0")},
+		InboundSources: []netip.Prefix{mustPrefix("0.0.0.0/0")},
+		InboundRoutes:  []RawInboundRoute{{Prefix: mustPrefix("192.0.2.2/32")}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.Up(); err != nil {
+		t.Fatal(err)
+	}
+	incarnation := currentIncarnation(t, dev, peer)
+	injectRawEvent(t, dev, baseMgr, transport.Event{
+		PeerID: peer, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
+		Type: transport.EventSessionUp, InnerMTU: 1280,
+	})
+	waitGeneration(t, dev, peer, 1)
+
+	// Spoofed inbound packet using local TUN IP 192.0.2.2 as source must be dropped even under 0.0.0.0/0.
+	spoofed := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.2"), 48)
+	injectRawEvent(t, dev, baseMgr, transport.Event{
+		PeerID: peer, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
+		Type: transport.EventPacket, Packet: transport.NewPacketCopy(spoofed),
+	})
+	expectNoRawPacket(t, tunDev)
+
+	// Legitimate remote source passes cleanly.
+	legit := ipv4UDPPacket(netip.MustParseAddr("198.51.100.10"), netip.MustParseAddr("192.0.2.2"), 48)
+	injectRawEvent(t, dev, baseMgr, transport.Event{
+		PeerID: peer, RunGeneration: 1, Incarnation: incarnation, Generation: 1,
+		Type: transport.EventPacket, Packet: transport.NewPacketCopy(legit),
+	})
+	if got := receiveRawPacket(t, tunDev); !bytes.Equal(got, legit) {
+		t.Fatalf("legit packet = %x, want %x", got, legit)
+	}
+
+	// Oversized DF=1 packet emits PTB and increments peer PTB metric; DF=0 suppresses PTB and does not increment.
+	dfSet := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.10"), 1400)
+	cb := dev.handleOutboundPacketTooLarge(peer, 1, incarnation, 1, 1280, transport.NewPacketCopy(dfSet))
+	cb.Run()
+	_ = receiveRawPacket(t, tunDev)
+	if got := mgr.ptbCount.Load(); got != 1 {
+		t.Fatalf("ptbCount after DF=1 = %d, want 1", got)
+	}
+
+	dfCleared := ipv4UDPPacket(netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("198.51.100.10"), 1400)
+	dfCleared[6] = 0
+	cb2 := dev.handleOutboundPacketTooLarge(peer, 1, incarnation, 1, 1280, transport.NewPacketCopy(dfCleared))
+	cb2.Run()
+	expectNoRawPacket(t, tunDev)
+	if got := mgr.ptbCount.Load(); got != 1 {
+		t.Fatalf("ptbCount after DF=0 suppression = %d, want 1", got)
 	}
 }

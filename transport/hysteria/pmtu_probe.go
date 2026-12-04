@@ -175,12 +175,19 @@ func (a *activeSession) handleInboundPMTUProbe(data []byte) bool {
 		return false
 	}
 	if icmpType == icmpv6TypeEchoRequest {
-		if a.pmtuReplyCh != nil {
-			reply := buildPMTUProbeReply(data)
-			select {
-			case a.pmtuReplyCh <- reply:
-				a.peer.signalSend()
-			default:
+		reply := buildPMTUProbeReply(data)
+		a.enqueueOrSendControlReply(reply)
+		// If the peer is running a mid-session 1280B fallback probe while our own
+		// direction still sits above 1280B (e.g. asymmetric traffic where our side
+		// was only sending small ACKs), trigger a reciprocal reprobe so reverse
+		// large replies/fragments also converge without blackholing.
+		if len(data) == pmtu.MinimumIPv6InnerMTU && a.minMTUVerified.Load() {
+			if cur := int(a.innerMTU.Load()); cur > pmtu.MinimumIPv6InnerMTU {
+				nowNS := a.clockNow().UnixNano()
+				last := a.lastReprobeAt.Load()
+				if last == 0 || nowNS-last >= int64(2*time.Second) {
+					a.triggerMidSessionPMTUReprobe(cur, false)
+				}
 			}
 		}
 		return true
@@ -197,6 +204,42 @@ func (a *activeSession) handleInboundPMTUProbe(data []byte) bool {
 	return true
 }
 
+func (a *activeSession) sendControlPacket(pkt []byte) error {
+	if a.session != nil && (a.outbound == nil || a.outbound == a.session) {
+		return a.session.SendControlPacket(a.ctx, pkt)
+	}
+	sender := a.outbound
+	if sender == nil {
+		return transport.ErrNotRunning
+	}
+	_, err := sender.SendPackets(a.ctx, [][]byte{pkt})
+	return err
+}
+
+func (a *activeSession) enqueueOrSendControlReply(pkt []byte) bool {
+	if a.session != nil && (a.outbound == nil || a.outbound == a.session) {
+		if err := a.session.SendControlPacket(a.ctx, pkt); err != nil {
+			var tooLarge *quic.DatagramTooLargeError
+			if errors.As(err, &tooLarge) {
+				_ = a.session.TryWakePathMTUDiscovery()
+			}
+			return false
+		}
+		return true
+	}
+	if a.pmtuReplyCh != nil {
+		select {
+		case a.pmtuReplyCh <- pkt:
+			if a.peer != nil {
+				a.peer.signalSend()
+			}
+			return true
+		default:
+		}
+	}
+	return false
+}
+
 func (a *activeSession) drainPMTUReply() bool {
 	if a.pmtuReplyCh == nil {
 		return true
@@ -208,16 +251,20 @@ func (a *activeSession) drainPMTUReply() bool {
 	if sender == nil {
 		return true
 	}
-	for {
+	for batches := 0; batches < 64; batches++ {
 		select {
 		case reply := <-a.pmtuReplyCh:
-			if _, err := sender.SendPackets(a.ctx, [][]byte{reply}); err != nil {
+			if err := a.sendControlPacket(reply); err != nil {
 				if a.ctx.Err() != nil {
 					return false
 				}
 				var tooLarge *quic.DatagramTooLargeError
 				if errors.As(err, &tooLarge) {
-					_ = sender.WakePathMTUDiscovery(a.ctx)
+					if a.session != nil {
+						_ = a.session.TryWakePathMTUDiscovery()
+					} else {
+						_ = sender.WakePathMTUDiscovery(a.ctx)
+					}
 					continue
 				}
 				return true
@@ -226,6 +273,10 @@ func (a *activeSession) drainPMTUReply() bool {
 			return true
 		}
 	}
+	if a.peer != nil && len(a.pmtuReplyCh) > 0 {
+		a.peer.signalSend()
+	}
+	return true
 }
 
 // probeRoundTripMTU sends one exact-size RFC 9484 §7.2 ICMPv6 Echo Request
@@ -256,7 +307,7 @@ func (a *activeSession) probeRoundTripMTU(size int, wait time.Duration) bool {
 		a.pmtuProbeMu.Unlock()
 	}()
 
-	if _, err := sender.SendPackets(a.ctx, [][]byte{pkt}); err != nil {
+	if err := a.sendControlPacket(pkt); err != nil {
 		return false
 	}
 
@@ -320,7 +371,12 @@ func (a *activeSession) runMidSessionPMTUReprobe(targetMTU int, upwardOnly bool)
 
 	// Step 1: Confirm whether targetMTU actually delivers end-to-end.
 	if a.probeRoundTripWithRetry(targetMTU, 2, perAttempt) {
-		a.lastReprobeAt.Store(a.clockNow().UnixNano())
+		nowNS := a.clockNow().UnixNano()
+		a.lastReprobeAt.Store(nowNS)
+		if !upwardOnly {
+			a.pmtuStallClearedAt.Store(nowNS)
+			a.pmtuClearedSeq.Store(a.pmtuOrderSeq.Load())
+		}
 		if capMTU := int(a.verifiedMaxMTU.Load()); capMTU > 0 && targetMTU > capMTU {
 			if targetMTU >= a.maxInnerMTU {
 				a.verifiedMaxMTU.Store(0)
@@ -334,36 +390,93 @@ func (a *activeSession) runMidSessionPMTUReprobe(targetMTU int, upwardOnly bool)
 	if upwardOnly {
 		// Periodic recovery check failed: keep the current verified cap intact
 		// without knocking innerMTU down or churning active flows.
-		a.lastReprobeAt.Store(a.clockNow().UnixNano())
+		// Inconclusive (e.g. temporary outage or PTO backoff): retry after 1s
+		// instead of suppressing stall detection for the full 5s cooldown.
+		a.lastReprobeAt.Store(a.clockNow().Add(-4 * time.Second).UnixNano())
 		return
 	}
 
 	// Step 2: targetMTU failed. Test the mandatory 1280-byte IPv6 minimum.
-	if !a.probeRoundTripWithRetry(pmtu.MinimumIPv6InnerMTU, 2, perAttempt) {
+	// Allow up to 4 attempts (>= 300ms each) so if a sudden blackhole caught a
+	// full BDP cwnd in flight, QUIC's PTO PING/ACK has time to declare the
+	// oversized in-flight packets lost and unblock DATAGRAM transmission.
+	fallbackWait := max(perAttempt, 300*time.Millisecond)
+	if !a.probeRoundTripWithRetry(pmtu.MinimumIPv6InnerMTU, 4, fallbackWait) {
 		// Distinguish total connectivity outage from a path MTU drop below 1280B.
-		if a.probeRoundTripWithRetry(pmtuProbeHeaderLen, 2, perAttempt) {
-			timeout, _ := a.minMTUProbeParams()
+		if a.probeRoundTripWithRetry(pmtuProbeHeaderLen, 3, fallbackWait) {
+			timeout, interval := a.minMTUProbeParams()
 			verifyEnd := a.clockNow().Add(min(timeout, 5*time.Second))
+			wakeSender := a.outbound
+			if wakeSender == nil {
+				wakeSender = a.session
+			}
+			var retryTimer *time.Timer
 			for a.clockNow().Before(verifyEnd) && a.ctx.Err() == nil {
-				_ = a.session.WakePathMTUDiscovery(a.ctx)
+				if wakeSender != nil {
+					_ = wakeSender.WakePathMTUDiscovery(a.ctx)
+				}
+				attemptStart := a.clockNow()
 				if a.probeRoundTripMTU(pmtu.MinimumIPv6InnerMTU, perAttempt) {
+					if retryTimer != nil {
+						retryTimer.Stop()
+					}
 					goto recoveredMinimum
 				}
+				now := a.clockNow()
+				if !now.Before(verifyEnd) {
+					break
+				}
+				if elapsed := now.Sub(attemptStart); elapsed < interval {
+					wait := min(interval-elapsed, verifyEnd.Sub(now))
+					if wait > 0 {
+						if retryTimer == nil {
+							retryTimer = time.NewTimer(wait)
+						} else {
+							retryTimer.Reset(wait)
+						}
+						var sessionDone <-chan struct{}
+						if a.session != nil {
+							sessionDone = a.session.Done()
+						}
+						select {
+						case <-retryTimer.C:
+						case <-a.ctx.Done():
+							retryTimer.Stop()
+							return
+						case <-sessionDone:
+							retryTimer.Stop()
+							return
+						}
+					}
+				}
+			}
+			if retryTimer != nil {
+				retryTimer.Stop()
 			}
 			if a.probeRoundTripMTU(pmtuProbeHeaderLen, perAttempt) {
 				a.failMinimumMTU(fmt.Errorf("%w: mid-session path MTU dropped below %d bytes", pmtu.ErrMinimumMTUUnavailable, pmtu.MinimumIPv6InnerMTU))
 				return
 			}
 		}
-		a.lastReprobeAt.Store(a.clockNow().UnixNano())
+		// Inconclusive (e.g. temporary outage or PTO backoff): retry after 1s
+		// instead of suppressing stall detection for the full 5s cooldown.
+		a.lastReprobeAt.Store(a.clockNow().Add(-4 * time.Second).UnixNano())
 		return
 	}
 
 recoveredMinimum:
 	// Confirmed mid-session path MTU downgrade (1280B works, targetMTU fails).
-	// Immediately drop innerMTU to 1280B so stalled flows recover via local ICMP
-	// PTB, then refine upward via binary search to recover maximum safe MTU.
-	a.applyVerifiedMaxMTU(pmtu.MinimumIPv6InnerMTU)
+	// Immediately drop verifiedSendMTU (innerMTU) to 1280B so IPv4 DF=0 fragments
+	// immediately with zero blackhole, while debouncing kernel PTB publication
+	// across the short binary search window (<= min(4*RTT, 400ms)) so the kernel
+	// route cache receives the exact safe MTU rather than locking to 1280B.
+	debounceWait := 250 * time.Millisecond
+	if a.session != nil && a.session.QUICConn() != nil {
+		if srtt := a.session.QUICConn().ConnectionStats().SmoothedRTT; srtt > 0 {
+			debounceWait = min(max(4*srtt, 150*time.Millisecond), 400*time.Millisecond)
+		}
+	}
+	a.beginMidSessionMTUDowngrade(pmtu.MinimumIPv6InnerMTU, debounceWait)
 
 	low := pmtu.MinimumIPv6InnerMTU
 	high := targetMTU - 1
@@ -381,7 +494,10 @@ recoveredMinimum:
 	const verifiedSafetyMargin = 12
 	safe := max(pmtu.MinimumIPv6InnerMTU, low-verifiedSafetyMargin)
 	a.applyVerifiedMaxMTU(safe)
-	a.lastReprobeAt.Store(a.clockNow().UnixNano())
+	nowNS := a.clockNow().UnixNano()
+	a.lastReprobeAt.Store(nowNS)
+	a.pmtuStallClearedAt.Store(nowNS)
+	a.pmtuClearedSeq.Store(a.pmtuOrderSeq.Load())
 	if a.manager != nil && a.manager.logger != nil {
 		a.manager.logger.Info("recovered from mid-session path MTU downgrade",
 			"peer_id", encodeTransportPeerID(a.peer.id),
@@ -390,6 +506,45 @@ recoveredMinimum:
 			"recovered_mtu", safe,
 		)
 	}
+}
+
+func (a *activeSession) beginMidSessionMTUDowngrade(floor int, debounce time.Duration) {
+	if floor < pmtu.MinimumIPv6InnerMTU {
+		floor = pmtu.MinimumIPv6InnerMTU
+	}
+	deadline := a.clockNow().Add(debounce)
+	deadlineNS := deadline.UnixNano()
+	a.mtuMu.Lock()
+	if a.ctx.Err() != nil || !a.current() {
+		a.mtuMu.Unlock()
+		return
+	}
+	a.startupClimbUntilNS.Store(0)
+	a.ptbDebounceUntilNS.Store(deadlineNS)
+	a.verifiedMaxMTU.Store(int64(floor))
+	if a.fecEncoder != nil {
+		fecCap := max(0, floor-fec.MaxDatagramOverhead)
+		a.fecMaxInner.Store(int64(fecCap))
+	}
+	a.innerMTU.Store(int64(floor))
+	a.peer.metrics.innerMTU.Store(int64(floor))
+	a.mtuMu.Unlock()
+
+	// Hard fallback timer: if binary search has not completed before debounce
+	// expires, publish 1280B and flush held PTB packets immediately so TCP flows
+	// never stall past min(4*RTT, 400ms).
+	a.startWorker(func() {
+		timer := time.NewTimer(debounce)
+		defer timer.Stop()
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if a.ptbDebounceUntilNS.CompareAndSwap(deadlineNS, 0) {
+			a.syncPathMTU()
+		}
+	})
 }
 
 func (a *activeSession) applyVerifiedMaxMTU(limit int) {
@@ -404,29 +559,53 @@ func (a *activeSession) applyVerifiedMaxMTU(limit int) {
 	if a.ctx.Err() != nil || !a.current() {
 		return
 	}
+	a.ptbDebounceUntilNS.Store(0)
 	a.verifiedMaxMTU.Store(int64(limit))
-	if a.fecEncoder != nil {
-		fecCap := max(0, limit-fec.MaxDatagramOverhead)
-		if a.session != nil {
-			if size, err := a.manager.currentDatagramSize(a.session); err == nil {
-				_, fecSafe := sessionPathMTU(a.session, size, limit)
-				fecCap = min(fecSafe, fecCap)
+	target := limit
+	if a.session != nil {
+		if size, err := a.manager.currentDatagramSize(a.session); err == nil {
+			probedTarget, fecSafe := sessionPathMTU(a.session, size, limit)
+			target = probedTarget
+			if a.fecEncoder != nil {
+				fecCap := min(fecSafe, max(0, limit-fec.MaxDatagramOverhead))
+				a.fecMaxInner.Store(int64(fecCap))
+				if fecCap >= pmtu.MinimumIPv6InnerMTU {
+					target = min(target, fecCap)
+				}
+			}
+		} else if a.fecEncoder != nil {
+			fecCap := max(0, limit-fec.MaxDatagramOverhead)
+			a.fecMaxInner.Store(int64(fecCap))
+			if fecCap >= pmtu.MinimumIPv6InnerMTU {
+				target = min(target, fecCap)
 			}
 		}
+	} else if a.fecEncoder != nil {
+		fecCap := max(0, limit-fec.MaxDatagramOverhead)
 		a.fecMaxInner.Store(int64(fecCap))
+		if fecCap >= pmtu.MinimumIPv6InnerMTU {
+			target = min(target, fecCap)
+		}
 	}
 	prev := int(a.innerMTU.Load())
-	if limit == prev {
-		return
+	prevPub := int(a.publishedMTU.Load())
+	if prevPub == 0 {
+		prevPub = prev
 	}
-	a.innerMTU.Store(int64(limit))
-	a.peer.metrics.innerMTU.Store(int64(limit))
-	a.manager.emitContext(a.ctx, transport.Event{
-		PeerID:        a.peer.id,
-		RunGeneration: a.run.device.RunGeneration,
-		Incarnation:   a.incarnation,
-		Generation:    a.generation,
-		Type:          transport.EventPathMTUChanged,
-		InnerMTU:      limit,
-	})
+	if target != prev {
+		a.innerMTU.Store(int64(target))
+		a.peer.metrics.innerMTU.Store(int64(target))
+	}
+	if target != prevPub || len(a.pendingPTBPackets) > 0 {
+		a.publishedMTU.Store(int64(target))
+		a.manager.emitContext(a.ctx, transport.Event{
+			PeerID:        a.peer.id,
+			RunGeneration: a.run.device.RunGeneration,
+			Incarnation:   a.incarnation,
+			Generation:    a.generation,
+			Type:          transport.EventPathMTUChanged,
+			InnerMTU:      target,
+		})
+		a.flushPendingPTBLocked(target)
+	}
 }

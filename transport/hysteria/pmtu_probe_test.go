@@ -405,3 +405,154 @@ func TestManagerMidSessionPMTUDropBelow1280Closes(t *testing.T) {
 		t.Fatalf("SessionDown.Err = %v, want ErrMinimumMTUUnavailable", down.Err)
 	}
 }
+
+func TestManagerTailLargePacketDoesNotPreventDormantIdle(t *testing.T) {
+	const idle = 900 * time.Millisecond
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	cert, key, pin := managerServerIdentity(t)
+	port := socket.LocalAddr().(*net.UDPAddr).Port
+
+	makeManager := func(server bool, remoteID *transport.PeerID) *Manager {
+		t.Helper()
+		raw := managerRawLoopbackConfig(t, server, port, cert, key, pin)
+		raw.Interface.IdleTimeout = config.Duration(idle)
+		options := Options{
+			ReprobeInterval: 50 * time.Millisecond,
+		}
+		if server {
+			options.ListenPacket = func(context.Context, string, string) (net.PacketConn, error) { return socket, nil }
+		}
+		resolved := resolveLoopbackRaw(t, raw)
+		*remoteID = transport.PeerID(resolved.Peers()[0].PeerID())
+		manager, err := NewManager(resolved, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = manager.Close() })
+		if err := manager.AddPeer(*remoteID, transport.PeerConfig{TxQueueBytes: config.DefaultQueueBytes, Incarnation: 1}); err != nil {
+			t.Fatal(err)
+		}
+		return manager
+	}
+
+	stack := &managerLoopbackStack{clientRun: 1, serverRun: 1}
+	stack.server = makeManager(true, &stack.clientPeerID)
+	stack.client = makeManager(false, &stack.serverPeerID)
+	device := transport.DeviceConfig{MaxInnerPacketSize: 1360, TUNBatchSize: 8, RunGeneration: 1}
+	for _, m := range []*Manager{stack.server, stack.client} {
+		if err := m.Start(context.Background(), device); err != nil {
+			t.Fatal(err)
+		}
+	}
+	managerWaitUpBeforePacket(t, stack.client, stack.serverPeerID)
+	managerWaitUpBeforePacket(t, stack.server, stack.clientPeerID)
+
+	clientActive := managerCurrentActive(t, stack.client, stack.serverPeerID)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if clientActive.probeRoundTripMTU(1280, 100*time.Millisecond) {
+			break
+		}
+		_ = clientActive.session.WakePathMTUDiscovery(context.Background())
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Server sends one small packet to client so seenInnerRX becomes true.
+	inboundSmall := managerIPv4Packet([4]byte{10, 1, 0, 2}, [4]byte{10, 0, 0, 2}, make([]byte, 64))
+	if res := managerSendCurrent(stack.server, stack.clientPeerID, managerPacketFromBytes(t, inboundSmall, nil)); !res.Accepted() {
+		t.Fatalf("server send small packet: %+v", res)
+	}
+	rxEv := managerWaitEvent(t, stack.client, managerEventIsPacket)
+	rxEv.Release()
+
+	// 2. Client sends a >= 1280B tail packet and both sides go silent.
+	tailPayload := make([]byte, 1280-20)
+	tailLarge := managerIPv4Packet([4]byte{10, 0, 0, 2}, [4]byte{10, 1, 0, 2}, tailPayload)
+	if res := managerSendCurrent(stack.client, stack.serverPeerID, managerPacketFromBytes(t, tailLarge, nil)); !res.Accepted() {
+		t.Fatalf("client send tail 1280B packet: %+v", res)
+	}
+	srvEv := managerWaitEvent(t, stack.server, managerEventIsPacket)
+	srvEv.Release()
+
+	// Simulate elapsed cooldown so a repeat probe would fire if stall state was not cleared.
+	clientActive.lastReprobeAt.Store(1)
+
+	down := managerWaitEvent(t, stack.client, func(ev transport.Event) bool {
+		return ev.Type == transport.EventSessionDown
+	})
+	var idleErr *quic.IdleTimeoutError
+	if !errors.As(down.Err, &idleErr) {
+		t.Fatalf("SessionDown.Err = %v, want IdleTimeoutError", down.Err)
+	}
+}
+
+type reject1280Outbound struct {
+	active        *activeSession
+	calls         atomic.Int64
+	wakeDiscovery atomic.Int64
+}
+
+func (r *reject1280Outbound) SendPackets(_ context.Context, pkts [][]byte) (int, error) {
+	if len(pkts) > 0 && len(pkts[0]) >= pmtu.MinimumIPv6InnerMTU {
+		r.calls.Add(1)
+		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1200}
+	}
+	for _, pkt := range pkts {
+		if _, _, _, ok := parsePMTUProbeEcho(pkt); ok {
+			r.active.handleInboundPMTUProbe(buildPMTUProbeReply(pkt))
+		}
+	}
+	return len(pkts), nil
+}
+
+func (r *reject1280Outbound) ProbeInnerPacketCeiling(*quic.DatagramTooLargeError) int { return 1190 }
+func (r *reject1280Outbound) WakePathMTUDiscovery(context.Context) error {
+	r.wakeDiscovery.Add(1)
+	return nil
+}
+func (r *reject1280Outbound) Close() error { return nil }
+
+func TestMidSessionPMTUReprobeThrottlesSynchronousSendRejection(t *testing.T) {
+	cfg := pmtu.Config{
+		MinimumInnerMTU: pmtu.MinimumIPv6InnerMTU,
+		MaximumInnerMTU: 1360,
+		RetryInterval:   40 * time.Millisecond,
+		ProbeTimeout:    160 * time.Millisecond,
+		MaxAttempts:     32,
+	}
+	resolved, peerID := managerTestConfig(t, nil)
+	mgr, err := NewManager(resolved, Options{PMTUConfig: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapper := &reject1280Outbound{}
+	active := &activeSession{
+		manager:     mgr,
+		peer:        &managedPeer{id: peerID},
+		outbound:    wrapper,
+		ctx:         ctx,
+		cancel:      cancel,
+		maxInnerMTU: 1360,
+	}
+	wrapper.active = active
+
+	active.runMidSessionPMTUReprobe(1360, false)
+	// 2 initial 1360B attempts + 4 initial 1280B attempts + throttled retries across 160ms (~4 attempts) + final check.
+	if wakes := wrapper.wakeDiscovery.Load(); wakes < 3 || wakes > 6 {
+		t.Fatalf("unexpected WakePathMTUDiscovery count in 160ms window: got %d, want 3..6", wakes)
+	}
+	if got := wrapper.calls.Load(); got < 9 || got > 16 {
+		t.Fatalf("unexpected synchronous SendPackets rejections: got %d calls in 160ms", got)
+	}
+	if term := active.terminalErr.Load(); term == nil || !errors.Is(*term, pmtu.ErrMinimumMTUUnavailable) {
+		t.Fatalf("terminalErr = %v, want ErrMinimumMTUUnavailable", term)
+	}
+}

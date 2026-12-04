@@ -1,6 +1,7 @@
 package connectip
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -422,22 +423,48 @@ func NewDecoder(r io.Reader, limits CapsuleLimits) (*Decoder, error) {
 }
 
 func (d *Decoder) Decode() (Capsule, error) {
-	typ, err := readVarint(d.r)
-	if err != nil {
-		return nil, err
+	for {
+		typ, err := readVarint(d.r)
+		if err != nil {
+			return nil, err
+		}
+		length, err := readVarint(d.r)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("%w: truncated capsule length: %v", ErrMalformed, err)
+		}
+		if !isKnownCapsuleType(CapsuleType(typ)) {
+			if length <= uint64(d.limits.MaxUnknownPayload) {
+				payload := make([]byte, int(length))
+				if _, err := io.ReadFull(d.r, payload); err != nil {
+					return nil, fmt.Errorf("%w: truncated capsule payload: %v", ErrMalformed, err)
+				}
+				return &UnknownCapsule{CapsuleType: CapsuleType(typ), Payload: payload}, nil
+			}
+			// RFC 9297 §3.2: unknown capsule types must be skipped without aborting
+			// the stream even when their payload exceeds the buffered unknown limit.
+			if length > uint64(^uint(0)>>1) {
+				return nil, fmt.Errorf("%w: capsule length %d overflows stream skip", ErrMalformed, length)
+			}
+			if _, err := io.CopyN(io.Discard, d.r, int64(length)); err != nil {
+				if errors.Is(err, io.EOF) {
+					err = io.ErrUnexpectedEOF
+				}
+				return nil, fmt.Errorf("%w: truncated capsule payload: %v", ErrMalformed, err)
+			}
+			continue
+		}
+		if length > uint64(d.limits.MaxPayloadBytes) {
+			return nil, fmt.Errorf("%w: capsule payload is %d bytes, limit is %d", ErrLimitExceeded, length, d.limits.MaxPayloadBytes)
+		}
+		payload := make([]byte, int(length))
+		if _, err := io.ReadFull(d.r, payload); err != nil {
+			return nil, fmt.Errorf("%w: truncated capsule payload: %v", ErrMalformed, err)
+		}
+		return parseCapsulePayload(CapsuleType(typ), payload, d.limits)
 	}
-	length, err := readVarint(d.r)
-	if err != nil {
-		return nil, err
-	}
-	if length > uint64(d.limits.MaxPayloadBytes) {
-		return nil, fmt.Errorf("%w: capsule payload is %d bytes, limit is %d", ErrLimitExceeded, length, d.limits.MaxPayloadBytes)
-	}
-	payload := make([]byte, int(length))
-	if _, err := io.ReadFull(d.r, payload); err != nil {
-		return nil, fmt.Errorf("%w: truncated capsule payload: %v", ErrMalformed, err)
-	}
-	return parseCapsulePayload(CapsuleType(typ), payload, d.limits)
 }
 
 type Encoder struct {

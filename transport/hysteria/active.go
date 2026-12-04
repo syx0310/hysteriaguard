@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	quic "github.com/apernet/quic-go"
 	quiccongestion "github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/http3"
 
 	"github.com/syx0310/hysteriaguard/config"
 	"github.com/syx0310/hysteriaguard/transport"
@@ -21,13 +23,18 @@ import (
 	"github.com/syx0310/hysteriaguard/transport/hysteria/congestion/bbr"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/fec"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/icmp"
+	"github.com/syx0310/hysteriaguard/transport/hysteria/ipv4frag"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/pmtu"
 	"github.com/syx0310/hysteriaguard/transport/hysteria/session"
 )
 
 const (
-	fecFlushDelay     = 2 * time.Millisecond
-	fecSampleInterval = 40 * time.Millisecond
+	fecFlushDelay      = 2 * time.Millisecond
+	fecSampleInterval  = 40 * time.Millisecond
+	maxWarmupHoldPkts  = 32
+	maxWarmupHoldBytes = 64 << 10
+	maxPendingPTBPkts  = 8
 	// maxConnectWaitAge bounds how long a bulk packet queued while waiting for
 	// a dormant peer to dial or reconnect is shielded from CoDel stale-expiry.
 	// Congestion sojourn is measured from activeSession.readyAt once the
@@ -60,6 +67,14 @@ type extensionDatagramSender interface {
 	SendExtensionDatagrams(context.Context, [][]byte) (int, error)
 }
 
+type headroomPacketSender interface {
+	SendPacketsWithHeadroom(context.Context, []session.HeadroomPacket) (int, error)
+}
+
+type extensionHeadroomSender interface {
+	SendExtensionHeadroom(context.Context, []fec.HeadroomFrame) (int, error)
+}
+
 type packetBatchReceiver interface {
 	ReceivePacketsBorrowedBatch(context.Context, [][]byte) (int, error)
 	Close() error
@@ -84,6 +99,7 @@ type activeSession struct {
 	done                chan struct{}
 	generation          uint64
 	incarnation         uint64
+	localMaxMTU         int
 	maxInnerMTU         int
 	initialProbeCeiling int
 	initialRawCeiling   int
@@ -92,11 +108,23 @@ type activeSession struct {
 	mtuMu               sync.Mutex // serializes ceiling changes and their public events
 	nextMTUSync         atomic.Int64
 	innerMTU            atomic.Int64
+	publishedMTU        atomic.Int64
 	verifiedMaxMTU      atomic.Int64 // 0 = uncapped; >0 = active mid-session Echo-verified ceiling
+	minMTUVerified      atomic.Bool
+	warmupDeadlineNS    atomic.Int64
+	startupClimbUntilNS atomic.Int64
+	ptbDebounceUntilNS  atomic.Int64
+	pendingPTBPackets   []*transport.Packet
+	inboundPTBLimiter   *icmp.Limiter
 	reprobing           atomic.Bool
 	lastReprobeAt       atomic.Int64
+	pmtuStallClearedAt  atomic.Int64
+	pmtuClearedSeq      atomic.Uint64
+	pmtuOrderSeq        atomic.Uint64
 	txLargePackets      atomic.Uint64
 	rxL3Packets         atomic.Uint64
+	lastLargeTXSeq      atomic.Uint64
+	lastInnerRXSeq      atomic.Uint64
 	pmtuReplyCh         chan []byte
 	pmtuProbeMu         sync.Mutex
 	pmtuProbeWaiters    map[uint64]chan int
@@ -106,6 +134,9 @@ type activeSession struct {
 	capsules            *connectip.CapsuleState
 	allocator           *addressAllocator
 	controller          quiccongestion.CongestionControl
+	congestionSelection congestion.Selection
+	lastLocalAddr       string
+	lastRemoteAddr      string
 	reprobe             chan struct{}
 	workers             sync.WaitGroup
 	setupCtx            context.Context
@@ -194,7 +225,16 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	if spec.Role() != expectedRole {
 		return nil, fmt.Errorf("peer role changed during session setup")
 	}
-	maximum := min(run.device.MaxInnerPacketSize, connected.MaximumProbeInnerPacketSize())
+	localMaxMTU := run.device.MaxInnerPacketSize
+	peerMaxMTU := connected.Response().MaxInnerPacketBytes
+	if server {
+		peerMaxMTU = connected.Request().MaxInnerPacketBytes
+	}
+	effectiveMaxMTU := localMaxMTU
+	if peerMaxMTU >= pmtu.MinimumIPv6InnerMTU && peerMaxMTU < effectiveMaxMTU {
+		effectiveMaxMTU = peerMaxMTU
+	}
+	maximum := min(effectiveMaxMTU, connected.MaximumProbeInnerPacketSize())
 	if configured := m.options.PMTUConfig.MaximumInnerMTU; configured > 0 {
 		maximum = min(maximum, configured)
 	}
@@ -208,7 +248,7 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	initialProbeCeiling := connected.ProbeInnerPacketCeiling(sizeError)
 	initialRawCeiling := connected.RawInnerPacketCeiling(sizeError)
 	if run.spec.transport.DisablePMTUD() && initialRawCeiling < pmtu.MinimumIPv6InnerMTU {
-		return nil, fmt.Errorf("%w: DisablePMTUD is enabled with QUIC inner ceiling %d bytes", pmtu.ErrMinimumMTUUnavailable, initialProbeCeiling)
+		return nil, fmt.Errorf("%w: DisablePMTUD is enabled with QUIC inner ceiling %d bytes", pmtu.ErrMinimumMTUUnavailable, initialRawCeiling)
 	}
 	outerPacketSize := connected.ProbeOuterPacketCeiling(sizeError)
 	if outerPacketSize < int(quiccongestion.MinInitialPacketSize) || outerPacketSize > int(quiccongestion.MaxPacketBufferSize) {
@@ -256,6 +296,9 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	var fecFeedbackCh chan []byte
 	if connected.FECNegotiated() {
 		fecCtrl = fec.NewController(fec.DefaultDataShards)
+		if spec.FECWarmup() || m.options.ExperimentalEnableFECWarmup {
+			fecCtrl.EnableStartupWarmup()
+		}
 		// Initialize transport loss baseline at (0, 0) so losses during QUIC
 		// handshake contribute to the first loss sample.
 		fecCtrl.ObserveTransport(0, 0)
@@ -286,6 +329,13 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		m.submitCallbacks(releases.ReleaseDeferred())
 		return nil, err
 	}
+	inboundLimiter, _ := icmp.NewLimiter(icmp.LimiterConfig{
+		RatePerSecond: 10,
+		Burst:         20,
+		MaxPeers:      4,
+		MaxEntries:    256,
+		Clock:         m.options.Clock,
+	})
 	active := &activeSession{
 		manager:             m,
 		run:                 run,
@@ -302,19 +352,26 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 		capsules:            capsules,
 		allocator:           newAddressAllocator(spec.AssignedToPeer()),
 		controller:          controller,
+		congestionSelection: selection,
+		lastLocalAddr:       netAddrString(connected.QUICConn().LocalAddr()),
+		lastRemoteAddr:      netAddrString(connected.QUICConn().RemoteAddr()),
 		fecController:       fecCtrl,
 		fecEncoder:          fecEnc,
 		fecFeedbackCh:       fecFeedbackCh,
+		localMaxMTU:         localMaxMTU,
 		maxInnerMTU:         maximum,
 		initialProbeCeiling: initialProbeCeiling,
 		initialRawCeiling:   initialRawCeiling,
-		pmtuReplyCh:         make(chan []byte, 8),
+		inboundPTBLimiter:   inboundLimiter,
+		pmtuReplyCh:         make(chan []byte, 32),
 		pmtuProbeWaiters:    make(map[uint64]chan int, 4),
 		reprobe:             make(chan struct{}, 1),
 		setupCtx:            ctx,
 	}
 	active.innerMTU.Store(int64(initialMTU))
 	active.fecMaxInner.Store(int64(fecMaxInner))
+	active.minMTUVerified.Store(run.spec.transport.DisablePMTUD() || initialProbeCeiling >= pmtu.MinimumIPv6InnerMTU)
+	connected.EnableOversizedInboundHandler(active.handleOversizedInboundPacket)
 	return active, nil
 }
 
@@ -457,18 +514,43 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 		m.clearActiveSession(active)
 		return pmtu.ErrMinimumMTUUnavailable
 	}
+	if m.options.Clock != nil {
+		active.readyAt = m.options.Clock()
+	} else {
+		active.readyAt = time.Now()
+	}
+	warmupDur := 800 * time.Millisecond
+	if conn := active.session.QUICConn(); conn != nil {
+		if srtt := conn.ConnectionStats().SmoothedRTT; srtt > 0 {
+			warmupDur = min(max(8*srtt, 500*time.Millisecond), 2200*time.Millisecond)
+		}
+	}
+	if !active.minMTUVerified.Load() {
+		active.warmupDeadlineNS.Store(active.readyAt.Add(warmupDur).UnixNano())
+	}
+	startupTargetMTU := 0
+	if !active.run.spec.transport.DisablePMTUD() && active.maxInnerMTU > mtu {
+		// Defer RawDevice local PTB/fragmentation below maxInnerMTU during the brief
+		// startup DPLPMTUD climb so an early 1380B packet enters warmupHold instead
+		// of poisoning the kernel route cache with a premature 1280B PTB.
+		startupTargetMTU = active.maxInnerMTU
+		climbDur := min(max(warmupDur, 400*time.Millisecond), 600*time.Millisecond)
+		active.startupClimbUntilNS.Store(active.readyAt.Add(climbDur).UnixNano())
+	}
+	active.publishedMTU.Store(int64(mtu))
 	active.peer.metrics.sessionStarts.Add(1)
 	window, observed := active.currentCongestionWindow()
 	active.updateCongestionWindow(window, observed)
 	active.peer.metrics.active.Store(true)
 	active.peer.metrics.innerMTU.Store(int64(mtu))
 	if !m.emitSessionUp(active.ctx, transport.Event{
-		PeerID:        active.peer.id,
-		RunGeneration: active.run.device.RunGeneration,
-		Incarnation:   active.incarnation,
-		Generation:    active.generation,
-		Type:          transport.EventSessionUp,
-		InnerMTU:      mtu,
+		PeerID:         active.peer.id,
+		RunGeneration:  active.run.device.RunGeneration,
+		Incarnation:    active.incarnation,
+		Generation:     active.generation,
+		Type:           transport.EventSessionUp,
+		InnerMTU:       mtu,
+		TargetInnerMTU: startupTargetMTU,
 	}) {
 		active.cancel()
 	}
@@ -481,12 +563,6 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 			Type:          transport.EventPathMTUChanged,
 			InnerMTU:      mtu,
 		})
-	}
-
-	if m.options.Clock != nil {
-		active.readyAt = m.options.Clock()
-	} else {
-		active.readyAt = time.Now()
 	}
 	active.startWorker(active.sendPackets)
 	active.startWorker(active.receivePackets)
@@ -509,6 +585,7 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	_, releases := active.rxQueue.CloseDeferred()
 	callbacks := releases.ReleaseDeferred()
 	active.workers.Wait()
+	callbacks.Append(active.releasePendingPTBDeferred())
 	m.clearActiveSession(active)
 	active.peer.metrics.active.Store(false)
 	active.peer.metrics.innerMTU.Store(0)
@@ -519,9 +596,13 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	} else {
 		// A stream reader can observe the transport closing before its context
 		// carries the cause. QUIC's connection context is final after Close.
+		connCause := context.Cause(active.session.QUICConn().Context())
 		var idleErr *quic.IdleTimeoutError
-		if errors.As(context.Cause(active.session.QUICConn().Context()), &idleErr) {
+		var appErr *quic.ApplicationError
+		if errors.As(connCause, &idleErr) {
 			closeErr = idleErr
+		} else if errors.As(connCause, &appErr) && appErr.ErrorMessage == pmtu.ErrMinimumMTUUnavailable.Error() {
+			closeErr = fmt.Errorf("%w: remote peer closed session", pmtu.ErrMinimumMTUUnavailable)
 		}
 	}
 	m.emitLifecycle(transport.Event{
@@ -586,6 +667,10 @@ func (a *activeSession) sendPackets() {
 	var codel codelAQM
 	var flushTimer *time.Timer
 	var flushC <-chan time.Time
+	var warmupTimer *time.Timer
+	var warmupC <-chan time.Time
+	var holdQueue []*transport.Packet
+	var holdBytes int
 	var lastSample time.Time
 	var samplePkts int
 	var cachedRTT time.Duration
@@ -612,7 +697,39 @@ func (a *activeSession) sendPackets() {
 		}
 		flushC = flushTimer.C
 	}
-	defer stopFlushTimer()
+	stopWarmupTimer := func() {
+		if warmupTimer != nil {
+			if !warmupTimer.Stop() {
+				select {
+				case <-warmupTimer.C:
+				default:
+				}
+			}
+			warmupC = nil
+		}
+	}
+	armWarmupTimer := func(wait time.Duration) {
+		if warmupC != nil {
+			return
+		}
+		if wait < 5*time.Millisecond {
+			wait = 5 * time.Millisecond
+		}
+		if warmupTimer == nil {
+			warmupTimer = time.NewTimer(wait)
+		} else {
+			warmupTimer.Reset(wait)
+		}
+		warmupC = warmupTimer.C
+	}
+	defer func() {
+		stopFlushTimer()
+		stopWarmupTimer()
+		if len(holdQueue) > 0 {
+			a.requeueOutboundToQueue(holdQueue, false)
+			clear(holdQueue)
+		}
+	}()
 
 	for {
 		if a.ctx.Err() != nil {
@@ -634,7 +751,7 @@ func (a *activeSession) sendPackets() {
 			samplePkts = 0
 		}
 
-		// 1. Drain priority/control lane first (never CoDel-dropped).
+		// 1. Drain priority/control lane first (never CoDel-dropped and never blocked by warmupHold).
 		if a.peer.priorityQueue != nil {
 			if prioCount := a.peer.priorityQueue.TryDequeueBatch(prioPackets[:batchSize]); prioCount > 0 {
 				if !a.sendOutboundLane(prioPackets[:prioCount], payloads[:prioCount], true) {
@@ -652,13 +769,42 @@ func (a *activeSession) sendPackets() {
 			}
 		}
 
+		// 1b. Flush warmup-held packets in one FIFO batch once all held sizes fit
+		// the promoted ceiling (or the bounded warmup deadline has elapsed).
+		warmupCeil, warmupRem := a.currentWarmupHoldState(now)
+		if len(holdQueue) > 0 {
+			allFit := warmupCeil == 0
+			if !allFit {
+				allFit = true
+				for _, hp := range holdQueue {
+					if hp.Len() > warmupCeil {
+						allFit = false
+						break
+					}
+				}
+			}
+			if allFit {
+				batch := holdQueue
+				holdQueue = nil
+				holdBytes = 0
+				stopWarmupTimer()
+				if !a.sendOutboundLane(batch, payloads[:len(batch)], false) {
+					clear(batch)
+					return
+				}
+				samplePkts += len(batch)
+				clear(batch)
+				continue
+			}
+		}
+
 		// 2. Drain bulk lane with RFC 8289 CoDel AQM + RFC 3168 ECN CE.
 		if bulkCount := a.peer.queue.TryDequeueBatch(packets[:batchSize]); bulkCount > 0 {
 			kept := bulkCount
 			if a.session != nil && a.manager != nil {
 				kept = 0
 				var droppedCallbacks transport.PacketReleaseCallbacks
-				var staleDropCount, staleDropBytes, ecnCount uint64
+				var staleDropCount, staleDropBytes, maxAgeDrops, targetDrops, ecnCount uint64
 				for i := 0; i < bulkCount; i++ {
 					pkt := packets[i]
 					enqueuedAt := pkt.EnqueuedAt()
@@ -667,9 +813,14 @@ func (a *activeSession) sendPackets() {
 						enqueuedAt = a.readyAt
 					}
 					action := codel.decide(now, enqueuedAt, cachedRTT, pkt.Bytes())
-					if action == codelDrop {
+					if action == codelDropMaxAge || action == codelDropTarget {
 						staleDropCount++
 						staleDropBytes += uint64(pkt.Len())
+						if action == codelDropMaxAge {
+							maxAgeDrops++
+						} else {
+							targetDrops++
+						}
 						deferred, _ := pkt.ReleaseDeferred()
 						droppedCallbacks.Append(deferred)
 						continue
@@ -682,6 +833,12 @@ func (a *activeSession) sendPackets() {
 				}
 				if staleDropCount > 0 {
 					a.peer.metrics.staleDrops.Add(staleDropCount)
+					if maxAgeDrops > 0 {
+						a.peer.metrics.txCoDelMaxAgeDrops.Add(maxAgeDrops)
+					}
+					if targetDrops > 0 {
+						a.peer.metrics.txCoDelTargetDrops.Add(targetDrops)
+					}
 					a.peer.metrics.txQueueDrops.Add(staleDropCount)
 					a.peer.metrics.txQueueDropBytes.Add(staleDropBytes)
 					a.manager.submitCallbacks(droppedCallbacks)
@@ -691,11 +848,63 @@ func (a *activeSession) sendPackets() {
 				}
 			}
 			if kept > 0 {
-				if !a.sendOutboundLane(packets[:kept], payloads[:kept], false) {
-					clear(packets[:bulkCount])
-					return
+				sendCount := kept
+				if warmupCeil > 0 {
+					sendCount = 0
+					if len(holdQueue) == 0 {
+						for sendCount < kept && packets[sendCount].Len() <= warmupCeil {
+							sendCount++
+						}
+					}
 				}
-				samplePkts += kept
+				if sendCount > 0 {
+					if !a.sendOutboundLanePrefix(packets[:kept], payloads[:sendCount], sendCount, false) {
+						clear(packets[:bulkCount])
+						return
+					}
+					samplePkts += sendCount
+				}
+				if sendCount < kept {
+					var overflowCallbacks transport.PacketReleaseCallbacks
+					var overflowPkts, overflowBytes uint64
+					for idx := sendCount; idx < kept; idx++ {
+						hp := packets[idx]
+						charge := hp.AccountedSize()
+						if charge > maxWarmupHoldBytes {
+							overflowPkts++
+							overflowBytes += uint64(hp.Len())
+							def, _ := hp.ReleaseDeferred()
+							overflowCallbacks.Append(def)
+							continue
+						}
+						for len(holdQueue) > 0 && (len(holdQueue) >= maxWarmupHoldPkts || holdBytes+charge > maxWarmupHoldBytes) {
+							evicted := holdQueue[0]
+							holdQueue[0] = nil
+							holdQueue = holdQueue[1:]
+							holdBytes = max(0, holdBytes-evicted.AccountedSize())
+							overflowPkts++
+							overflowBytes += uint64(evicted.Len())
+							def, _ := evicted.ReleaseDeferred()
+							overflowCallbacks.Append(def)
+						}
+						holdQueue = append(holdQueue, hp)
+						holdBytes += charge
+						a.peer.metrics.txWarmupHolds.Add(1)
+					}
+					if overflowPkts > 0 {
+						a.peer.metrics.txWarmupOverflowDrops.Add(overflowPkts)
+						a.peer.metrics.txQueueDrops.Add(overflowPkts)
+						a.peer.metrics.txQueueDropBytes.Add(overflowBytes)
+						a.manager.submitCallbacks(overflowCallbacks)
+					}
+					if a.lastMTUWake.IsZero() || now.Sub(a.lastMTUWake) >= 50*time.Millisecond {
+						a.lastMTUWake = now
+						if a.session != nil {
+							_ = a.session.TryWakePathMTUDiscovery()
+						}
+					}
+					armWarmupTimer(min(warmupRem, 15*time.Millisecond))
+				}
 			}
 			clear(packets[:bulkCount])
 			if a.fecEncoder != nil && a.fecEncoder.Pending() {
@@ -706,10 +915,13 @@ func (a *activeSession) sendPackets() {
 			continue
 		}
 
-		// 3. Both queues empty: check closed state and wait for work or flush timer.
+		// 3. Queues empty: check closed state and wait for work, warmup promotion, or FEC flush timer.
 		_, _, _, bulkClosed := a.peer.queue.Stats()
-		if bulkClosed {
+		if bulkClosed && len(holdQueue) == 0 {
 			return
+		}
+		if len(holdQueue) > 0 && warmupRem > 0 {
+			armWarmupTimer(min(warmupRem, 15*time.Millisecond))
 		}
 		if a.fecEncoder != nil && a.fecEncoder.Pending() {
 			armFlushTimer()
@@ -720,6 +932,9 @@ func (a *activeSession) sendPackets() {
 		case <-a.ctx.Done():
 			return
 		case <-a.peer.sendWake:
+		case <-warmupC:
+			warmupC = nil
+			a.syncPathMTU()
 		case <-flushC:
 			flushC = nil
 			if !a.flushFECParity() {
@@ -762,7 +977,7 @@ func (a *activeSession) drainFECFeedback() bool {
 		return true
 	}
 	var batch [32][]byte
-	for {
+	for rounds := 0; rounds < 2; rounds++ {
 		n := 0
 		for n < len(batch) {
 			select {
@@ -789,14 +1004,14 @@ func (a *activeSession) drainFECFeedback() bool {
 			return true
 		}
 	}
+	if a.peer != nil && len(a.fecFeedbackCh) > 0 {
+		a.peer.signalSend()
+	}
+	return true
 }
 
 func (a *activeSession) flushFECParity() bool {
 	if a.fecEncoder == nil || !a.fecEncoder.Pending() {
-		return true
-	}
-	if !a.fecEncoder.Active() {
-		_, _, _ = a.fecEncoder.Flush()
 		return true
 	}
 	sender := a.outbound
@@ -808,6 +1023,15 @@ func (a *activeSession) flushFECParity() bool {
 		_, _, _ = a.fecEncoder.Flush()
 		return true
 	}
+	if hrExt, hasHR := sender.(extensionHeadroomSender); hasHR {
+		var hrBuf [fec.MaxInterleave * fec.MaxParityShards]fec.HeadroomFrame
+		hrFrames, _, err := a.fecEncoder.FlushHeadroom(hrBuf[:0])
+		if err != nil || len(hrFrames) == 0 {
+			return true
+		}
+		_, ok = a.sendFECHeadroomFrames(sender, hrExt, hrFrames, nil, nil, false)
+		return ok
+	}
 	parities, _, err := a.fecEncoder.Flush()
 	if err != nil || len(parities) == 0 {
 		return true
@@ -817,16 +1041,23 @@ func (a *activeSession) flushFECParity() bool {
 }
 
 func (a *activeSession) sendOutboundLane(packets []*transport.Packet, payloads [][]byte, isPriority bool) bool {
-	if len(packets) == 0 {
+	return a.sendOutboundLanePrefix(packets, payloads, len(packets), isPriority)
+}
+
+func (a *activeSession) sendOutboundLanePrefix(packets []*transport.Packet, payloads [][]byte, count int, isPriority bool) bool {
+	if count == 0 {
 		return true
 	}
 	a.syncPathMTUOnTraffic()
 	fecActive := a.fecEncoder != nil && a.fecEncoder.Active()
 	if !fecActive {
 		if a.fecEncoder != nil && a.fecEncoder.Pending() {
-			_, _, _ = a.fecEncoder.Flush()
+			if !a.flushFECParity() {
+				a.requeueOutboundToQueue(packets, isPriority)
+				return false
+			}
 		}
-		return a.sendOutboundBatchToQueue(packets, payloads, isPriority)
+		return a.sendOutboundPrefixToQueue(packets, payloads, count, isPriority)
 	}
 
 	sender := a.outbound
@@ -835,25 +1066,39 @@ func (a *activeSession) sendOutboundLane(packets []*transport.Packet, payloads [
 	}
 	extSender, hasExt := sender.(extensionDatagramSender)
 	if sender == nil || !hasExt {
-		return a.sendOutboundBatchToQueue(packets, payloads, isPriority)
+		return a.sendOutboundPrefixToQueue(packets, payloads, count, isPriority)
 	}
 
-	return a.sendOutboundBatchFEC(sender, extSender, packets, payloads, isPriority)
+	return a.sendOutboundBatchFEC(sender, extSender, packets, payloads, count, isPriority)
 }
 
-func (a *activeSession) sendOutboundBatchFEC(sender packetBatchSession, extSender extensionDatagramSender, packets []*transport.Packet, payloads [][]byte, isPriority bool) bool {
+func (a *activeSession) sendOutboundBatchFEC(sender packetBatchSession, extSender extensionDatagramSender, packets []*transport.Packet, payloads [][]byte, count int, isPriority bool) bool {
+	if hrExt, hasHR := sender.(extensionHeadroomSender); hasHR {
+		return a.sendOutboundBatchFECHeadroom(sender, hrExt, packets, payloads, count, isPriority)
+	}
 	var frames [][]byte
 	var dataAt [transport.MaxTUNBatchSize]int
-	for first := 0; first < len(packets); {
+	for first := 0; first < count; {
 		if a.ctx.Err() != nil || !a.current() {
 			a.requeueOutboundToQueue(packets[first:], isPriority)
 			return false
 		}
 
+		if !a.validateOutboundFECPacket(packets[first]) {
+			a.peer.metrics.quicDrops.Add(1)
+			def, _ := packets[first].ReleaseDeferred()
+			a.manager.submitCallbacks(def)
+			first++
+			continue
+		}
+
 		frames = frames[:0]
 		last := first
 		limit := min(a.innerMTU.Load(), a.fecMaxInner.Load())
-		for last < len(packets) && last-first < len(dataAt) && len(frames) < 24 && int64(packets[last].Len()) <= limit {
+		for last < count && last-first < len(dataAt) && len(frames) < 24 && int64(packets[last].Len()) <= limit {
+			if !a.validateOutboundFECPacket(packets[last]) {
+				break
+			}
 			packet := packets[last].Bytes()
 			datagrams, _, err := a.fecEncoder.Add(packet)
 			if err != nil || len(datagrams) == 0 {
@@ -943,6 +1188,132 @@ func (a *activeSession) sendFECFrames(sender packetBatchSession, extSender exten
 	return consumed, true
 }
 
+func (a *activeSession) validateOutboundFECPacket(pkt *transport.Packet) bool {
+	if pkt == nil || pkt.Released() {
+		return false
+	}
+	if a.session == nil || (a.outbound != nil && a.outbound != a.session) {
+		return true
+	}
+	return a.session.ValidateOutboundIP(pkt.Bytes(), pkt.ValidatedIP()) == nil
+}
+
+func (a *activeSession) sendOutboundBatchFECHeadroom(sender packetBatchSession, hrExt extensionHeadroomSender, packets []*transport.Packet, payloads [][]byte, count int, isPriority bool) bool {
+	var hrStorage [64]fec.HeadroomFrame
+	var dataAt [transport.MaxTUNBatchSize]int
+	for first := 0; first < count; {
+		if a.ctx.Err() != nil || !a.current() {
+			a.requeueOutboundToQueue(packets[first:], isPriority)
+			return false
+		}
+		if first > 0 && !a.fecEncoder.Active() && !a.fecEncoder.Pending() {
+			return a.sendOutboundPrefixToQueue(packets[first:], payloads, count-first, isPriority)
+		}
+		if !a.validateOutboundFECPacket(packets[first]) {
+			a.peer.metrics.quicDrops.Add(1)
+			def, _ := packets[first].ReleaseDeferred()
+			a.manager.submitCallbacks(def)
+			first++
+			continue
+		}
+
+		frames := hrStorage[:0]
+		last := first
+		parityInBatch := 0
+		limit := min(a.innerMTU.Load(), a.fecMaxInner.Load())
+		for last < count && last-first < len(dataAt) && len(frames) < 24 && parityInBatch == 0 && int64(packets[last].Len()) <= limit {
+			if last > first && !a.fecEncoder.Active() && !a.fecEncoder.Pending() {
+				break
+			}
+			pkt := packets[last]
+			if !a.validateOutboundFECPacket(pkt) {
+				break
+			}
+			buf, offset := pkt.Buffer()
+			ipView := buf[offset:]
+			var dataPos, nP int
+			var err error
+			frames, dataPos, nP, err = a.fecEncoder.AddWithHeadroom(frames, buf, offset)
+			if err != nil || dataPos < 0 {
+				break
+			}
+			parityInBatch += nP
+			dataFrame := frames[dataPos]
+			dataAt[last-first] = dataPos
+			if isPriority && classifyL3Packet(ipView) == l3ClassControl {
+				loss := a.fecController.LossRate()
+				if loss >= 0.01 {
+					dupWire := append([]byte(nil), dataFrame.Buf[dataFrame.Offset:]...)
+					dupFrame := fec.HeadroomFrame{Buf: dupWire, Offset: 0}
+					frames = append(frames, dupFrame)
+					if loss >= 0.08 {
+						frames = append(frames, dupFrame)
+					}
+				}
+			}
+			last++
+		}
+		if first == last {
+			if !a.sendOutboundPrefixToQueue(packets[first:], payloads[:1], 1, isPriority) {
+				return false
+			}
+			first++
+			continue
+		}
+		consumed, ok := a.sendFECHeadroomFrames(sender, hrExt, frames, packets[first:last], dataAt[:last-first], isPriority)
+		clear(frames)
+		first += consumed
+		if !ok {
+			a.requeueOutboundToQueue(packets[first:], isPriority)
+			return false
+		}
+	}
+	return true
+}
+
+func (a *activeSession) sendFECHeadroomFrames(sender packetBatchSession, hrExt extensionHeadroomSender, frames []fec.HeadroomFrame, packets []*transport.Packet, dataAt []int, isPriority bool) (consumed int, ok bool) {
+	for start := 0; start < len(frames); {
+		sent, err := hrExt.SendExtensionHeadroom(a.ctx, frames[start:])
+		end := start + max(0, min(sent, len(frames)-start))
+		var parity int
+		for _, frame := range frames[start:end] {
+			if frame.Offset < len(frame.Buf) && frame.Buf[frame.Offset] == byte(fec.ContextIDParity) {
+				parity++
+			}
+		}
+		before := consumed
+		for consumed < len(dataAt) && dataAt[consumed] < end {
+			consumed++
+		}
+		a.releaseOutbound(packets[before:consumed], isPriority)
+		if parity > 0 {
+			a.peer.metrics.fecShardsSent.Add(uint64(parity))
+		}
+		if duplicates := end - start - parity - (consumed - before); duplicates > 0 {
+			a.peer.metrics.priorityDuplicatesSent.Add(uint64(duplicates))
+		}
+		if err == nil && sent == len(frames)-start {
+			return consumed, true
+		}
+		if end < len(frames) && err != nil {
+			var packet *transport.Packet
+			if consumed < len(dataAt) && dataAt[consumed] == end {
+				packet = packets[consumed]
+			}
+			if a.handleFrameError(sender, err, packet) {
+				if packet != nil {
+					consumed++
+				}
+				start = end + 1
+				continue
+			}
+		}
+		_ = sender.Close()
+		return consumed, false
+	}
+	return consumed, true
+}
+
 func (a *activeSession) sendOutboundBatch(packets []*transport.Packet, payloads [][]byte) bool {
 	return a.sendOutboundBatchToQueue(packets, payloads, false)
 }
@@ -975,7 +1346,76 @@ func (a *activeSession) sendOutboundPrefixToQueue(packets []*transport.Packet, p
 		}
 		mtu := int(a.innerMTU.Load())
 		if packets[first].Len() > mtu {
-			a.emitOutboundTooLarge(packets[first], mtu)
+			if ipv4frag.CanFragment(packets[first].Bytes(), mtu) {
+				if frags, fragErr := ipv4frag.Fragment(packets[first].Bytes(), mtu); fragErr == nil && len(frags) > 0 {
+					fragHandled := true
+					var totalFragsSent int
+					for len(frags) > 0 {
+						sentFrags, sendErr := sender.SendPackets(a.ctx, frags)
+						if sentFrags < 0 {
+							sentFrags = 0
+						} else if sentFrags > len(frags) {
+							sentFrags = len(frags)
+						}
+						totalFragsSent += sentFrags
+						frags = frags[sentFrags:]
+						if len(frags) == 0 && sendErr == nil {
+							break
+						}
+						if sendErr != nil && !a.handleFrameError(sender, sendErr, nil) {
+							if totalFragsSent > 0 {
+								a.peer.metrics.ipv4TxFragments.Add(uint64(totalFragsSent))
+								a.releaseOutbound(packets[first:first+1], isPriority)
+								requeue := make([]*transport.Packet, 0, len(frags)+len(packets[first+1:]))
+								for _, rem := range frags {
+									requeue = append(requeue, transport.NewPacketCopy(rem))
+								}
+								requeue = append(requeue, packets[first+1:]...)
+								a.requeueOutboundToQueue(requeue, isPriority)
+							} else {
+								a.requeueOutboundToQueue(packets[first:], isPriority)
+							}
+							_ = sender.Close()
+							return false
+						}
+						newMTU := int(a.innerMTU.Load())
+						if newMTU < pmtu.MinimumIPv6InnerMTU || !ipv4frag.CanFragment(frags[0], newMTU) {
+							fragHandled = false
+							break
+						}
+						var reFrags [][]byte
+						for _, rem := range frags {
+							sub, subErr := ipv4frag.Fragment(rem, newMTU)
+							if subErr != nil || len(sub) == 0 {
+								fragHandled = false
+								break
+							}
+							reFrags = append(reFrags, sub...)
+						}
+						if !fragHandled {
+							break
+						}
+						frags = reFrags
+					}
+					if totalFragsSent > 0 {
+						a.peer.metrics.ipv4TxFragments.Add(uint64(totalFragsSent))
+					}
+					if fragHandled {
+						a.releaseOutbound(packets[first:first+1], isPriority)
+						first++
+						continue
+					}
+					if totalFragsSent > 0 {
+						// Avoid emitting a contradictory PTB after part of the DF=0 datagram already went on the wire.
+						a.releaseOutbound(packets[first:first+1], isPriority)
+						first++
+						continue
+					}
+				}
+			}
+			if a.emitOrDebounceOutboundTooLarge(packets[first], mtu) {
+				continue
+			}
 			first++
 			continue
 		}
@@ -985,11 +1425,28 @@ func (a *activeSession) sendOutboundPrefixToQueue(packets []*transport.Packet, p
 			last++
 		}
 		attempted := last - first
-		for index := first; index < last; index++ {
-			payloads[index-first] = packets[index].Bytes()
+		var sent int
+		var err error
+		if hrSender, hasHR := sender.(headroomPacketSender); hasHR {
+			var hrBatch [transport.MaxTUNBatchSize]session.HeadroomPacket
+			for index := first; index < last; index++ {
+				pkt := packets[index]
+				buf, offset := pkt.Buffer()
+				hrBatch[index-first] = session.HeadroomPacket{
+					Buf:         buf,
+					Offset:      offset,
+					ValidatedIP: pkt.ValidatedIP(),
+				}
+			}
+			sent, err = hrSender.SendPacketsWithHeadroom(a.ctx, hrBatch[:attempted])
+			clear(hrBatch[:attempted])
+		} else {
+			for index := first; index < last; index++ {
+				payloads[index-first] = packets[index].Bytes()
+			}
+			sent, err = sender.SendPackets(a.ctx, payloads[:attempted])
+			clear(payloads[:attempted])
 		}
-		sent, err := sender.SendPackets(a.ctx, payloads[:attempted])
-		clear(payloads[:attempted])
 		if sent < 0 {
 			sent = 0
 		} else if sent > attempted {
@@ -1033,6 +1490,7 @@ func (a *activeSession) releaseOutbound(packets []*transport.Packet, isPriority 
 	}
 	if largePackets > 0 {
 		a.txLargePackets.Add(largePackets)
+		a.lastLargeTXSeq.Store(a.pmtuOrderSeq.Add(1))
 	}
 	if isPriority {
 		a.peer.metrics.priorityPacketsSent.Add(uint64(len(packets)))
@@ -1078,11 +1536,18 @@ func (a *activeSession) handleFrameError(sender packetBatchSession, err error, p
 		} else {
 			a.lastWarmReject = time.Time{}
 			if packet != nil && packet.Len() > mtu {
+				a.peer.metrics.quicMTUTooLargeDrops.Add(1)
 				a.peer.metrics.quicDrops.Add(1)
-				a.emitOutboundTooLarge(packet, mtu)
+				if a.emitOrDebounceOutboundTooLarge(packet, mtu) {
+					a.requeueOutboundToQueue([]*transport.Packet{packet}, false)
+					if a.peer != nil {
+						a.peer.signalSend()
+					}
+				}
 				return true
 			}
 		}
+		a.peer.metrics.quicMTUTooLargeDrops.Add(1)
 	} else if !errors.Is(err, session.ErrPacketValidation) {
 		return false
 	}
@@ -1155,6 +1620,7 @@ func (a *activeSession) verifyMinimumMTU() {
 		return
 	}
 	if probeCeiling >= pmtu.MinimumIPv6InnerMTU {
+		a.markMinMTUVerified()
 		a.syncPathMTU()
 		return
 	}
@@ -1162,9 +1628,8 @@ func (a *activeSession) verifyMinimumMTU() {
 	wakeInterval := interval
 	if conn := a.session.QUICConn(); conn != nil {
 		if rtt := conn.ConnectionStats().SmoothedRTT; rtt > 0 {
-			if rttWait := 5*rtt + 2*time.Millisecond; rttWait > wakeInterval {
-				wakeInterval = min(rttWait, 250*time.Millisecond)
-			}
+			rttWait := max(rtt+4*time.Millisecond, 10*time.Millisecond)
+			wakeInterval = min(wakeInterval, rttWait)
 		}
 	}
 	if wakeInterval > timeout/2 && timeout >= 2*time.Millisecond {
@@ -1189,6 +1654,7 @@ func (a *activeSession) verifyMinimumMTU() {
 			return
 		}
 		if probeCeiling >= pmtu.MinimumIPv6InnerMTU {
+			a.markMinMTUVerified()
 			a.syncPathMTU()
 			return
 		}
@@ -1197,6 +1663,7 @@ func (a *activeSession) verifyMinimumMTU() {
 			remaining := deadline.Sub(now)
 			probeWait := min(a.probeAttemptWait(), max(20*time.Millisecond, remaining))
 			if probeWait > 0 && a.probeRoundTripMTU(pmtu.MinimumIPv6InnerMTU, probeWait) {
+				a.markMinMTUVerified()
 				a.syncPathMTU()
 				return
 			}
@@ -1240,7 +1707,7 @@ func (a *activeSession) lowerMTU(ceiling int, sizeError *quic.DatagramTooLargeEr
 	if a.fecEncoder != nil {
 		safe := max(0, ceiling-fec.MaxDatagramOverhead)
 		if a.session != nil {
-			_, safe = sessionPathMTU(a.session, sizeError, a.run.device.MaxInnerPacketSize)
+			_, safe = sessionPathMTU(a.session, sizeError, a.maxInnerMTU)
 		}
 		a.fecMaxInner.Store(min(a.fecMaxInner.Load(), int64(safe)))
 	}
@@ -1250,11 +1717,14 @@ func (a *activeSession) lowerMTU(ceiling int, sizeError *quic.DatagramTooLargeEr
 	}
 	a.innerMTU.Store(int64(ceiling))
 	a.peer.metrics.innerMTU.Store(int64(ceiling))
-	a.manager.emitContext(a.ctx, transport.Event{
-		PeerID: a.peer.id, RunGeneration: a.run.device.RunGeneration,
-		Incarnation: a.incarnation, Generation: a.generation,
-		Type: transport.EventPathMTUChanged, InnerMTU: ceiling,
-	})
+	if a.clockNow().UnixNano() >= a.ptbDebounceUntilNS.Load() {
+		a.publishedMTU.Store(int64(ceiling))
+		a.manager.emitContext(a.ctx, transport.Event{
+			PeerID: a.peer.id, RunGeneration: a.run.device.RunGeneration,
+			Incarnation: a.incarnation, Generation: a.generation,
+			Type: transport.EventPathMTUChanged, InnerMTU: ceiling,
+		})
+	}
 	return ceiling
 }
 
@@ -1329,9 +1799,14 @@ func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receive
 			data = nil
 			continue
 		}
-		if len(data) > a.maxInboundPacketSize() || !a.policer.Allow(a.manager.options.Clock(), len(data)) {
+		if len(data) > a.maxInboundPacketSize() {
 			data = nil
 			a.peer.metrics.quicDrops.Add(1)
+			continue
+		}
+		if !a.policer.Allow(a.manager.options.Clock(), len(data)) {
+			data = nil
+			a.peer.metrics.rxPolicerDrops.Add(1)
 			continue
 		}
 		packet, err := a.run.pool.Copy(data)
@@ -1341,6 +1816,7 @@ func (a *activeSession) receivePacketsSingle(closer packetBatchReceiver, receive
 			continue
 		}
 		a.rxL3Packets.Add(1)
+		a.lastInnerRXSeq.Store(a.pmtuOrderSeq.Add(1))
 		result, releases := a.rxQueue.EnqueueDeferred(packet)
 		callbacks := releases.ReleaseDeferred()
 		if result.DroppedPackets != 0 {
@@ -1417,12 +1893,17 @@ func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*t
 
 	accepted := 0
 	quicDrops := 0
+	policerDrops := 0
 	for index, data := range borrowed {
 		if probeHandled[index] {
 			continue
 		}
-		if !allowed[index] {
+		if sizes[index] == 0 {
 			quicDrops++
+			continue
+		}
+		if !allowed[index] {
+			policerDrops++
 			continue
 		}
 		packet, err := a.run.pool.Copy(data)
@@ -1439,10 +1920,14 @@ func (a *activeSession) admitReceivedPacketBatch(borrowed [][]byte, packets []*t
 	if quicDrops != 0 {
 		a.peer.metrics.quicDrops.Add(uint64(quicDrops))
 	}
+	if policerDrops != 0 {
+		a.peer.metrics.rxPolicerDrops.Add(uint64(policerDrops))
+	}
 
 	queueClosed := false
 	if accepted != 0 {
 		a.rxL3Packets.Add(uint64(accepted))
+		a.lastInnerRXSeq.Store(a.pmtuOrderSeq.Add(1))
 		result, releases := a.rxQueue.EnqueueBatchDeferred(packets[:accepted])
 		callbacks := releases.ReleaseDeferred()
 		clear(packets[:accepted])
@@ -1581,6 +2066,11 @@ type quicSessionMetricTracker struct {
 	connectIPUnknownContextDropBytes    uint64
 	connectIPMalformedPacketAbuseCloses uint64
 	connectIPProtocolViolationCloses    uint64
+	quicRcvOverflowDrops                uint64
+	h3StreamOverflowDrops               uint64
+	quicSndFullWaits                    uint64
+	quicPackerFitDrops                  uint64
+	quicPackerPeekDrops                 uint64
 }
 
 func (m *quicSessionMetricTracker) observeTransport(stats quic.ConnectionStats, metrics *PeerMetrics) {
@@ -1616,6 +2106,23 @@ func (m *quicSessionMetricTracker) observeDatagrams(stats session.CONNECTIPDatag
 	observeMetricDelta(stats.UnknownContextDropBytes, &m.connectIPUnknownContextDropBytes, &metrics.connectIPDatagram.unknownContextDropBytes)
 	observeMetricDelta(stats.MalformedPacketAbuseCloses, &m.connectIPMalformedPacketAbuseCloses, &metrics.connectIPDatagram.malformedPacketAbuseCloses)
 	observeMetricDelta(stats.ProtocolViolationCloses, &m.connectIPProtocolViolationCloses, &metrics.connectIPDatagram.protocolViolationCloses)
+}
+
+func (m *quicSessionMetricTracker) observeQUICDatagramQueue(stats quic.DatagramQueueStats, metrics *PeerMetrics) {
+	if metrics == nil {
+		return
+	}
+	observeMetricDelta(stats.ReceiveQueueOverflows, &m.quicRcvOverflowDrops, &metrics.quicRcvOverflowDrops)
+	observeMetricDelta(stats.SendQueueFullWaits, &m.quicSndFullWaits, &metrics.quicSndFullWaits)
+	observeMetricDelta(stats.PackerFitDrops, &m.quicPackerFitDrops, &metrics.quicPackerFitDrops)
+	observeMetricDelta(stats.PackerPeekLimitDrops, &m.quicPackerPeekDrops, &metrics.quicPackerPeekDrops)
+}
+
+func (m *quicSessionMetricTracker) observeH3StreamDatagrams(stats http3.StreamDatagramStats, metrics *PeerMetrics) {
+	if metrics == nil {
+		return
+	}
+	observeMetricDelta(stats.ReceiveQueueOverflowDrops, &m.h3StreamOverflowDrops, &metrics.h3StreamOverflowDrops)
 }
 
 func observeMetricDelta(current uint64, previous *uint64, destination *atomic.Uint64) {
@@ -1664,11 +2171,41 @@ func (a *activeSession) currentCongestionWindow() (int64, bool) {
 	return window, window > 0
 }
 
+func netAddrString(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	return addr.String()
+}
+
+func (a *activeSession) reinstallCongestionAfterMigration() {
+	if a == nil || a.controller == nil || a.session == nil {
+		return
+	}
+	conn := a.session.QUICConn()
+	if conn == nil {
+		return
+	}
+	outerPacketSize := int(quiccongestion.MinInitialPacketSize)
+	if sizeError, err := a.manager.currentDatagramSize(a.session); err == nil {
+		estimated := a.session.ProbeOuterPacketCeiling(sizeError)
+		outerPacketSize = min(max(estimated, int(quiccongestion.MinInitialPacketSize)), int(quiccongestion.MaxPacketBufferSize))
+	}
+	_ = congestion.Reinstall(conn, a.controller, congestion.ControllerConfig{
+		Selection:               a.congestionSelection,
+		BBRProfile:              bbr.Profile(a.spec.BBRProfile()),
+		InstallState:            congestion.InstallStateFreshDefaultReno,
+		CurrentMaxDatagramSize:  quiccongestion.ByteCount(outerPacketSize),
+		DisableLossCompensation: a.spec.DisableLossCompensation(),
+	})
+}
+
 func (a *activeSession) collectQUICStats() {
 	ticker := time.NewTicker(min(250*time.Millisecond, a.manager.options.ReprobeInterval))
 	defer ticker.Stop()
 	var tracker quicSessionMetricTracker
 	var lastLargeTX, lastInnerRX uint64
+	var prevControllerSent uint64
 	var lastLargeTXAt, lastInnerRXAt time.Time
 	var seenInnerRX bool
 	var sampledOnce bool
@@ -1679,11 +2216,26 @@ func (a *activeSession) collectQUICStats() {
 		stats := conn.ConnectionStats()
 		a.peer.metrics.gsoEnabled.Store(conn.ConnectionState().GSO)
 		tracker.observeTransport(stats, a.peer.metrics)
+		tracker.observeQUICDatagramQueue(conn.DatagramQueueStats(), a.peer.metrics)
 		tracker.observeDatagrams(a.session.DatagramStats(), a.peer.metrics)
+		tracker.observeH3StreamDatagrams(a.session.StreamDatagramStats(), a.peer.metrics)
 		a.peer.metrics.rttNanos.Store(stats.SmoothedRTT.Nanoseconds())
+		localAddr := netAddrString(conn.LocalAddr())
+		remoteAddr := netAddrString(conn.RemoteAddr())
+		addrChanged := localAddr != a.lastLocalAddr || remoteAddr != a.lastRemoteAddr
+		if addrChanged {
+			a.lastLocalAddr = localAddr
+			a.lastRemoteAddr = remoteAddr
+		}
 		if a.controller != nil {
 			controllerStats, observed := congestion.Snapshot(a.controller)
+			detached := addrChanged || (sampledOnce && tracker.outerTXPackets-prevOuterTX >= 8 && observed && controllerStats.PacketsSent == prevControllerSent)
+			if detached && a.ctx.Err() == nil && a.current() {
+				a.reinstallCongestionAfterMigration()
+				controllerStats, observed = congestion.Snapshot(a.controller)
+			}
 			if observed {
+				prevControllerSent = controllerStats.PacketsSent
 				packetsLost, bytesLost := customControllerLoss(stats, controllerStats)
 				tracker.observeLoss(packetsLost, bytesLost, a.peer.metrics)
 				a.updateCongestionWindow(int64(controllerStats.CongestionWindow), controllerStats.CongestionWindow > 0)
@@ -1717,6 +2269,15 @@ func (a *activeSession) collectQUICStats() {
 			return
 		}
 
+		nowNS := now.UnixNano()
+		largeSeq := a.lastLargeTXSeq.Load()
+		rxSeq := a.lastInnerRXSeq.Load()
+		if cleared := a.pmtuStallClearedAt.Load(); cleared > 0 && !lastLargeTXAt.IsZero() && lastLargeTXAt.UnixNano() <= cleared {
+			lastLargeTXAt = time.Time{}
+		}
+		if clearedSeq := a.pmtuClearedSeq.Load(); clearedSeq > 0 && largeSeq <= clearedSeq {
+			largeSeq = 0
+		}
 		if deltaInnerRX > 0 {
 			seenInnerRX = true
 			lastInnerRXAt = now
@@ -1727,17 +2288,21 @@ func (a *activeSession) collectQUICStats() {
 
 		deltaOuterTX := tracker.outerTXPackets - prevOuterTX
 		deltaLost := tracker.packetsLost - prevLost
-		nowNS := now.UnixNano()
 		lastReprobe := a.lastReprobeAt.Load()
 		rtt := stats.SmoothedRTT
 		if rtt <= 0 {
 			rtt = 40 * time.Millisecond
 		}
 		stallWindow := min(max(350*time.Millisecond, 6*rtt), 2*time.Second)
-		heavyLoss := deltaLargeTX >= 4 && deltaOuterTX >= 8 && deltaLost*2 >= deltaOuterTX
-		rxStall := seenInnerRX && lastLargeTXAt.After(lastInnerRXAt) && now.Sub(lastInnerRXAt) >= stallWindow
+		curInnerMTU := int(a.innerMTU.Load())
+		heavyLoss := (deltaLargeTX >= 4 && deltaOuterTX >= 8 && deltaLost*2 >= deltaOuterTX) ||
+			(curInnerMTU > pmtu.MinimumIPv6InnerMTU && deltaLargeTX >= 16 && deltaLost >= 32 && deltaLost*4 >= deltaOuterTX)
+		largeAfterRX := (!lastLargeTXAt.IsZero() && lastLargeTXAt.After(lastInnerRXAt)) ||
+			(largeSeq > 0 && largeSeq > rxSeq)
+		rxStall := seenInnerRX && largeAfterRX && now.Sub(lastInnerRXAt) >= stallWindow
 		if (heavyLoss || rxStall) && (lastReprobe == 0 || nowNS-lastReprobe >= int64(5*time.Second)) {
-			a.triggerMidSessionPMTUReprobe(int(a.innerMTU.Load()), false)
+			lastLargeTXAt = time.Time{}
+			a.triggerMidSessionPMTUReprobe(curInnerMTU, false)
 			return
 		}
 		if verified := int(a.verifiedMaxMTU.Load()); verified > 0 && verified < a.maxInnerMTU &&
@@ -1806,17 +2371,188 @@ func (a *activeSession) syncPathMTU() {
 	target, fecMaxInner := sessionPathMTU(a.session, size, capMax)
 	if a.fecEncoder != nil && capMax < a.maxInnerMTU {
 		fecMaxInner = min(fecMaxInner, max(0, capMax-fec.MaxDatagramOverhead))
+		if fecMaxInner >= pmtu.MinimumIPv6InnerMTU {
+			target = min(target, fecMaxInner)
+		}
 	}
 	a.fecMaxInner.Store(int64(fecMaxInner))
-	if int64(target) == a.innerMTU.Load() {
+	if size != nil && a.session.ProbeInnerPacketCeiling(size) >= pmtu.MinimumIPv6InnerMTU {
+		a.markMinMTUVerified()
+	}
+	prevInner := int(a.innerMTU.Load())
+	if target != prevInner {
+		a.innerMTU.Store(int64(target))
+		a.peer.metrics.innerMTU.Store(int64(target))
+	}
+	nowNS := a.clockNow().UnixNano()
+	prevPub := int(a.publishedMTU.Load())
+	if prevPub == 0 {
+		prevPub = prevInner
+	}
+	if target < prevPub && (nowNS < a.startupClimbUntilNS.Load() || nowNS < a.ptbDebounceUntilNS.Load()) {
 		return
 	}
-	a.innerMTU.Store(int64(target))
-	a.peer.metrics.innerMTU.Store(int64(target))
+	if target == prevPub && target == prevInner && len(a.pendingPTBPackets) == 0 {
+		return
+	}
+	a.publishedMTU.Store(int64(target))
 	a.manager.emitContext(a.ctx, transport.Event{
 		PeerID: a.peer.id, RunGeneration: a.run.device.RunGeneration, Incarnation: a.incarnation,
 		Generation: a.generation, Type: transport.EventPathMTUChanged, InnerMTU: target,
 	})
+	a.flushPendingPTBLocked(target)
+}
+
+func (a *activeSession) markMinMTUVerified() {
+	if a.minMTUVerified.CompareAndSwap(false, true) && a.peer != nil {
+		a.peer.signalSend()
+	}
+}
+
+func (a *activeSession) currentWarmupHoldState(now time.Time) (sendCeiling int, remaining time.Duration) {
+	if a.session == nil || a.manager == nil {
+		return 0, 0
+	}
+	nowNS := now.UnixNano()
+	if !a.minMTUVerified.Load() {
+		dl := a.warmupDeadlineNS.Load()
+		if dl > 0 && nowNS < dl {
+			sizeErr, err := a.manager.currentDatagramSize(a.session)
+			if err == nil {
+				if a.session.ProbeInnerPacketCeiling(sizeErr) >= pmtu.MinimumIPv6InnerMTU {
+					a.minMTUVerified.Store(true)
+					a.syncPathMTU()
+				} else {
+					raw := max(1, a.session.RawInnerPacketCeiling(sizeErr))
+					return raw, time.Duration(dl - nowNS)
+				}
+			}
+		}
+	}
+	climbDL := a.startupClimbUntilNS.Load()
+	if climbDL > 0 && nowNS < climbDL {
+		a.syncPathMTUOnTraffic()
+		cur := int(a.innerMTU.Load())
+		if cur < a.maxInnerMTU {
+			return cur, time.Duration(climbDL - nowNS)
+		}
+	}
+	return 0, 0
+}
+
+func (a *activeSession) emitOrDebounceOutboundTooLarge(packet *transport.Packet, mtu int) (retryInPlace bool) {
+	if packet == nil {
+		return false
+	}
+	a.mtuMu.Lock()
+	curMTU := int(a.innerMTU.Load())
+	if curMTU < pmtu.MinimumIPv6InnerMTU {
+		curMTU = mtu
+	}
+	if packet.Len() <= curMTU {
+		a.mtuMu.Unlock()
+		return true
+	}
+	if a.clockNow().UnixNano() < a.ptbDebounceUntilNS.Load() {
+		if len(a.pendingPTBPackets) >= maxPendingPTBPkts {
+			evicted := a.pendingPTBPackets[0]
+			a.pendingPTBPackets[0] = nil
+			a.pendingPTBPackets = a.pendingPTBPackets[1:]
+			def, _ := evicted.ReleaseDeferred()
+			a.manager.submitCallbacks(def)
+		}
+		a.pendingPTBPackets = append(a.pendingPTBPackets, packet)
+		a.mtuMu.Unlock()
+		return false
+	}
+	a.emitOutboundTooLarge(packet, curMTU)
+	a.mtuMu.Unlock()
+	return false
+}
+
+func (a *activeSession) flushPendingPTBLocked(mtu int) {
+	if len(a.pendingPTBPackets) == 0 {
+		return
+	}
+	pending := a.pendingPTBPackets
+	a.pendingPTBPackets = nil
+	var requeue []*transport.Packet
+	for _, pkt := range pending {
+		if pkt == nil {
+			continue
+		}
+		if pkt.Len() > mtu {
+			a.emitOutboundTooLarge(pkt, mtu)
+		} else {
+			requeue = append(requeue, pkt)
+		}
+	}
+	if len(requeue) > 0 {
+		a.requeueOutboundToQueue(requeue, false)
+	}
+	if a.peer != nil && len(requeue) > 0 {
+		a.peer.signalSend()
+	}
+}
+
+func (a *activeSession) releasePendingPTBDeferred() (callbacks transport.PacketReleaseCallbacks) {
+	a.mtuMu.Lock()
+	pending := a.pendingPTBPackets
+	a.pendingPTBPackets = nil
+	a.mtuMu.Unlock()
+	for _, pkt := range pending {
+		if pkt != nil {
+			def, _ := pkt.ReleaseDeferred()
+			callbacks.Append(def)
+		}
+	}
+	return callbacks
+}
+
+func (a *activeSession) inboundPTBSource(version byte) netip.Addr {
+	if a.run != nil && a.run.spec != nil {
+		for _, prefix := range a.run.spec.interface_.Addresses() {
+			addr := prefix.Addr()
+			if version == 4 && addr.Is4() && connectip.IsValidUnicastSource(addr) {
+				return addr
+			}
+			if version == 6 && addr.Is6() && connectip.IsValidUnicastSource(addr) {
+				return addr
+			}
+		}
+	}
+	if version == 4 {
+		return netip.MustParseAddr("169.254.72.71")
+	}
+	if a.server {
+		return pmtuProbeFallbackServer
+	}
+	return pmtuProbeFallbackClient
+}
+
+func (a *activeSession) handleOversizedInboundPacket(packet []byte) ([][]byte, bool) {
+	if a.localMaxMTU < pmtu.MinimumIPv6InnerMTU || len(packet) <= a.localMaxMTU || len(packet) < 20 {
+		return nil, false
+	}
+	if a.policer != nil && !a.policer.CanAfford(a.clockNow(), len(packet)) {
+		a.peer.metrics.rxPolicerDrops.Add(1)
+		return nil, true
+	}
+	if packet[0]>>4 == 4 && packet[6]&0x40 == 0 {
+		frags, err := ipv4frag.Fragment(packet, a.localMaxMTU)
+		if err != nil || len(frags) == 0 {
+			return nil, false
+		}
+		return frags, true
+	}
+	if a.inboundPTBLimiter != nil {
+		if ptb, err := icmp.LimitedPacketTooBig(a.inboundPTBLimiter, a.peer.id, packet, a.localMaxMTU, a.inboundPTBSource(packet[0]>>4)); err == nil {
+			if a.enqueueOrSendControlReply(ptb) {
+				a.peer.metrics.rxOversizedPTB.Add(1)
+			}
+		}
+	}
+	return nil, true
 }
 
 func (m *Manager) ReprobePeer(id transport.PeerID) error {
@@ -1836,6 +2572,7 @@ func (m *Manager) ReprobePeer(id transport.PeerID) error {
 	if active == nil {
 		return transport.ErrNotRunning
 	}
+	active.startupClimbUntilNS.Store(0)
 	select {
 	case active.reprobe <- struct{}{}:
 	default:

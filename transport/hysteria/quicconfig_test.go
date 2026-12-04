@@ -17,6 +17,8 @@ import (
 	"time"
 
 	quic "github.com/apernet/quic-go"
+	"github.com/syx0310/hysteriaguard/config"
+	"github.com/syx0310/hysteriaguard/transport"
 )
 
 func TestQUICConfigUsesStandardDatagramNegotiation(t *testing.T) {
@@ -42,6 +44,35 @@ func TestQUICConfigUsesStandardDatagramNegotiation(t *testing.T) {
 	}
 	if cfg.Allow0RTT {
 		t.Fatal("0-RTT must be disabled")
+	}
+}
+
+func TestDatagramQueueLimitsRespectPerPeerAndAggregateBudgets(t *testing.T) {
+	single := computeDatagramQueueLimits(1, 1500)
+	if single.quicSendLen != 64 || single.quicSendBytes != 128<<10 {
+		t.Fatalf("single peer send limits = %+v", single)
+	}
+	if single.quicRcvLen != 1024 || single.quicRcvBytes != 1536<<10 {
+		t.Fatalf("single peer QUIC receive limits = %+v", single)
+	}
+	if single.h3StreamLen != 512 || single.h3StreamBytes != 768<<10 {
+		t.Fatalf("single peer HTTP/3 stream limits = %+v", single)
+	}
+
+	many := computeDatagramQueueLimits(4096, 1500)
+	if totalQUIC := int64(many.quicRcvBytes) * 4096; totalQUIC > maximumAggregateQUICDatagramReceiveBytes {
+		t.Fatalf("4096-peer QUIC receive budget %d exceeds aggregate cap %d", totalQUIC, maximumAggregateQUICDatagramReceiveBytes)
+	}
+	if totalH3 := int64(many.h3StreamBytes) * 4096; totalH3 > maximumAggregateH3StreamDatagramBytes {
+		t.Fatalf("4096-peer HTTP/3 stream budget %d exceeds aggregate cap %d", totalH3, maximumAggregateH3StreamDatagramBytes)
+	}
+	if many.quicRcvLen > 64 || many.h3StreamLen > 32 {
+		t.Fatalf("slot counts did not scale down under aggregate pressure: %+v", many)
+	}
+
+	jumbo := computeDatagramQueueLimits(4096, 65551)
+	if totalJumboH3 := int64(jumbo.h3StreamBytes) * 4096; totalJumboH3 > maximumAggregateH3StreamDatagramBytes {
+		t.Fatalf("4096-peer jumbo HTTP/3 stream budget %d exceeds aggregate cap %d", totalJumboH3, maximumAggregateH3StreamDatagramBytes)
 	}
 }
 
@@ -160,6 +191,8 @@ func BenchmarkQUICDatagramLoopback(b *testing.B) {
 
 	for _, size := range []int{64, 512, 1280, 1400} {
 		b.Run(big.NewInt(int64(size)).String(), func(b *testing.B) {
+			subCtx, subCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer subCancel()
 			payload := make([]byte, size)
 			for {
 				err = client.SendDatagram(payload)
@@ -171,36 +204,60 @@ func BenchmarkQUICDatagramLoopback(b *testing.B) {
 					b.Fatal(err)
 				}
 				select {
-				case <-ctx.Done():
+				case <-subCtx.Done():
 					b.Fatalf("PMTU discovery never allowed a %d-byte DATAGRAM", size)
 				case <-time.After(10 * time.Millisecond):
 				}
 			}
-			if _, err := server.ReceiveDatagram(ctx); err != nil {
+			if _, err := server.ReceiveDatagram(subCtx); err != nil {
 				b.Fatal(err)
 			}
 
-			received := make(chan error, 1)
+			// Bound in-flight unreliable UDP datagrams within default OS rmem_max
+			// so loopback socket buffer drops cannot hang an exact-count drain.
+			credits := make(chan struct{}, 64)
+			stopRecv := make(chan struct{})
+			recvDone := make(chan struct{})
 			go func() {
-				for range b.N {
-					if _, recvErr := server.ReceiveDatagram(ctx); recvErr != nil {
-						received <- recvErr
+				defer close(recvDone)
+				for {
+					recvCtx, recvCancel := context.WithTimeout(subCtx, 25*time.Millisecond)
+					_, recvErr := server.ReceiveDatagram(recvCtx)
+					recvCancel()
+					if recvErr == nil {
+						select {
+						case <-credits:
+						default:
+						}
+						continue
+					}
+					select {
+					case <-stopRecv:
 						return
+					default:
+						if subCtx.Err() != nil {
+							return
+						}
 					}
 				}
-				received <- nil
 			}()
 			b.SetBytes(int64(size))
+			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
+				select {
+				case credits <- struct{}{}:
+				case <-time.After(5 * time.Millisecond):
+				}
 				if err := client.SendDatagram(payload); err != nil {
+					close(stopRecv)
+					<-recvDone
 					b.Fatal(err)
 				}
 			}
 			b.StopTimer()
-			if err := <-received; err != nil {
-				b.Fatal(err)
-			}
+			close(stopRecv)
+			<-recvDone
 		})
 	}
 }
@@ -241,4 +298,62 @@ func testTLSConfigs(t testing.TB) (*tls.Config, *tls.Config) {
 			NextProtos: []string{"hysteriaguard-test"},
 			MinVersion: tls.VersionTLS13,
 		}
+}
+
+func TestManagerWiresInterfaceDatagramGSOAndPeerFECWarmup(t *testing.T) {
+	baseConf := `[Interface]
+Name = hg0
+Address = 10.70.0.2/24
+
+[Peer]
+Endpoint = 127.0.0.1:4433
+ServerName = localhost
+Token = MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+AllowedIPs = 10.70.0.1/32
+`
+	defResolved, err := config.LoadAndResolve([]byte(baseConf), config.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defMgr, err := NewManager(defResolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = defMgr.Close() })
+	defRun := &managerRun{spec: defMgr.spec, device: transport.DeviceConfig{MaxInnerPacketSize: 1500}}
+	if defMgr.quicConfig(defRun, 0).EnableDatagramGSOBatching {
+		t.Fatal("DatagramGSO must default to false")
+	}
+	if defResolved.Peers()[0].FECWarmup() {
+		t.Fatal("FECWarmup must default to false")
+	}
+
+	optConf := `[Interface]
+Name = hg0
+Address = 10.70.0.2/24
+DatagramGSO = true
+
+[Peer]
+Endpoint = 127.0.0.1:4433
+ServerName = localhost
+Token = MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY
+AllowedIPs = 10.70.0.1/32
+FECWarmup = true
+`
+	optResolved, err := config.LoadAndResolve([]byte(optConf), config.ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optMgr, err := NewManager(optResolved, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = optMgr.Close() })
+	optRun := &managerRun{spec: optMgr.spec, device: transport.DeviceConfig{MaxInnerPacketSize: 1500}}
+	if !optMgr.quicConfig(optRun, 0).EnableDatagramGSOBatching {
+		t.Fatal("Interface.DatagramGSO = true did not enable QUIC datagram GSO batching")
+	}
+	if !optResolved.Peers()[0].FECWarmup() {
+		t.Fatal("Peer.FECWarmup = true did not propagate to ResolvedPeer")
+	}
 }

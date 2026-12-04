@@ -58,17 +58,35 @@ func (r ExecRunner) execute(parent context.Context, capture bool, binary string,
 		// Output keeps stderr on ExitError, separate from route query results.
 		output, err = cmd.Output()
 	} else {
+		var stderr boundedStderr
+		cmd.Stderr = &stderr
 		err = cmd.Run()
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && len(exit.Stderr) == 0 && len(stderr.buf) > 0 {
+			exit.Stderr = stderr.buf
+		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("%s interrupted: %w", binary, ctx.Err())
 		}
-		// Do not include subprocess output: platform tools can echo command-line
-		// input, and daemon errors must remain safe to log.
+		// Keep subprocess stderr attached to ExitError for idempotency checks
+		// while preserving concise safe error formatting.
 		return nil, fmt.Errorf("%s failed: %w", binary, err)
 	}
 	return output, nil
+}
+
+type boundedStderr struct {
+	buf []byte
+}
+
+func (b *boundedStderr) Write(p []byte) (int, error) {
+	const limit = 4096
+	if rem := limit - len(b.buf); rem > 0 {
+		b.buf = append(b.buf, p[:min(len(p), rem)]...)
+	}
+	return len(p), nil
 }
 
 type InterfaceCommand struct {

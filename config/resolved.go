@@ -132,6 +132,7 @@ func (r *credentialResolver) readFile(path string, limit int) (*credentialBlob, 
 type resolvedKeyPair struct {
 	certificatePEM *credentialBlob
 	privateKeyPEM  *credentialBlob
+	parsed         *tls.Certificate
 }
 
 func (p resolvedKeyPair) clone() resolvedKeyPair {
@@ -139,17 +140,15 @@ func (p resolvedKeyPair) clone() resolvedKeyPair {
 }
 
 func (p resolvedKeyPair) certificate() (*tls.Certificate, bool) {
-	if p.certificatePEM == nil || p.privateKeyPEM == nil {
+	if p.parsed == nil {
 		return nil, false
 	}
-	certificate, err := tls.X509KeyPair(bytes.Clone(p.certificatePEM.data), bytes.Clone(p.privateKeyPEM.data))
-	if err != nil {
-		panic("config: previously validated TLS key pair no longer parses")
+	cloned := *p.parsed
+	cloned.Certificate = make([][]byte, len(p.parsed.Certificate))
+	for i, der := range p.parsed.Certificate {
+		cloned.Certificate[i] = bytes.Clone(der)
 	}
-	if len(certificate.Certificate) > 0 {
-		certificate.Leaf, _ = x509.ParseCertificate(certificate.Certificate[0])
-	}
-	return &certificate, true
+	return &cloned, true
 }
 
 // ResolvedInterface is an immutable, typed interface snapshot. Slice and TLS
@@ -234,6 +233,7 @@ func (i ResolvedInterface) clone() ResolvedInterface {
 type ResolvedTransport struct {
 	idleTimeout           time.Duration
 	disablePMTUD          bool
+	datagramGSO           bool
 	ignoreClientBandwidth bool
 	metricsListenAddress  string
 	qlogDirectory         string
@@ -242,6 +242,7 @@ type ResolvedTransport struct {
 func (t ResolvedTransport) HandshakeTimeout() time.Duration { return 10 * time.Second }
 func (t ResolvedTransport) IdleTimeout() time.Duration      { return t.idleTimeout }
 func (t ResolvedTransport) DisablePMTUD() bool              { return t.disablePMTUD }
+func (t ResolvedTransport) DatagramGSO() bool               { return t.datagramGSO }
 func (t ResolvedTransport) IgnoreClientBandwidth() bool     { return t.ignoreClientBandwidth }
 func (t ResolvedTransport) QueueBytes() int                 { return DefaultQueueBytes }
 func (t ResolvedTransport) InboundQueueBytes() int          { return DefaultQueueBytes }
@@ -291,6 +292,7 @@ type ResolvedPeer struct {
 	maxTx               uint64
 	maxRx               uint64
 	bbrProfile          string
+	fecWarmup           bool
 }
 
 func (p ResolvedPeer) PersistentKeepalive() time.Duration { return p.persistentKeepalive }
@@ -305,6 +307,7 @@ func (p ResolvedPeer) MaxTx() uint64                      { return p.maxTx }
 func (p ResolvedPeer) MaxRx() uint64                      { return p.maxRx }
 func (p ResolvedPeer) FallbackCongestion() string         { return "bbr" }
 func (p ResolvedPeer) BBRProfile() string                 { return p.bbrProfile }
+func (p ResolvedPeer) FECWarmup() bool                    { return p.fecWarmup }
 func (p ResolvedPeer) DisableLossCompensation() bool      { return false }
 func (p ResolvedPeer) QueueBytes() int                    { return DefaultQueueBytes }
 func (p ResolvedPeer) ReconnectMin() time.Duration        { return time.Second }
@@ -573,6 +576,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 		transport: ResolvedTransport{
 			idleTimeout:           iface.IdleTimeout.Duration(),
 			disablePMTUD:          iface.DisablePMTUD,
+			datagramGSO:           iface.DatagramGSO,
 			ignoreClientBandwidth: iface.IgnoreClientBandwidth,
 			metricsListenAddress:  iface.MetricsListenAddress,
 			qlogDirectory:         iface.QLogDirectory,
@@ -580,7 +584,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 		peers: make([]ResolvedPeer, 0, len(normalized.Peers)),
 	}
 	credentialDigests := make([][32]byte, 0, 3*len(normalized.Peers)+3)
-	if iface.Salamander != "" {
+	if iface.Salamander != "" && iface.Salamander != "none" {
 		key, err := iface.Salamander.resolve(lookupEnv, credentials)
 		if err != nil {
 			return nil, fmt.Errorf("Interface.Salamander: %w", err)
@@ -618,6 +622,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 			maxTx:               uint64(peer.MaxTx),
 			maxRx:               uint64(peer.MaxRx),
 			bbrProfile:          peer.BBRProfile,
+			fecWarmup:           peer.FECWarmup,
 			persistentKeepalive: peer.PersistentKeepalive.Duration(),
 		}
 		if entry.role == RoleDial {
@@ -805,9 +810,11 @@ func resolveKeyPair(resolver *credentialResolver, field, certificatePath, privat
 	if err != nil {
 		return resolvedKeyPair{}, [32]byte{}, fmt.Errorf("%s leaf certificate is invalid", field)
 	}
+	certificate.Leaf = leaf
 	pair := resolvedKeyPair{
 		certificatePEM: certificatePEM,
 		privateKeyPEM:  privateKeyPEM,
+		parsed:         &certificate,
 	}
 	spkiDigest := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 	resolver.keyPairs[cacheKey] = cachedKeyPair{pair: pair, spkiDigest: spkiDigest}
@@ -826,19 +833,28 @@ func resolveCertPool(resolver *credentialResolver, field, path string) (*x509.Ce
 	rest := data.data
 	certificates := 0
 	for len(bytes.TrimSpace(rest)) > 0 {
-		rest = bytes.TrimSpace(rest)
-		if !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----")) {
-			return nil, [32]byte{}, fmt.Errorf("%s does not contain only certificate PEM blocks", field)
-		}
 		block, remaining := pem.Decode(rest)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+		if block == nil {
+			if bytes.Contains(rest, []byte("-----BEGIN")) || certificates == 0 {
+				return nil, [32]byte{}, fmt.Errorf("%s does not contain only certificate PEM blocks", field)
+			}
+			break
+		}
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
 			return nil, [32]byte{}, fmt.Errorf("%s does not contain only certificate PEM blocks", field)
 		}
 		certificate, err := x509.ParseCertificate(bytes.Clone(block.Bytes))
 		if err != nil {
 			return nil, [32]byte{}, fmt.Errorf("%s contains an invalid certificate", field)
 		}
-		if !certificate.BasicConstraintsValid || !certificate.IsCA {
+		isValidCA := certificate.BasicConstraintsValid && certificate.IsCA
+		if !isValidCA && !certificate.BasicConstraintsValid &&
+			(certificate.KeyUsage == 0 || certificate.KeyUsage&x509.KeyUsageCertSign != 0) &&
+			bytes.Equal(certificate.RawIssuer, certificate.RawSubject) &&
+			certificate.CheckSignature(certificate.SignatureAlgorithm, certificate.RawTBSCertificate, certificate.Signature) == nil {
+			isValidCA = true
+		}
+		if !isValidCA {
 			return nil, [32]byte{}, fmt.Errorf("%s contains a certificate that is not a CA", field)
 		}
 		pool.AddCert(certificate)

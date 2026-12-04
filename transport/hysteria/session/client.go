@@ -16,12 +16,19 @@ import (
 	"github.com/syx0310/hysteriaguard/transport/hysteria/connectip"
 )
 
+const (
+	DefaultStreamDatagramQueueLen   = 512
+	DefaultStreamDatagramQueueBytes = 768 << 10
+)
+
 // ClientConfig controls creation of one QUIC and HTTP/3 connection. Transport
 // and its PacketConn remain owned by the caller.
 type ClientConfig struct {
-	TLSConfig  *tls.Config
-	QUICConfig *quic.Config
-	Limits     Limits
+	TLSConfig                   *tls.Config
+	QUICConfig                  *quic.Config
+	Limits                      Limits
+	MaxStreamDatagramQueueLen   int
+	MaxStreamDatagramQueueBytes int
 }
 
 // RequestConfig contains CONNECT-IP request metadata. SessionMarkers must be
@@ -73,10 +80,20 @@ func DialClient(ctx context.Context, transport *quic.Transport, remote net.Addr,
 		_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeGeneralProtocolError), "CONNECT-IP forbids 0-RTT")
 		return nil, fmt.Errorf("dial CONNECT-IP client: 0-RTT was used")
 	}
+	streamQueueLen := config.MaxStreamDatagramQueueLen
+	if streamQueueLen <= 0 {
+		streamQueueLen = DefaultStreamDatagramQueueLen
+	}
+	streamQueueBytes := config.MaxStreamDatagramQueueBytes
+	if streamQueueBytes <= 0 {
+		streamQueueBytes = DefaultStreamDatagramQueueBytes
+	}
 	h3transport := &http3.Transport{
-		EnableDatagrams:        true,
-		MaxResponseHeaderBytes: limits.MaxHeaderBytes,
-		DisableCompression:     true,
+		EnableDatagrams:             true,
+		MaxStreamDatagramQueueLen:   streamQueueLen,
+		MaxStreamDatagramQueueBytes: streamQueueBytes,
+		MaxResponseHeaderBytes:      limits.MaxHeaderBytes,
+		DisableCompression:          true,
 	}
 	h3conn := h3transport.NewClientConn(conn)
 	client := &Client{conn: conn, h3conn: h3conn, limits: limits, sessions: make(map[*Session]struct{})}

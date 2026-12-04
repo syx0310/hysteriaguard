@@ -37,13 +37,17 @@ type Controller struct {
 	burstClean     int
 	unrecoveredRun int
 
-	transportInit bool
-	lastSent      uint64
-	lastLost      uint64
+	transportInit       bool
+	lastSent            uint64
+	lastLost            uint64
+	warmupActive        bool
+	warmupDataProtected int
+	warmupParityEmitted int
 
 	parityAtomic     atomic.Int32
 	interleaveAtomic atomic.Int32
 	lossPPMAtomic    atomic.Uint64
+	warmupAtomic     atomic.Bool
 }
 
 func NewController(dataShards int) *Controller {
@@ -61,6 +65,24 @@ func NewController(dataShards int) *Controller {
 
 func (c *Controller) CurrentParity() int {
 	return int(c.parityAtomic.Load())
+}
+
+// Active reports whether outbound packets should traverse the FEC encoder
+// (either because adaptive parity > 0 or bounded startup warmup is active).
+func (c *Controller) Active() bool {
+	return c.parityAtomic.Load() > 0 || c.warmupAtomic.Load()
+}
+
+// EnableStartupWarmup activates bounded initial parity=1 protection (at most
+// 48 data shards and <= 12 parity shards) until the first transport feedback
+// window resolves, while preserving the c.parity == 0 fast loss-escalation window.
+func (c *Controller) EnableStartupWarmup() {
+	c.mu.Lock()
+	c.warmupActive = true
+	c.warmupDataProtected = 0
+	c.warmupParityEmitted = 0
+	c.storeSnapshotsLocked()
+	c.mu.Unlock()
 }
 
 func (c *Controller) CurrentInterleave() int {
@@ -88,9 +110,22 @@ func (c *Controller) ParityForGroup(kActual int) int {
 	parity := c.parity
 	loss := c.lossEWMA
 	boost := c.burstBoost
+	warmup := false
+	if parity <= 0 && c.warmupActive {
+		c.warmupDataProtected += kActual
+		c.warmupParityEmitted++
+		warmup = true
+		if c.warmupDataProtected >= 48 || c.warmupParityEmitted >= 12 {
+			c.warmupActive = false
+			c.storeSnapshotsLocked()
+		}
+	}
 	c.mu.Unlock()
 
 	if parity <= 0 {
+		if warmup {
+			return 1
+		}
 		return 0
 	}
 	if kActual >= c.dataShards {
@@ -153,6 +188,9 @@ func (c *Controller) ObserveTransport(packetsSent, packetsLost uint64) bool {
 	}
 	c.lastSent = packetsSent
 	c.lastLost = packetsLost
+	if c.warmupActive && (lost > 0 || sent >= 16) {
+		c.warmupActive = false
+	}
 
 	sample := float64(lost) / float64(sent)
 	if c.parity == 0 && sent < 32 {
@@ -302,6 +340,7 @@ func (c *Controller) storeSnapshotsLocked() {
 	}
 	c.parityAtomic.Store(int32(effective))
 	c.interleaveAtomic.Store(int32(c.interleave))
+	c.warmupAtomic.Store(c.warmupActive)
 	loss := min(1.0, max(0.0, c.lossEWMA))
 	c.lossPPMAtomic.Store(uint64(loss*1_000_000 + 0.5))
 }

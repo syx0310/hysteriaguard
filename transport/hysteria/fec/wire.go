@@ -17,9 +17,15 @@ const (
 	// DataHeaderBytes is the payload header after ContextIDData:
 	// groupID(4) + epoch(1) + shardIdx(1). The RS shard itself begins with origLen(2).
 	DataHeaderBytes = 6
+	// DataWireHeaderBytes is the complete 9-byte prefix before ipPacket in a
+	// ContextIDData datagram: ContextIDData(1) + groupID(4) + epoch(1) + idx(1) + origLen(2).
+	DataWireHeaderBytes = 1 + DataHeaderBytes + 2
 	// ParityHeaderBytes is the payload header after ContextIDParity:
 	// groupID(4) + epoch(1) + parityIdx(1) + k(1) + r(1).
 	ParityHeaderBytes = 8
+	// ParityWireHeaderBytes is the complete 9-byte prefix before parityShard in a
+	// ContextIDParity datagram: ContextIDParity(1) + ParityHeaderBytes(8).
+	ParityWireHeaderBytes = 1 + ParityHeaderBytes
 	// FeedbackPayloadBytes is groupID(4) + epoch(1) + total(1) + missing(1) + recovered(1).
 	FeedbackPayloadBytes = 8
 
@@ -67,38 +73,55 @@ func IsFECContextID(contextID uint64) bool {
 	return contextID == ContextIDData || contextID == ContextIDParity || contextID == ContextIDFeedback
 }
 
+// WriteDataDatagramHeader writes the canonical 9-byte RS-v1 data datagram prefix
+// [ContextIDData(1) || groupID(4 BE) || epoch(1) || idx(1) || origLen(2 BE)]
+// into hdr[:DataWireHeaderBytes]. Both MarshalDataDatagram and headroom-based
+// zero-allocation senders share this exact function so wire layout cannot drift.
+func WriteDataDatagramHeader(hdr []byte, groupID uint32, epoch, idx uint8, ipLen int) {
+	_ = hdr[DataWireHeaderBytes-1]
+	hdr[0] = byte(ContextIDData)
+	binary.BigEndian.PutUint32(hdr[1:5], groupID)
+	hdr[5] = epoch
+	hdr[6] = idx
+	binary.BigEndian.PutUint16(hdr[7:9], uint16(ipLen))
+}
+
+// WriteParityDatagramHeader writes the canonical 9-byte RS-v1 parity datagram prefix
+// [ContextIDParity(1) || groupID(4 BE) || epoch(1) || idx(1) || k(1) || r(1)]
+// into hdr[:ParityWireHeaderBytes].
+func WriteParityDatagramHeader(hdr []byte, groupID uint32, epoch, idx, k, r uint8) {
+	_ = hdr[ParityWireHeaderBytes-1]
+	hdr[0] = byte(ContextIDParity)
+	binary.BigEndian.PutUint32(hdr[1:5], groupID)
+	hdr[5] = epoch
+	hdr[6] = idx
+	hdr[7] = k
+	hdr[8] = r
+}
+
 // MarshalDataDatagram appends [ContextIDData || header || origLen(2) || ipPacket] to dst.
 func MarshalDataDatagram(dst []byte, groupID uint32, epoch, idx uint8, ipPacket []byte) []byte {
-	need := 1 + DataHeaderBytes + 2 + len(ipPacket)
+	need := DataWireHeaderBytes + len(ipPacket)
 	if cap(dst) < need {
 		dst = make([]byte, need)
 	} else {
 		dst = dst[:need]
 	}
-	dst[0] = byte(ContextIDData)
-	binary.BigEndian.PutUint32(dst[1:5], groupID)
-	dst[5] = epoch
-	dst[6] = idx
-	binary.BigEndian.PutUint16(dst[7:9], uint16(len(ipPacket)))
-	copy(dst[9:], ipPacket)
+	WriteDataDatagramHeader(dst[:DataWireHeaderBytes], groupID, epoch, idx, len(ipPacket))
+	copy(dst[DataWireHeaderBytes:], ipPacket)
 	return dst
 }
 
 // MarshalParityDatagram appends [ContextIDParity || header || parityShard] to dst.
 func MarshalParityDatagram(dst []byte, groupID uint32, epoch, idx, k, r uint8, parityShard []byte) []byte {
-	need := 1 + ParityHeaderBytes + len(parityShard)
+	need := ParityWireHeaderBytes + len(parityShard)
 	if cap(dst) < need {
 		dst = make([]byte, need)
 	} else {
 		dst = dst[:need]
 	}
-	dst[0] = byte(ContextIDParity)
-	binary.BigEndian.PutUint32(dst[1:5], groupID)
-	dst[5] = epoch
-	dst[6] = idx
-	dst[7] = k
-	dst[8] = r
-	copy(dst[9:], parityShard)
+	WriteParityDatagramHeader(dst[:ParityWireHeaderBytes], groupID, epoch, idx, k, r)
+	copy(dst[ParityWireHeaderBytes:], parityShard)
 	return dst
 }
 

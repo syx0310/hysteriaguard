@@ -88,6 +88,13 @@ func TestIPv6PacketTooBig(t *testing.T) {
 
 func TestPacketTooBigSuppression(t *testing.T) {
 	tests := map[string][]byte{
+		"IPv4 DF bit not set": func() []byte {
+			packet := ipv4Packet(t, 17, make([]byte, 8))
+			packet[6] = 0
+			binary.BigEndian.PutUint16(packet[10:12], 0)
+			binary.BigEndian.PutUint16(packet[10:12], internetChecksum(packet[:20]))
+			return packet
+		}(),
 		"IPv4 ICMP error": func() []byte {
 			packet := ipv4Packet(t, connectip.IPProtocolICMP, []byte{3, 0, 0, 0, 0, 0, 0, 0})
 			return packet
@@ -245,6 +252,7 @@ func ipv4Packet(t testingTB, protocol byte, payload []byte) []byte {
 	packet := make([]byte, 20+len(payload))
 	packet[0] = 0x45
 	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+	packet[6] = 0x40 // DF set
 	packet[8] = 64
 	packet[9] = protocol
 	copy(packet[12:16], netip.MustParseAddr("192.0.2.1").AsSlice())

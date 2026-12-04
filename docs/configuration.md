@@ -64,6 +64,7 @@ hysteriaguard -version
 | `IgnoreClientBandwidth` | bool | `false` | Server-side override: ignores client `MaxTx`/`MaxRx` hints, advertises `auto`, and forces BBR congestion control in both directions. |
 | `IdleTimeout` | duration | `90s` | QUIC `MaxIdleTimeout` (e.g., `30s`, `2m`). When a dial peer with `PersistentKeepalive = 0` hits this timeout, it parks in `dormant` mode with zero background UDP traffic. |
 | `DisablePMTUD` | bool | `false` | Disables QUIC DPLPMTUD (`quic.Config.DisablePathMTUDiscovery`). Leave `false` in normal use; if enabled and the initial QUIC ceiling cannot carry RFC 9484's mandatory 1280-byte IPv6 minimum packet, the session fails fast with `ErrMinimumMTUUnavailable`. |
+| `DatagramGSO` | bool | `false` | Enables WAN-paced QUIC UDP GSO multi-packet batching on outer UDP sockets (`EnableDatagramGSOBatching`). Useful on high-bandwidth links (>= 1 Gbps) where per-packet `sendmsg` syscall overhead dominates; leave `false` by default. |
 | `QLogDirectory` | dir path | *(unset)* | Writes QUIC/HTTP/3 qlog traces into this directory for diagnostics (`HysteriaGuard-Auth` headers are automatically redacted). Leave unset in normal operation. |
 
 ## 4. `[Peer]` Reference
@@ -95,6 +96,7 @@ A peer's **role** and **authentication mode** are derived automatically—there 
 | Key | Type | Default | Applies To | Description & Validation |
 | --- | --- | --- | --- | --- |
 | `BBRProfile` | enum | `standard` | Dial & Accept | BBR tuning profile when BBR congestion control is active: `standard`, `conservative`, or `aggressive`. |
+| `FECWarmup` | bool | `false` | Dial & Accept | Enables bounded session-start RS-v1 FEC parity warmup (1 parity shard per 16-packet group, capped at 48 data shards or 12 parity shards until the first real transport loss sample arrives) to protect initial TCP slow-start bursts on high-RTT, lossy paths. |
 
 ### Supported Bandwidth Units
 `MaxTx` and `MaxRx` accept `auto` (meaning `0` / BBR fallback) or `<number>[ ]<unit>` resolving to an exact integer bytes/second:

@@ -16,15 +16,16 @@ func openRegularCredentialFile(path string) (*os.File, error) {
 	if err != nil {
 		return nil, errors.New("credential file cannot be opened")
 	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, errors.New("credential file is not a regular file")
+	}
+	_ = unix.SetNonblock(fd, false)
 	file := os.NewFile(uintptr(fd), "")
 	if file == nil {
 		_ = unix.Close(fd)
 		return nil, errors.New("credential file cannot be opened")
-	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		_ = file.Close()
-		return nil, errors.New("credential file is not a regular file")
 	}
 	return file, nil
 }

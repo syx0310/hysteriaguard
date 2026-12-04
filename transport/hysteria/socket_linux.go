@@ -73,3 +73,22 @@ func bindPacketConnInterface(packetConn net.PacketConn, name string) error {
 	}
 	return optionErr
 }
+
+func applyStreamSocketOptions(raw syscall.RawConn, settings socketSettings) error {
+	var optionErr error
+	err := raw.Control(func(fd uintptr) {
+		if settings.mark != 0 {
+			if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(settings.mark)); err != nil {
+				optionErr = err
+				return
+			}
+		}
+		if settings.bindInterface != "" {
+			optionErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, settings.bindInterface)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return optionErr
+}

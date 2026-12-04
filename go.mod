@@ -17,3 +17,5 @@ require (
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	golang.org/x/text v0.40.0 // indirect
 )
+
+replace github.com/apernet/quic-go => github.com/syx0310/quic-go-hysteria v0.65.1-0.20261204155727-57fe59be5378

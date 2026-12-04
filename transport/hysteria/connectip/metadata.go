@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ const (
 	HeaderSession         = "HysteriaGuard-Session"
 	HeaderPadding         = "HysteriaGuard-Padding"
 	HeaderFEC             = "HysteriaGuard-FEC"
+	HeaderMaxPacket       = "HysteriaGuard-Max-Packet"
 	FECProtocolRSv1       = "rs-v1"
 )
 
@@ -90,11 +92,12 @@ type RequestExpectation struct {
 }
 
 type AuthRequest struct {
-	PeerID           PeerID
-	Auth             string
-	ReceiveBandwidth uint64
-	Padding          string
-	FEC              string
+	PeerID              PeerID
+	Auth                string
+	ReceiveBandwidth    uint64
+	Padding             string
+	FEC                 string
+	MaxInnerPacketBytes int
 }
 
 func ParseRequestMetadata(m RequestMetadata, expected RequestExpectation) (AuthRequest, error) {
@@ -162,7 +165,22 @@ func ParseRequestMetadata(m RequestMetadata, expected RequestExpectation) (AuthR
 	if len(fecProto) > maxFECValueBytes {
 		return AuthRequest{}, fmt.Errorf("%w: FEC header is too large", ErrLimitExceeded)
 	}
-	return AuthRequest{PeerID: peerID, Auth: auth, ReceiveBandwidth: rx, Padding: padding, FEC: fecProto}, nil
+	maxPktText, err := singletonHeader(m.Header, HeaderMaxPacket, false)
+	if err != nil {
+		return AuthRequest{}, err
+	}
+	maxPkt, err := parseOptionalMaxPacket(maxPktText)
+	if err != nil {
+		return AuthRequest{}, err
+	}
+	return AuthRequest{
+		PeerID:              peerID,
+		Auth:                auth,
+		ReceiveBandwidth:    rx,
+		Padding:             padding,
+		FEC:                 fecProto,
+		MaxInnerPacketBytes: maxPkt,
+	}, nil
 }
 
 func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits) (http.Header, error) {
@@ -174,6 +192,9 @@ func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits)
 	}
 	if len(req.Auth) > limits.MaxAuthBytes || len(req.Padding) > limits.MaxPaddingBytes || len(req.FEC) > maxFECValueBytes {
 		return nil, fmt.Errorf("%w: request header exceeds configured limit", ErrLimitExceeded)
+	}
+	if req.MaxInnerPacketBytes != 0 && (req.MaxInnerPacketBytes < 1280 || req.MaxInnerPacketBytes > 65535) {
+		return nil, fmt.Errorf("%w: invalid maximum inner packet size %d", ErrMalformed, req.MaxInnerPacketBytes)
 	}
 	h := make(http.Header)
 	h.Set(HeaderCapsuleProtocol, CapsuleProtocolValue)
@@ -189,6 +210,9 @@ func BuildRequestHeaders(req AuthRequest, version string, limits MetadataLimits)
 	if req.FEC != "" {
 		h.Set(HeaderFEC, req.FEC)
 	}
+	if req.MaxInnerPacketBytes > 0 {
+		h.Set(HeaderMaxPacket, strconv.Itoa(req.MaxInnerPacketBytes))
+	}
 	return h, nil
 }
 
@@ -198,10 +222,11 @@ type ResponseMetadata struct {
 }
 
 type AuthResponse struct {
-	ReceiveBandwidth BandwidthResponse
-	SessionMarker    string
-	Padding          string
-	FEC              string
+	ReceiveBandwidth    BandwidthResponse
+	SessionMarker       string
+	Padding             string
+	FEC                 string
+	MaxInnerPacketBytes int
 }
 
 type SessionMarkerClaimer interface {
@@ -259,11 +284,25 @@ func ValidateSuccessResponse(m ResponseMetadata, expectedVersion string, limits 
 	if len(fecProto) > maxFECValueBytes {
 		return AuthResponse{}, fmt.Errorf("%w: FEC header is too large", ErrLimitExceeded)
 	}
+	maxPktText, err := singletonHeader(m.Header, HeaderMaxPacket, false)
+	if err != nil {
+		return AuthResponse{}, err
+	}
+	maxPkt, err := parseOptionalMaxPacket(maxPktText)
+	if err != nil {
+		return AuthResponse{}, err
+	}
 	// Claim only after every other success predicate has passed.
 	if err := sessions.ClaimSessionMarker(marker); err != nil {
 		return AuthResponse{}, err
 	}
-	return AuthResponse{ReceiveBandwidth: rx, SessionMarker: marker, Padding: padding, FEC: fecProto}, nil
+	return AuthResponse{
+		ReceiveBandwidth:    rx,
+		SessionMarker:       marker,
+		Padding:             padding,
+		FEC:                 fecProto,
+		MaxInnerPacketBytes: maxPkt,
+	}, nil
 }
 
 // Capsule streams have no separately delimited HTTP message content. Reject
@@ -295,6 +334,9 @@ func BuildSuccessResponseHeaders(resp AuthResponse, version string, limits Metad
 	if len(resp.FEC) > maxFECValueBytes {
 		return nil, fmt.Errorf("%w: FEC header is too large", ErrLimitExceeded)
 	}
+	if resp.MaxInnerPacketBytes != 0 && (resp.MaxInnerPacketBytes < 1280 || resp.MaxInnerPacketBytes > 65535) {
+		return nil, fmt.Errorf("%w: invalid maximum inner packet size %d", ErrMalformed, resp.MaxInnerPacketBytes)
+	}
 	rx, err := FormatResponseBandwidth(resp.ReceiveBandwidth)
 	if err != nil {
 		return nil, err
@@ -310,7 +352,29 @@ func BuildSuccessResponseHeaders(resp AuthResponse, version string, limits Metad
 	if resp.FEC != "" {
 		h.Set(HeaderFEC, resp.FEC)
 	}
+	if resp.MaxInnerPacketBytes > 0 {
+		h.Set(HeaderMaxPacket, strconv.Itoa(resp.MaxInnerPacketBytes))
+	}
 	return h, nil
+}
+
+func parseOptionalMaxPacket(text string) (int, error) {
+	if text == "" {
+		return 0, nil
+	}
+	if len(text) > 5 || text[0] == '0' {
+		return 0, fmt.Errorf("%w: invalid %s value %q", ErrMalformed, HeaderMaxPacket, text)
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] < '0' || text[i] > '9' {
+			return 0, fmt.Errorf("%w: invalid %s value %q", ErrMalformed, HeaderMaxPacket, text)
+		}
+	}
+	val, err := strconv.Atoi(text)
+	if err != nil || val < 1280 || val > 65535 {
+		return 0, fmt.Errorf("%w: %s %q outside [1280, 65535]", ErrMalformed, HeaderMaxPacket, text)
+	}
+	return val, nil
 }
 
 func NewSessionMarker() (string, error) {

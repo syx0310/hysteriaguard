@@ -45,6 +45,12 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 	first.outerTXBytes.Add(400)
 	first.outerRXPackets.Add(5)
 	first.outerRXBytes.Add(500)
+	first.txEnqueueOverflowDrops.Add(7)
+	first.txCoDelMaxAgeDrops.Add(8)
+	first.txCoDelTargetDrops.Add(9)
+	first.quicRcvOverflowDrops.Add(10)
+	first.h3StreamOverflowDrops.Add(11)
+	first.rxPolicerDrops.Add(12)
 	bindMetricQueue(t, &first.txQueue, 6, 100)
 	bindMetricQueue(t, &first.rxQueue, 7, 100)
 	first.innerMTU.Store(1280)
@@ -82,6 +88,12 @@ func TestMetricsSnapshotAndPrometheus(t *testing.T) {
 		"hysteriaguard_peer_tx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 3\n",
 		"hysteriaguard_peer_outer_tx_bytes_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 400\n",
 		"hysteriaguard_peer_outer_rx_packets_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 5\n",
+		"hysteriaguard_peer_tx_enqueue_overflow_drops_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 7\n",
+		"hysteriaguard_peer_tx_codel_max_age_drops_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 8\n",
+		"hysteriaguard_peer_tx_codel_target_drops_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 9\n",
+		"hysteriaguard_peer_quic_rcv_overflow_drops_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 10\n",
+		"hysteriaguard_peer_h3_stream_overflow_drops_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 11\n",
+		"hysteriaguard_peer_rx_policer_drops_total{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 12\n",
 		"hysteriaguard_peer_tx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 6\n",
 		"hysteriaguard_peer_rx_queue_packets{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 7\n",
 		"hysteriaguard_peer_cwnd_bytes{peer_id=\"AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"} 42000\n",
