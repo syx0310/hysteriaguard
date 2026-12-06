@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -152,6 +153,8 @@ type managedPeer struct {
 	priorityQueue *transport.PacketQueue
 	sendWake      chan struct{}
 	wakeDial      chan struct{}
+	ddnsWake      chan struct{}
+	dormant       atomic.Bool
 	metrics       *PeerMetrics
 	markers       *connectip.SessionMarkerSet
 
@@ -160,8 +163,11 @@ type managedPeer struct {
 	catalogFingerprint [32]byte
 	config             transport.PeerConfig
 	spec               config.ResolvedPeer
+	ddns               peerDDNSState
 	removed            bool
 	active             *activeSession
+	dialSeq            uint64
+	lastHandshakeNano  atomic.Int64
 	dialCancel         context.CancelFunc
 	supervisorCancel   context.CancelFunc
 	supervisorDone     chan struct{}
@@ -568,12 +574,19 @@ func (m *Manager) ReloadConfig(resolved *config.ResolvedConfig) error {
 		for id, peer := range m.peers {
 			next := prepared.peers[id]
 			peer.mu.Lock()
-			if peer.spec.PersistentKeepalive() != next.PersistentKeepalive() {
+			keepAliveChanged := peer.spec.PersistentKeepalive() != next.PersistentKeepalive()
+			ddnsChanged := peer.spec.DDNSInterval() != next.DDNSInterval()
+			if keepAliveChanged || ddnsChanged {
 				peer.spec = next
-				peer.dialSettingsChanged()
+				if keepAliveChanged {
+					peer.dialSettingsChanged()
+				}
 			}
 			peer.catalogFingerprint = prepared.resolved.Fingerprint()
 			peer.mu.Unlock()
+			if ddnsChanged && !keepAliveChanged {
+				peer.notifyDDNSConfigChanged()
+			}
 		}
 		return nil
 	}
@@ -904,6 +917,7 @@ func (m *Manager) AddPeer(id transport.PeerID, peerConfig transport.PeerConfig) 
 		priorityQueue:      priorityQueue,
 		sendWake:           make(chan struct{}, 1),
 		wakeDial:           make(chan struct{}, 1),
+		ddnsWake:           make(chan struct{}, 1),
 		metrics:            peerMetrics,
 		markers:            markers,
 		catalogFingerprint: m.spec.resolved.Fingerprint(),

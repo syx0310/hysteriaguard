@@ -105,6 +105,7 @@ type PeerConfig struct {
 	Salamander          SalamanderPassword
 	BBRProfile          string
 	FECWarmup           bool
+	DDNSInterval        DDNSInterval
 }
 
 func (p PeerConfig) role() Role {
@@ -261,8 +262,8 @@ func (p *PeerConfig) normalizeAndValidate(iface *InterfaceConfig) error {
 		return errors.New("Insecure requires SPKIPin")
 	}
 	if p.role() == RoleAccept {
-		if p.Insecure || p.CAFile != "" || p.ServerName != "" || p.TLSCert != "" || p.TLSKey != "" || p.Salamander != "" {
-			return errors.New("dial-only TLS or Salamander settings require an Endpoint")
+		if p.Insecure || p.CAFile != "" || p.ServerName != "" || p.TLSCert != "" || p.TLSKey != "" || p.Salamander != "" || p.DDNSInterval != 0 {
+			return errors.New("dial-only TLS, Salamander, or DDNS settings require an Endpoint")
 		}
 		if p.Token.IsZero() {
 			if iface.ClientCA == "" || p.SPKIPin == "" {
@@ -276,8 +277,22 @@ func (p *PeerConfig) normalizeAndValidate(iface *InterfaceConfig) error {
 	if err := validateDialAddress(p.Endpoint); err != nil {
 		return fmt.Errorf("Endpoint: %w", err)
 	}
+	endpointHost, _, _ := net.SplitHostPort(p.Endpoint)
 	if p.ServerName == "" {
-		p.ServerName, _, _ = net.SplitHostPort(p.Endpoint)
+		p.ServerName = endpointHost
+	}
+	if _, err := netip.ParseAddr(endpointHost); err == nil {
+		if p.DDNSInterval != 0 {
+			return errors.New("DDNSInterval requires a hostname Endpoint")
+		}
+	} else {
+		switch {
+		case p.DDNSInterval == 0:
+			p.DDNSInterval = DDNSInterval(DefaultDDNSInterval)
+		case p.DDNSInterval == DDNSIntervalOff:
+		case p.DDNSInterval < 0 || time.Duration(p.DDNSInterval) < MinDDNSInterval:
+			return fmt.Errorf("DDNSInterval: must be off, 0, or at least %s", MinDDNSInterval)
+		}
 	}
 	if err := p.Salamander.validate(); err != nil {
 		return fmt.Errorf("Salamander: %w", err)
@@ -296,6 +311,9 @@ func validateDialAddress(value string) error {
 	host, port, err := net.SplitHostPort(value)
 	if err != nil || host == "" || port == "" {
 		return errors.New("must be host:port")
+	}
+	if strings.Trim(host, " \t") != host || strings.ContainsAny(host, " \t\r\n\x00") {
+		return errors.New("host must not contain whitespace or control characters")
 	}
 	return validatePort(port)
 }

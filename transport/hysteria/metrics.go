@@ -145,6 +145,9 @@ type PeerMetrics struct {
 	rxPolicerDrops         atomic.Uint64
 	ipv4TxFragments        atomic.Uint64
 	rxOversizedPTB         atomic.Uint64
+	ddnsResolutions        atomic.Uint64
+	ddnsFailures           atomic.Uint64
+	ddnsSwitches           atomic.Uint64
 	connectIPDatagram      connectIPDatagramCounters
 	gsoEnabled             atomic.Bool
 	active                 atomic.Bool
@@ -217,6 +220,9 @@ type PeerMetricsSnapshot struct {
 	RxPolicerDrops         uint64
 	IPv4TxFragments        uint64
 	RxOversizedPTB         uint64
+	DDNSResolutions        uint64
+	DDNSFailures           uint64
+	DDNSSwitches           uint64
 	CONNECTIPDatagram      CONNECTIPDatagramMetricsSnapshot
 	Active                 bool
 }
@@ -410,6 +416,9 @@ func (p *PeerMetrics) counterSnapshot() PeerMetricsSnapshot {
 		RxPolicerDrops:         p.rxPolicerDrops.Load(),
 		IPv4TxFragments:        p.ipv4TxFragments.Load(),
 		RxOversizedPTB:         p.rxOversizedPTB.Load(),
+		DDNSResolutions:        p.ddnsResolutions.Load(),
+		DDNSFailures:           p.ddnsFailures.Load(),
+		DDNSSwitches:           p.ddnsSwitches.Load(),
 		CONNECTIPDatagram:      p.connectIPDatagramCounterSnapshot(),
 	}
 }
@@ -510,6 +519,9 @@ func writePeerPrometheus(writer io.Writer, peer PeerMetricsSnapshot, label strin
 		{"rx_policer_drops_total", peer.RxPolicerDrops},
 		{"ipv4_tx_fragments_total", peer.IPv4TxFragments},
 		{"rx_oversized_ptb_total", peer.RxOversizedPTB},
+		{"ddns_resolutions_total", peer.DDNSResolutions},
+		{"ddns_failures_total", peer.DDNSFailures},
+		{"ddns_switches_total", peer.DDNSSwitches},
 		{"connect_ip_malformed_packet_drops_total", peer.CONNECTIPDatagram.MalformedPacketDrops},
 		{"connect_ip_malformed_packet_drop_bytes_total", peer.CONNECTIPDatagram.MalformedPacketDropBytes},
 		{"connect_ip_unknown_context_drops_total", peer.CONNECTIPDatagram.UnknownContextDrops},

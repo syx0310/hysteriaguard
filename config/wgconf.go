@@ -41,7 +41,7 @@ func peerFields(p *PeerConfig) []confField {
 		{"Endpoint", &p.Endpoint}, {"Token", &p.Token}, {"AllowedIPs", &p.AllowedIPs},
 		{"MaxTx", &p.MaxTx}, {"MaxRx", &p.MaxRx}, {"PersistentKeepalive", &p.PersistentKeepalive},
 		{"ServerName", &p.ServerName}, {"CAFile", &p.CAFile}, {"SPKIPin", &p.SPKIPin}, {"Insecure", &p.Insecure},
-		{"TLSCert", &p.TLSCert}, {"TLSKey", &p.TLSKey}, {"Salamander", &p.Salamander}, {"BBRProfile", &p.BBRProfile}, {"FECWarmup", &p.FECWarmup},
+		{"TLSCert", &p.TLSCert}, {"TLSKey", &p.TLSKey}, {"Salamander", &p.Salamander}, {"BBRProfile", &p.BBRProfile}, {"FECWarmup", &p.FECWarmup}, {"DDNSInterval", &p.DDNSInterval},
 	}
 }
 
@@ -53,7 +53,7 @@ func defaultInterfaceName(path string) string {
 		return "tun"
 	}
 	if path == "" {
-		return "hg0"
+		return "hyg0"
 	}
 	file := filepath.Base(path)
 	return strings.TrimSuffix(file, filepath.Ext(file))
@@ -223,6 +223,12 @@ func (f confField) parse(s string) error {
 			return errors.New("invalid bandwidth")
 		}
 		*dst = Bandwidth(n)
+	case *DDNSInterval:
+		n, err := ParseDDNSInterval(s)
+		if err != nil {
+			return err
+		}
+		*dst = n
 	case *Duration:
 		if f.name == "PersistentKeepalive" {
 			if n, err := strconv.ParseUint(s, 10, 64); err == nil {
@@ -307,6 +313,14 @@ func writeFields(b *bytes.Buffer, fields []confField) error {
 		case *Duration:
 			if *p != 0 {
 				values = []string{p.Duration().String()}
+			}
+		case *DDNSInterval:
+			if *p != 0 {
+				v, err := p.MarshalText()
+				if err != nil {
+					return err
+				}
+				values = []string{string(v)}
 			}
 		case *Bandwidth:
 			if *p != 0 {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -48,6 +49,88 @@ func (d *Duration) UnmarshalText(text []byte) error {
 
 func (d Duration) MarshalText() ([]byte, error) { return []byte(time.Duration(d).String()), nil }
 func (d Duration) Duration() time.Duration      { return time.Duration(d) }
+
+const (
+	DefaultDDNSInterval = 30 * time.Second
+	MinDDNSInterval     = 5 * time.Second
+)
+
+// DDNSInterval configures periodic hostname endpoint re-resolution for dial
+// peers. Zero means unset (defaulting to DefaultDDNSInterval for hostname
+// endpoints and disabled for IP literals); DDNSIntervalOff disables polling.
+type DDNSInterval int64
+
+const DDNSIntervalOff = DDNSInterval(-1)
+
+var (
+	_ encoding.TextUnmarshaler = (*DDNSInterval)(nil)
+	_ encoding.TextMarshaler   = DDNSInterval(0)
+)
+
+func ParseDDNSInterval(value string) (DDNSInterval, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return 0, errors.New("empty DDNS interval")
+	}
+	if strings.EqualFold(trimmed, "off") {
+		return DDNSIntervalOff, nil
+	}
+	if n, err := strconv.ParseUint(trimmed, 10, 64); err == nil {
+		if n == 0 {
+			return DDNSIntervalOff, nil
+		}
+		if n > math.MaxInt64/uint64(time.Second) {
+			return 0, errors.New("DDNS interval exceeds duration range")
+		}
+		d := time.Duration(n) * time.Second
+		if d < MinDDNSInterval {
+			return 0, fmt.Errorf("must be off, 0, or at least %s", MinDDNSInterval)
+		}
+		return DDNSInterval(d), nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("expected off, 0, or a duration >= %s", MinDDNSInterval)
+	}
+	if d == 0 {
+		return DDNSIntervalOff, nil
+	}
+	if d < MinDDNSInterval {
+		return 0, fmt.Errorf("must be off, 0, or at least %s", MinDDNSInterval)
+	}
+	return DDNSInterval(d), nil
+}
+
+func (d *DDNSInterval) UnmarshalText(text []byte) error {
+	parsed, err := ParseDDNSInterval(string(text))
+	if err != nil {
+		return err
+	}
+	*d = parsed
+	return nil
+}
+
+func (d DDNSInterval) MarshalText() ([]byte, error) {
+	switch {
+	case d == 0:
+		return nil, nil
+	case d == DDNSIntervalOff:
+		return []byte("off"), nil
+	case d < 0:
+		return nil, errors.New("invalid negative DDNS interval")
+	default:
+		return []byte(time.Duration(d).String()), nil
+	}
+}
+
+func (d DDNSInterval) Duration() time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(d)
+}
+
+func (d DDNSInterval) Disabled() bool { return d == DDNSIntervalOff }
 
 type Bandwidth uint64
 

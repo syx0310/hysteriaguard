@@ -63,8 +63,16 @@ func NewController(dataShards int) *Controller {
 	return c
 }
 
+func (c *Controller) DataShards() int {
+	return c.dataShards
+}
+
 func (c *Controller) CurrentParity() int {
 	return int(c.parityAtomic.Load())
+}
+
+func (c *Controller) WarmupActive() bool {
+	return c.warmupAtomic.Load()
 }
 
 // Active reports whether outbound packets should traverse the FEC encoder

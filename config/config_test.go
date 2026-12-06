@@ -131,7 +131,7 @@ func TestWGFileNameAndDefaults(t *testing.T) {
 	if cfg.Interface.Name != want || cfg.Interface.MTU != 1280 || cfg.Interface.IdleTimeout.Duration() != 90*time.Second || cfg.Interface.DatagramGSO {
 		t.Fatalf("unexpected defaults: %s", cfg)
 	}
-	if p := cfg.Peers[0]; p.ServerName != "vpn.example" || p.PersistentKeepalive != 0 || p.BBRProfile != "standard" || p.FECWarmup {
+	if p := cfg.Peers[0]; p.ServerName != "vpn.example" || p.PersistentKeepalive != 0 || p.DDNSInterval.Duration() != 30*time.Second || p.BBRProfile != "standard" || p.FECWarmup {
 		t.Fatal("unexpected peer defaults")
 	}
 }
@@ -349,5 +349,76 @@ func TestWGTable(t *testing.T) {
 		if _, err := Load([]byte(strings.Replace(base, "[Peer]", "Table = "+invalid+"\n[Peer]", 1))); err == nil {
 			t.Errorf("accepted Table = %q", invalid)
 		}
+	}
+}
+
+func TestWGDDNSInterval(t *testing.T) {
+	domainBase := strings.Replace(minimalConfig(), "env:TOKEN", "test-token", 1)
+	c, err := LoadAndResolve([]byte(domainBase), ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Peers()[0].DDNSInterval(); got != 30*time.Second {
+		t.Fatalf("default hostname DDNSInterval = %v, want 30s", got)
+	}
+	if !c.Peers()[0].Endpoint().IsDomain() {
+		t.Fatal("expected hostname Endpoint to report IsDomain=true")
+	}
+
+	for input, want := range map[string]time.Duration{
+		"off": 0,
+		"OFF": 0,
+		"0":   0,
+		"0s":  0,
+		"5":   5 * time.Second,
+		"5s":  5 * time.Second,
+		"45":  45 * time.Second,
+		"2m":  2 * time.Minute,
+	} {
+		raw := domainBase + "DDNSInterval = " + input + "\n"
+		cfg, err := Load([]byte(raw))
+		if err != nil {
+			t.Fatalf("Load DDNSInterval=%q: %v", input, err)
+		}
+		serialized, err := Marshal(cfg)
+		if err != nil {
+			t.Fatalf("Marshal DDNSInterval=%q: %v", input, err)
+		}
+		roundTrip, err := Load(serialized)
+		if err != nil || !reflect.DeepEqual(cfg, roundTrip) {
+			t.Fatalf("round-trip mismatch for DDNSInterval=%q: %v", input, err)
+		}
+		resolved, err := Resolve(cfg, ResolveOptions{})
+		if err != nil {
+			t.Fatalf("Resolve DDNSInterval=%q: %v", input, err)
+		}
+		if got := resolved.Peers()[0].DDNSInterval(); got != want {
+			t.Fatalf("DDNSInterval=%q resolved to %v, want %v", input, got, want)
+		}
+	}
+
+	for _, bad := range []string{"", "1", "4s", "-5s", "auto", "9223372037"} {
+		if _, err := Load([]byte(domainBase + "DDNSInterval = " + bad + "\n")); err == nil {
+			t.Fatalf("accepted invalid DDNSInterval=%q", bad)
+		}
+	}
+
+	ipBase := strings.Replace(domainBase, "vpn.example:443", "198.51.100.10:443", 1)
+	ipResolved, err := LoadAndResolve([]byte(ipBase), ResolveOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ipResolved.Peers()[0].Endpoint().IsDomain() || ipResolved.Peers()[0].DDNSInterval() != 0 {
+		t.Fatalf("IP literal endpoint had unexpected DDNS settings: %+v", ipResolved.Peers()[0])
+	}
+	for _, explicit := range []string{"30s", "off", "0"} {
+		if _, err := Load([]byte(ipBase + "DDNSInterval = " + explicit + "\n")); err == nil {
+			t.Fatalf("accepted DDNSInterval=%q on IP literal Endpoint", explicit)
+		}
+	}
+
+	acceptCfg := "[Interface]\nName = hg0\nListenPort = 8443\nTLSCert = /c\nTLSKey = /k\n[Peer]\nToken = test-token\nAllowedIPs = 10.1.0.0/16\nDDNSInterval = 30s\n"
+	if _, err := Load([]byte(acceptCfg)); err == nil {
+		t.Fatal("accepted DDNSInterval on accept peer")
 	}
 }

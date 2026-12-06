@@ -137,9 +137,13 @@ type activeSession struct {
 	congestionSelection congestion.Selection
 	lastLocalAddr       string
 	lastRemoteAddr      string
+	localAddrPtr        atomic.Pointer[string]
+	remoteAddrPtr       atomic.Pointer[string]
+	lastOuterRXNano     atomic.Int64
 	reprobe             chan struct{}
 	workers             sync.WaitGroup
 	setupCtx            context.Context
+	readyAtNano         atomic.Int64
 	fecController       *fec.Controller
 	fecEncoder          *fec.Encoder
 	fecFeedbackCh       chan []byte
@@ -371,6 +375,10 @@ func (m *Manager) prepareActiveSession(ctx context.Context, run *managerRun, pee
 	active.innerMTU.Store(int64(initialMTU))
 	active.fecMaxInner.Store(int64(fecMaxInner))
 	active.minMTUVerified.Store(run.spec.transport.DisablePMTUD() || initialProbeCeiling >= pmtu.MinimumIPv6InnerMTU)
+	initialLocal := active.lastLocalAddr
+	initialRemote := active.lastRemoteAddr
+	active.localAddrPtr.Store(&initialLocal)
+	active.remoteAddrPtr.Store(&initialRemote)
 	connected.EnableOversizedInboundHandler(active.handleOversizedInboundPacket)
 	return active, nil
 }
@@ -519,6 +527,9 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	} else {
 		active.readyAt = time.Now()
 	}
+	active.readyAtNano.Store(active.readyAt.UnixNano())
+	active.lastOuterRXNano.Store(active.readyAt.UnixNano())
+	active.peer.lastHandshakeNano.Store(active.readyAt.UnixNano())
 	warmupDur := 800 * time.Millisecond
 	if conn := active.session.QUICConn(); conn != nil {
 		if srtt := conn.ConnectionStats().SmoothedRTT; srtt > 0 {
@@ -569,6 +580,9 @@ func (m *Manager) serveActiveSession(active *activeSession) error {
 	active.startWorker(active.dispatchPackets)
 	active.startWorker(active.receiveCapsules)
 	active.startWorker(active.collectQUICStats)
+	if !active.server && active.spec.Endpoint().IsDomain() {
+		active.startWorker(active.watchDDNS)
+	}
 	if active.initialProbeCeiling < pmtu.MinimumIPv6InnerMTU {
 		active.startWorker(active.verifyMinimumMTU)
 	}
@@ -2204,13 +2218,16 @@ func (a *activeSession) collectQUICStats() {
 	ticker := time.NewTicker(min(250*time.Millisecond, a.manager.options.ReprobeInterval))
 	defer ticker.Stop()
 	var tracker quicSessionMetricTracker
-	var lastLargeTX, lastInnerRX uint64
+	var lastLargeTX, lastInnerRX, lastInnerTX uint64
 	var prevControllerSent uint64
 	var lastLargeTXAt, lastInnerRXAt time.Time
+	var unansweredTXSince time.Time
+	var livenessEchoSent bool
 	var seenInnerRX bool
 	var sampledOnce bool
 	sample := func() {
 		prevOuterTX := tracker.outerTXPackets
+		prevOuterRX := tracker.outerRXPackets
 		prevLost := tracker.packetsLost
 		conn := a.session.QUICConn()
 		stats := conn.ConnectionStats()
@@ -2226,6 +2243,10 @@ func (a *activeSession) collectQUICStats() {
 		if addrChanged {
 			a.lastLocalAddr = localAddr
 			a.lastRemoteAddr = remoteAddr
+			localCopy := localAddr
+			remoteCopy := remoteAddr
+			a.localAddrPtr.Store(&localCopy)
+			a.remoteAddrPtr.Store(&remoteCopy)
 		}
 		if a.controller != nil {
 			controllerStats, observed := congestion.Snapshot(a.controller)
@@ -2248,10 +2269,12 @@ func (a *activeSession) collectQUICStats() {
 		now := a.clockNow()
 		curLargeTX := a.txLargePackets.Load()
 		curInnerRX := a.rxL3Packets.Load()
+		curInnerTX := a.peer.metrics.txPackets.Load()
 		if !sampledOnce {
 			sampledOnce = true
 			lastLargeTX = curLargeTX
 			lastInnerRX = curInnerRX
+			lastInnerTX = curInnerTX
 			if curInnerRX > 0 {
 				seenInnerRX = true
 				lastInnerRXAt = now
@@ -2263,8 +2286,10 @@ func (a *activeSession) collectQUICStats() {
 		}
 		deltaLargeTX := curLargeTX - lastLargeTX
 		deltaInnerRX := curInnerRX - lastInnerRX
+		deltaInnerTX := curInnerTX - lastInnerTX
 		lastLargeTX = curLargeTX
 		lastInnerRX = curInnerRX
+		lastInnerTX = curInnerTX
 		if a.ctx.Err() != nil {
 			return
 		}
@@ -2287,7 +2312,35 @@ func (a *activeSession) collectQUICStats() {
 		}
 
 		deltaOuterTX := tracker.outerTXPackets - prevOuterTX
+		deltaOuterRX := tracker.outerRXPackets - prevOuterRX
 		deltaLost := tracker.packetsLost - prevLost
+		if deltaOuterRX > 0 {
+			a.lastOuterRXNano.Store(nowNS)
+			unansweredTXSince = time.Time{}
+			livenessEchoSent = false
+		} else if !a.server && a.peer != nil {
+			a.peer.mu.Lock()
+			ddnsEnabled := a.peer.spec.Endpoint().IsDomain() && a.peer.spec.DDNSInterval() > 0
+			a.peer.mu.Unlock()
+			if !ddnsEnabled {
+				unansweredTXSince = time.Time{}
+				livenessEchoSent = false
+			} else {
+				if deltaInnerTX > 0 && unansweredTXSince.IsZero() {
+					unansweredTXSince = now
+				}
+				if !unansweredTXSince.IsZero() {
+					unansweredDur := now.Sub(unansweredTXSince)
+					if !livenessEchoSent && unansweredDur >= ddnsLivenessEchoThreshold {
+						livenessEchoSent = true
+						a.sendDDNSLivenessEcho()
+					}
+					if unansweredDur >= ddnsUnansweredTXThreshold {
+						a.peer.requestImmediateDDNSCheck(now)
+					}
+				}
+			}
+		}
 		lastReprobe := a.lastReprobeAt.Load()
 		rtt := stats.SmoothedRTT
 		if rtt <= 0 {

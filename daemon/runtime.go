@@ -6,12 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/syx0310/hysteriaguard/config"
@@ -60,6 +64,8 @@ type Dependencies struct {
 	RouteManager         RouteManager
 	Listen               ListenFunc
 	SubscribeSignals     func() (<-chan os.Signal, func())
+	Stdin                io.Reader
+	Executable           func() (string, error)
 }
 
 type Builder struct {
@@ -68,7 +74,10 @@ type Builder struct {
 	ManagerOptions        hysteria.Options
 	Logger                *slog.Logger
 	Verbose               bool
+	ControlDir            string
+	DisableControlSocket  bool
 	defaultManagerFactory bool
+	osConfigureInterface  bool
 }
 
 type deployment struct {
@@ -83,18 +92,28 @@ type Runtime struct {
 	builder       Builder
 	configPath    string
 	interfaceName string
+	startedAt     time.Time
+	runCtx        context.Context
+	runCancel     context.CancelFunc
 	manager       RuntimeManager
 	device        RuntimeDevice
 	metrics       *hysteria.Metrics
 	metricsHTTP   *MetricsServer
+	controlHTTP   *ControlServer
 	current       deployment
+	deployed      atomic.Pointer[deployment]
 	actual        PeerCatalog
 	errors        chan error
 
-	closeOnce sync.Once
-	closeErr  error
-	closed    chan struct{}
-	serviceWG sync.WaitGroup
+	shutdownOnce  sync.Once
+	shutdownCh    chan struct{}
+	coreCloseOnce sync.Once
+	coreCloseErr  error
+	coreClosed    bool
+	closeOnce     sync.Once
+	closeErr      error
+	closed        chan struct{}
+	serviceWG     sync.WaitGroup
 }
 
 func (b Builder) withDefaults() Builder {
@@ -132,6 +151,7 @@ func (b Builder) withDefaults() Builder {
 		b.Dependencies.LookupLocalAddresses = interfaceAddresses
 	}
 	if b.Dependencies.ConfigureInterface == nil {
+		b.osConfigureInterface = true
 		configurator := OSInterfaceConfigurator{}
 		b.Dependencies.ConfigureInterface = configurator.Configure
 	}
@@ -250,28 +270,95 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, failWithCleanup(err, closeManager(manager))
 	}
+	canonicalPath := path
+	if abs, absErr := filepath.Abs(path); absErr == nil {
+		canonicalPath = filepath.Clean(abs)
+	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	stopCtxForward := context.AfterFunc(ctx, runCancel)
+	defer stopCtxForward()
+
+	rt := &Runtime{
+		builder:    b,
+		configPath: canonicalPath,
+		startedAt:  time.Now(),
+		runCtx:     runCtx,
+		runCancel:  runCancel,
+		manager:    manager,
+		metrics:    metrics,
+		current:    next,
+		errors:     make(chan error, 1),
+		shutdownCh: make(chan struct{}),
+		closed:     make(chan struct{}),
+	}
+	rt.publishDeployment(next)
+
+	var controlServer *ControlServer
+	if !isDynamicInterfaceName(runtime.GOOS, interfaceConfig.Name()) {
+		var ctlErr error
+		controlServer, ctlErr = b.prepareControl(interfaceConfig.Name(), rt)
+		if ctlErr != nil {
+			runCancel()
+			return nil, failWithCleanup(ctlErr, closeManager(manager))
+		}
+	}
+
 	if err := runHooks(ctx, b.Dependencies.HookRunner, PreUp, interfaceConfig.PreUp(), interfaceConfig.Name()); err != nil {
-		return nil, failWithCleanup(err, closeManager(manager))
+		runCancel()
+		mgrErr := closeManager(manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(mgrErr, ctlErr))
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeManager(manager))
+		runCancel()
+		mgrErr := closeManager(manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(mgrErr, ctlErr))
 	}
 	tunDevice, err := b.Dependencies.CreateTUN(interfaceConfig.Name(), interfaceConfig.MTU())
 	if err != nil {
-		return nil, failWithCleanup(fmt.Errorf("create TUN: %w", err), closeTUNAndManager(tunDevice, manager))
+		runCancel()
+		devErr := closeTUNAndManager(tunDevice, manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(fmt.Errorf("create TUN: %w", err), errors.Join(devErr, ctlErr))
 	}
 	if tunDevice == nil {
-		return nil, failWithCleanup(errors.New("TUN factory returned nil"), closeManager(manager))
+		runCancel()
+		mgrErr := closeManager(manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(errors.New("TUN factory returned nil"), errors.Join(mgrErr, ctlErr))
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeTUNAndManager(tunDevice, manager))
+		runCancel()
+		devErr := closeTUNAndManager(tunDevice, manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(devErr, ctlErr))
 	}
 	actualName, err := tunDevice.Name()
 	if err != nil {
-		return nil, failWithCleanup(errors.New("query TUN name failed"), closeTUNAndManager(tunDevice, manager))
+		runCancel()
+		devErr := closeTUNAndManager(tunDevice, manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(errors.New("query TUN name failed"), errors.Join(devErr, ctlErr))
 	}
+	rt.interfaceName = actualName
+	if controlServer != nil && actualName != interfaceConfig.Name() {
+		_ = closeControlServer(controlServer)
+		controlServer = nil
+	}
+	if controlServer == nil {
+		controlServer, err = b.prepareControl(actualName, rt)
+		if err != nil {
+			runCancel()
+			return nil, failWithCleanup(err, closeTUNAndManager(tunDevice, manager))
+		}
+	}
+	rt.controlHTTP = controlServer
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeTUNAndManager(tunDevice, manager))
+		runCancel()
+		devErr := closeTUNAndManager(tunDevice, manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(devErr, ctlErr))
 	}
 	rawDevice, err := b.Dependencies.NewDevice(tunDevice, manager, newRawLogger(b.Logger, actualName, b.Verbose), device.RawDeviceConfig{
 		MaxInnerPacketSize: interfaceConfig.MTU(),
@@ -280,54 +367,98 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 		ManagedStart:       true,
 	})
 	if err != nil {
+		runCancel()
 		if rawDevice != nil {
 			// A returned RawDevice has taken ownership of both TUN and Manager.
-			return nil, failWithCleanup(fmt.Errorf("create raw device: %w", err), rawDevice.Close())
+			rawErr := rawDevice.Close()
+			ctlErr := closeControlServer(controlServer)
+			return nil, failWithCleanup(fmt.Errorf("create raw device: %w", err), errors.Join(rawErr, ctlErr))
 		}
-		return nil, failWithCleanup(fmt.Errorf("create raw device: %w", err), closeTUNAndManager(tunDevice, manager))
+		devErr := closeTUNAndManager(tunDevice, manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(fmt.Errorf("create raw device: %w", err), errors.Join(devErr, ctlErr))
 	}
 	if rawDevice == nil {
-		return nil, failWithCleanup(errors.New("raw device factory returned nil"), closeTUNAndManager(tunDevice, manager))
+		runCancel()
+		devErr := closeTUNAndManager(tunDevice, manager)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(errors.New("raw device factory returned nil"), errors.Join(devErr, ctlErr))
 	}
+	rt.device = rawDevice
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, rawDevice.Close())
+		runCancel()
+		rawErr := rawDevice.Close()
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(rawErr, ctlErr))
 	}
 	actual := make(PeerCatalog, len(next.peers))
 	for _, id := range sortedPeerIDs(next.peers) {
 		if err := ctx.Err(); err != nil {
-			return nil, failWithCleanup(err, rawDevice.Close())
+			runCancel()
+			rawErr := rawDevice.Close()
+			ctlErr := closeControlServer(controlServer)
+			return nil, failWithCleanup(err, errors.Join(rawErr, ctlErr))
 		}
 		peer := next.peers[id]
 		if err := rawDevice.AddPeer(id, peer); err != nil {
-			return nil, failWithCleanup(fmt.Errorf("add peer: %w", err), rawDevice.Close())
+			runCancel()
+			rawErr := rawDevice.Close()
+			ctlErr := closeControlServer(controlServer)
+			return nil, failWithCleanup(fmt.Errorf("add peer: %w", err), errors.Join(rawErr, ctlErr))
 		}
 		actual[id] = cloneRawPeerConfig(peer)
 	}
+	rt.actual = actual
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, rawDevice.Close())
+		runCancel()
+		rawErr := rawDevice.Close()
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(rawErr, ctlErr))
 	}
 	metricsServer, err := prepareRuntimeMetricsServer(next.metricsAddress, metrics, rawDevice, b.Dependencies.Listen)
 	if err != nil {
-		return nil, failWithCleanup(err, rawDevice.Close())
+		runCancel()
+		rawErr := rawDevice.Close()
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(rawErr, ctlErr))
 	}
+	rt.metricsHTTP = metricsServer
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
+		runCancel()
+		devErr := closeRawAndMetrics(rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(devErr, ctlErr))
 	}
 	if err := b.Dependencies.ConfigureInterface(ctx, actualName, interfaceConfig.Addresses(), interfaceConfig.MTU()); err != nil {
-		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
+		runCancel()
+		devErr := closeRawAndMetrics(rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(devErr, ctlErr))
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeRawAndMetrics(rawDevice, metricsServer))
+		runCancel()
+		devErr := closeRawAndMetrics(rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(devErr, ctlErr))
 	}
 	routes := b.Dependencies.RouteManager
 	if _, err := routes.Apply(ctx, actualName, next.resolved, manager.SetMark); err != nil {
-		return nil, failWithCleanup(fmt.Errorf("apply routes: %w", err), closeRoutesAndDevice(routes, rawDevice, metricsServer))
+		runCancel()
+		devErr := closeRoutesAndDevice(routes, rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(fmt.Errorf("apply routes: %w", err), errors.Join(devErr, ctlErr))
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, failWithCleanup(err, closeRoutesAndDevice(routes, rawDevice, metricsServer))
+		runCancel()
+		devErr := closeRoutesAndDevice(routes, rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(devErr, ctlErr))
 	}
 	if err := rawDevice.Up(); err != nil {
-		return nil, failWithCleanup(fmt.Errorf("start raw device: %w", err), closeRoutesAndDevice(routes, rawDevice, metricsServer))
+		runCancel()
+		devErr := closeRoutesAndDevice(routes, rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(fmt.Errorf("start raw device: %w", err), errors.Join(devErr, ctlErr))
 	}
 	err = runHooks(ctx, b.Dependencies.HookRunner, PostUp, interfaceConfig.PostUp(), actualName)
 	if err == nil && ctx.Err() == nil {
@@ -343,27 +474,21 @@ func (b Builder) Start(ctx context.Context, path string) (*Runtime, error) {
 		err = ctx.Err()
 	}
 	if err != nil {
-		return nil, failWithCleanup(err, stopWithHooks(b.Dependencies.HookRunner, interfaceConfig, actualName, routes, rawDevice, metricsServer))
-	}
-	runtime := &Runtime{
-		builder:       b,
-		configPath:    path,
-		interfaceName: actualName,
-		manager:       manager,
-		device:        rawDevice,
-		metrics:       metrics,
-		metricsHTTP:   metricsServer,
-		current:       next,
-		actual:        actual,
-		errors:        make(chan error, 1),
-		closed:        make(chan struct{}),
+		runCancel()
+		hookStopErr := stopWithHooks(b.Dependencies.HookRunner, interfaceConfig, actualName, routes, rawDevice, metricsServer)
+		ctlErr := closeControlServer(controlServer)
+		return nil, failWithCleanup(err, errors.Join(hookStopErr, ctlErr))
 	}
 	if metricsServer != nil {
 		metricsServer.Start()
-		runtime.monitorMetrics(metricsServer)
+		rt.monitorMetrics(metricsServer)
 	}
-	b.Logger.Info("HysteriaGuard started", "interface", actualName, "peers", len(actual))
-	return runtime, nil
+	if controlServer != nil {
+		controlServer.Start()
+		rt.monitorControl(controlServer)
+	}
+	b.Logger.Info("hyg started", "interface", actualName, "peers", len(actual))
+	return rt, nil
 }
 
 func newRawLogger(logger *slog.Logger, interfaceName string, verbose bool) *device.Logger {
@@ -387,6 +512,70 @@ func cloneRawPeerConfig(peer device.RawPeerConfig) device.RawPeerConfig {
 	peer.InboundSources = append([]netip.Prefix(nil), peer.InboundSources...)
 	peer.InboundRoutes = append([]device.RawInboundRoute(nil), peer.InboundRoutes...)
 	return peer
+}
+
+func isDynamicInterfaceName(goos, name string) bool {
+	return (goos == "darwin" && name == "utun") || (goos == "openbsd" && name == "tun")
+}
+
+func (r *Runtime) publishDeployment(d deployment) {
+	if r == nil {
+		return
+	}
+	snap := d
+	r.deployed.Store(&snap)
+}
+
+func (b Builder) prepareControl(actualName string, rt *Runtime) (*ControlServer, error) {
+	if b.DisableControlSocket {
+		return nil, nil
+	}
+	controlDir := strings.TrimSpace(b.ControlDir)
+	if controlDir == "" {
+		controlDir = strings.TrimSpace(os.Getenv("HYG_RUN_DIR"))
+	}
+	if controlDir == "" {
+		// Synthetic unit tests inject a mock ConfigureInterface without root;
+		// bind the default system /run/hyg directory automatically in OS mode.
+		if !b.osConfigureInterface {
+			return nil, nil
+		}
+		controlDir = DefaultControlDir()
+	}
+	return PrepareControlServer(controlDir, actualName, ControlHandler{
+		Interface: actualName,
+		Status:    rt.Status,
+		Reload:    rt.reloadFromControl,
+		Reresolve: rt.ReresolvePeers,
+		Shutdown:  rt.shutdownFromControl,
+	})
+}
+
+func (r *Runtime) monitorControl(server *ControlServer) {
+	r.serviceWG.Add(1)
+	go func() {
+		defer r.serviceWG.Done()
+		for err := range server.Errors() {
+			if err == nil {
+				continue
+			}
+			r.reportRuntimeError(fmt.Errorf("control server failed: %w", err))
+		}
+	}()
+}
+
+func (r *Runtime) InterfaceName() string {
+	if r == nil {
+		return ""
+	}
+	return r.interfaceName
+}
+
+func (r *Runtime) ShutdownRequested() <-chan struct{} {
+	if r == nil {
+		return nil
+	}
+	return r.shutdownCh
 }
 
 func (r *Runtime) monitorMetrics(server *MetricsServer) {
@@ -434,6 +623,9 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	}
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
+	if r.coreClosed {
+		return transport.ErrClosed
+	}
 	select {
 	case <-r.closed:
 		return transport.ErrClosed
@@ -459,6 +651,15 @@ func (r *Runtime) Reload(ctx context.Context) error {
 		return err
 	}
 	metricsChanged := next.metricsAddress != r.current.metricsAddress
+	if !metricsChanged && r.current.resolved != nil && r.current.resolved.EqualExceptKeepAlive(next.resolved) {
+		if err := r.manager.ReloadConfig(next.resolved); err != nil {
+			return fmt.Errorf("reload manager configuration: %w", err)
+		}
+		r.current = next
+		r.publishDeployment(next)
+		r.builder.Logger.Info("configuration reloaded", "peers", len(next.peers))
+		return nil
+	}
 	var nextMetrics *MetricsServer
 	if metricsChanged {
 		nextMetrics, err = prepareRuntimeMetricsServer(next.metricsAddress, r.metrics, r.device, r.builder.Dependencies.Listen)
@@ -503,6 +704,7 @@ func (r *Runtime) applyDeployment(ctx context.Context, next deployment, nextMetr
 		return failReload(fmt.Errorf("restart raw device: %w", err), closeMetricsServer(nextMetrics), r.restore(old, undoRoutes))
 	}
 	r.current = next
+	r.publishDeployment(next)
 	if metricsChanged {
 		oldMetrics := r.metricsHTTP
 		r.metricsHTTP = nextMetrics
@@ -624,6 +826,7 @@ func (r *Runtime) restore(old deployment, undoRoutes func() error) error {
 	}
 	if rollbackErr == nil {
 		r.current = old
+		r.publishDeployment(old)
 	}
 	return rollbackErr
 }
@@ -698,15 +901,59 @@ func closeMetricsServer(server *MetricsServer) error {
 	return server.Close(ctx)
 }
 
+func closeControlServer(server *ControlServer) error {
+	if server == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), controlCloseTimeout)
+	defer cancel()
+	return server.Close(ctx)
+}
+
+func (r *Runtime) closeCore() error {
+	r.coreCloseOnce.Do(func() {
+		if r.runCancel != nil {
+			r.runCancel()
+		}
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
+		r.coreClosed = true
+		r.coreCloseErr = stopWithHooks(
+			r.builder.Dependencies.HookRunner,
+			r.current.resolved.Interface(),
+			r.interfaceName,
+			r.builder.Dependencies.RouteManager,
+			r.device,
+			r.metricsHTTP,
+		)
+	})
+	return r.coreCloseErr
+}
+
+func (r *Runtime) shutdownFromControl(_ context.Context) error {
+	err := r.closeCore()
+	r.signalShutdown()
+	return err
+}
+
+func (r *Runtime) signalShutdown() {
+	r.shutdownOnce.Do(func() {
+		if r.shutdownCh != nil {
+			close(r.shutdownCh)
+		}
+	})
+}
+
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.closeOnce.Do(func() {
-		r.opMu.Lock()
-		defer r.opMu.Unlock()
-		r.closeErr = stopWithHooks(r.builder.Dependencies.HookRunner, r.current.resolved.Interface(), r.interfaceName, r.builder.Dependencies.RouteManager, r.device, r.metricsHTTP)
+		coreErr := r.closeCore()
+		ctrlErr := closeControlServer(r.controlHTTP)
 		r.serviceWG.Wait()
+		r.closeErr = errors.Join(coreErr, wrapCleanupError(ctrlErr))
+		r.signalShutdown()
 		close(r.closed)
 		close(r.errors)
 	})

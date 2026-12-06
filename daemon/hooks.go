@@ -45,7 +45,7 @@ func (r ShellHookRunner) RunHook(ctx context.Context, stage HookStage, index int
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := hookShell(ctx, strings.ReplaceAll(command, "%i", ifaceName))
-	cmd.Env = append(os.Environ(), "HG_INTERFACE="+ifaceName)
+	cmd.Env = append(os.Environ(), "HYG_INTERFACE="+ifaceName, "HG_INTERFACE="+ifaceName)
 	cmd.WaitDelay = time.Second
 	var stderr hookStderr
 	cmd.Stderr = &stderr

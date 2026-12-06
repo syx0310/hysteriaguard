@@ -46,6 +46,14 @@ type HostPort struct {
 func (h HostPort) Host() string { return h.host }
 func (h HostPort) Port() uint16 { return h.port }
 
+func (h HostPort) IsDomain() bool {
+	if h.host == "" {
+		return false
+	}
+	_, err := netip.ParseAddr(h.host)
+	return err != nil
+}
+
 func (h HostPort) String() string {
 	if h.port == 0 {
 		return ""
@@ -173,6 +181,7 @@ type ResolvedInterface struct {
 }
 
 func (i ResolvedInterface) Salamander() []byte        { return bytes.Clone(i.salamander) }
+func (i ResolvedInterface) HasSalamander() bool       { return len(i.salamander) > 0 }
 func (i ResolvedInterface) Name() string              { return i.name }
 func (i ResolvedInterface) MTU() int                  { return i.mtu }
 func (i ResolvedInterface) PreUp() []string           { return slicesClone(i.preUp) }
@@ -274,6 +283,7 @@ func (t ResolvedTransport) MarshalJSON() ([]byte, error) {
 // SHA-256 digest used by constant-time matching.
 type ResolvedPeer struct {
 	persistentKeepalive time.Duration
+	ddnsInterval        time.Duration
 	insecure            bool
 	salamander          []byte
 	peerID              [32]byte
@@ -296,7 +306,9 @@ type ResolvedPeer struct {
 }
 
 func (p ResolvedPeer) PersistentKeepalive() time.Duration { return p.persistentKeepalive }
+func (p ResolvedPeer) DDNSInterval() time.Duration        { return p.ddnsInterval }
 func (p ResolvedPeer) Salamander() []byte                 { return bytes.Clone(p.salamander) }
+func (p ResolvedPeer) HasSalamander() bool                { return len(p.salamander) > 0 }
 func (p ResolvedPeer) PeerID() [32]byte                   { return p.peerID }
 func (p ResolvedPeer) Role() Role                         { return p.role }
 func (p ResolvedPeer) AuthProfile() AuthProfile           { return p.authProfile }
@@ -624,6 +636,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 			bbrProfile:          peer.BBRProfile,
 			fecWarmup:           peer.FECWarmup,
 			persistentKeepalive: peer.PersistentKeepalive.Duration(),
+			ddnsInterval:        peer.DDNSInterval.Duration(),
 		}
 		if entry.role == RoleDial {
 			switch peer.Salamander {
@@ -708,6 +721,7 @@ func Resolve(config *Config, options ResolveOptions) (*ResolvedConfig, error) {
 	}
 	for index := range normalized.Peers {
 		normalized.Peers[index].PersistentKeepalive = 0
+		normalized.Peers[index].DDNSInterval = 0
 	}
 	resolved.withoutKeepAlive, err = configFingerprint(&normalized, credentialDigests)
 	if err != nil {

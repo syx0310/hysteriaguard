@@ -94,6 +94,7 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 		// ReloadConfig and UpdatePeer can then restart it at any point.
 		attemptCtx, cancel := context.WithCancel(ctx)
 		peer.mu.Lock()
+		peer.dialSeq++
 		peer.dialCancel = cancel
 		spec := peer.spec
 		removed := peer.removed
@@ -116,10 +117,12 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 			}
 			if !peer.hasPendingOutbound() {
 				m.logger.Debug("idle QUIC dial peer is dormant", "peer_id", encodeTransportPeerID(peer.id))
+				peer.dormant.Store(true)
 				select {
 				case <-peer.wakeDial:
 				case <-attemptCtx.Done():
 				}
+				peer.dormant.Store(false)
 			}
 		default:
 			if err != nil {
@@ -153,9 +156,14 @@ func (m *Manager) runDialPeer(ctx context.Context, run *managerRun, peer *manage
 }
 
 func (m *Manager) dialPeerOnce(ctx context.Context, run *managerRun, peer *managedPeer, spec config.ResolvedPeer) (bool, error) {
-	addresses, err := m.resolveEndpoint(ctx, spec.Endpoint())
-	if err != nil {
-		return false, err
+	endpoint := spec.Endpoint()
+	addresses := peer.takeCachedDDNSAddrs(m.clockNow(), endpoint)
+	if len(addresses) == 0 {
+		var err error
+		addresses, err = m.resolvePeerEndpoint(ctx, 0, peer, endpoint)
+		if err != nil {
+			return false, err
+		}
 	}
 	var attemptErrors []error
 	for _, remote := range addresses {
@@ -190,7 +198,7 @@ func (m *Manager) resolveEndpoint(ctx context.Context, endpoint config.HostPort)
 	resolved := make([]netip.AddrPort, 0, len(addresses))
 	seen := make(map[netip.Addr]struct{}, len(addresses))
 	for _, address := range addresses {
-		address = address.Unmap()
+		address = address.WithZone("").Unmap()
 		if !validRemoteAddress(address) {
 			continue
 		}

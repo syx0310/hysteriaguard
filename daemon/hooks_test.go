@@ -17,9 +17,10 @@ func TestShellHookSubstitutionAndEnvironment(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "output")
 	t.Setenv("HG_HOOK_TEST_OUTPUT", output)
 	t.Setenv("HG_INTERFACE", "old-name")
-	command := `printf '%s' "%i|$HG_INTERFACE|%i" > "$HG_HOOK_TEST_OUTPUT"`
+	t.Setenv("HYG_INTERFACE", "old-hyg")
+	command := `printf '%s' "%i|$HYG_INTERFACE|$HG_INTERFACE|%i" > "$HG_HOOK_TEST_OUTPUT"`
 	if runtime.GOOS == "windows" {
-		command = `>"%HG_HOOK_TEST_OUTPUT%" echo %i/%HG_INTERFACE%/%i`
+		command = `>"%HG_HOOK_TEST_OUTPUT%" echo %i/%HYG_INTERFACE%/%HG_INTERFACE%/%i`
 	}
 	if err := (ShellHookRunner{}).RunHook(t.Context(), PostUp, 2, command, "hg.0-1"); err != nil {
 		t.Fatal(err)
@@ -29,7 +30,7 @@ func TestShellHookSubstitutionAndEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.ReplaceAll(strings.TrimSpace(string(data)), "/", "|")
-	if got != "hg.0-1|hg.0-1|hg.0-1" {
+	if got != "hg.0-1|hg.0-1|hg.0-1|hg.0-1" {
 		t.Fatalf("hook output = %q", got)
 	}
 }
