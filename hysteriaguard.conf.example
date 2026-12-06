@@ -1,6 +1,6 @@
-# Copy the six active lines to hg0.conf for a public-certificate client.
-# Set HG_PEER_TOKEN to the server's token (generate one with hysteriaguard genkey).
-# The endpoint hostname supplies the TLS server name. PersistentKeepalive defaults to 0.
+# Copy the six active lines to /etc/hyg/hyg0.conf for a public-certificate client.
+# Set HG_PEER_TOKEN to the server's token (generate one with: hyg genkey).
+# Hostname endpoints automatically track DDNS updates every 30s (override with DDNSInterval).
 [Interface]
 Address = 10.70.0.2/32
 [Peer]
@@ -9,15 +9,15 @@ Token = env:HG_PEER_TOKEN
 AllowedIPs = 10.80.0.0/16
 
 # Each block below is a separate configuration. To use one, copy it into
-# its own .conf file and remove the leading "# " from its settings.
+# its own .conf file (e.g., /etc/hyg/hyg0.conf) and uncomment its lines.
 
 # Token server, with Salamander and Linux forwarding rules. On its client,
 # add Salamander = env:HG_SALAMANDER under [Interface] with the same secret.
 # [Interface]
 # Address = 10.70.0.1/24
 # ListenPort = 4433
-# TLSCert = /etc/hysteriaguard/server-chain.pem
-# TLSKey = /etc/hysteriaguard/server-key.pem
+# TLSCert = /etc/hyg/server-chain.pem
+# TLSKey = /etc/hyg/server-key.pem
 # Salamander = env:HG_SALAMANDER
 # PostUp = iptables -A FORWARD -i %i -s 10.70.0.2/32 -d 10.80.0.0/16 -j ACCEPT
 # PostDown = iptables -D FORWARD -i %i -s 10.70.0.2/32 -d 10.80.0.0/16 -j ACCEPT
@@ -25,10 +25,9 @@ AllowedIPs = 10.80.0.0/16
 # Token = env:HG_PEER_TOKEN
 # AllowedIPs = 10.70.0.2/32
 
-# Client for a self-signed server on a bare IP. Replace the example pin
-# with the server leaf certificate's SHA-256 public-key (SPKI) digest.
-# To obtain the base64 portion from a leaf certificate:
-# openssl x509 -in leaf.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A
+# Client for a self-signed server on a bare IP (or dynamic DDNS hostname).
+# Obtain SPKIPin from the server leaf certificate with:
+#   hyg spkipin leaf.pem
 # [Interface]
 # Address = 10.70.0.2/32
 # [Peer]
@@ -44,9 +43,9 @@ AllowedIPs = 10.80.0.0/16
 # [Interface]
 # Address = 10.70.0.1/24
 # ListenPort = 4433
-# TLSCert = /etc/hysteriaguard/server-chain.pem
-# TLSKey = /etc/hysteriaguard/server-key.pem
-# ClientCA = /etc/hysteriaguard/client-ca.pem
+# TLSCert = /etc/hyg/server-chain.pem
+# TLSKey = /etc/hyg/server-key.pem
+# ClientCA = /etc/hyg/client-ca.pem
 # [Peer]
 # SPKIPin = sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 # AllowedIPs = 10.70.0.2/32
@@ -57,17 +56,18 @@ AllowedIPs = 10.80.0.0/16
 # Address = 10.70.0.2/32
 # [Peer]
 # Endpoint = vpn.example.org:4433
-# CAFile = /etc/hysteriaguard/server-ca.pem
-# TLSCert = /etc/hysteriaguard/client-cert.pem
-# TLSKey = /etc/hysteriaguard/client-key.pem
+# CAFile = /etc/hyg/server-ca.pem
+# TLSCert = /etc/hyg/client-cert.pem
+# TLSKey = /etc/hyg/client-key.pem
 # AllowedIPs = 10.80.0.0/16
 
-# Point-to-point BGP / DN42 peer with Table = off (no AllowedIPs routes added).
+# Point-to-point BGP / OSPF / DN42 peer with Table = off (no AllowedIPs routes added).
 # Either assign a /31 via Address, or omit Address and add a peer route in PostUp.
 # [Interface]
 # Table = off
 # PostUp = /sbin/ip addr add dev %i 172.16.19.254/32 peer 172.16.73.254/32
 # [Peer]
-# Endpoint = vpn.example.org:4433
+# Endpoint = router1.ddns.example:4433
+# DDNSInterval = 30s
 # Token = env:HG_PEER_TOKEN
 # AllowedIPs = 0.0.0.0/0, ::/0

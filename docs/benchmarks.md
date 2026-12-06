@@ -2,7 +2,7 @@
 
 本文档记录在受控 Linux 三命名空间隔离测试床上，对当前版本 **HysteriaGuard**（默认配置下的 BBR、BBR + Salamander、MTU 1380、Brutal 100M、Brutal + Salamander，以及显式启用高级开关 `[Interface] DatagramGSO = true` 的 `hg-bbr-gso` 与 `[Peer] FECWarmup = true` 的 `hg-bbr-fecwarmup`，生产默认 `PersistentKeepalive = 0` 与纯 WireGuard 风格 `.conf` 配置）与五类横向基线——**Linux 内核直连（`direct`）**、**Linux 原生内核 WireGuard（`wireguard.ko` v1.0.0，MTU 1280 及默认 MTU 1420）**、**官方用户态 `wireguard-go`（`v0.0.20250522`）**、**同类 QUIC L3 隧道 `RC-CHN/wg-quic`（`v0.4.6`，普通 / Salamander）** 以及 **官方 `Hysteria 2` 原版客户端 TUN（`apernet/hysteria` `app/v2.9.3`，`sing-tun` L4 代理栈，BBR / Brutal / Salamander）**——进行的完整同场实测结果。
 
-本轮测试共跑通 **444 个唯一隔离命名空间基准场景（`444/444 status=ok`）** 及 **12/12 项运行时正确性门禁预检**。全部 HysteriaGuard 配置均经 `hysteriaguard -check` 校验通过，编排脚本与测试工具源码位于 [`docs/benchmarks/scripts/run_rigorous_bench.py`](benchmarks/scripts/run_rigorous_bench.py) 和 [`docs/benchmarks/benchtool/`](benchmarks/benchtool/)。
+本轮测试共跑通 **444 个唯一隔离命名空间基准场景（`444/444 status=ok`）** 及 **12/12 项运行时正确性门禁预检**。全部 HysteriaGuard 配置均经 `hyg check`（兼容 `-check`）校验通过，编排脚本与测试工具源码位于 [`docs/benchmarks/scripts/run_rigorous_bench.py`](benchmarks/scripts/run_rigorous_bench.py) 和 [`docs/benchmarks/benchtool/`](benchmarks/benchtool/)。
 
 ---
 
